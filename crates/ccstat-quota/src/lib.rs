@@ -9,10 +9,13 @@ pub mod providers;
 pub mod types;
 
 pub use cache::QuotaCache;
-pub use config::{AntigravityQuotaConfig, CodexQuotaConfig, QuotaConfig, ZaiQuotaConfig};
+pub use config::{
+    AntigravityQuotaConfig, ClaudeQuotaConfig, CliproxyHubConfig, CliproxyQuotaConfig,
+    CodexQuotaConfig, QuotaConfig, ZaiQuotaConfig,
+};
 pub use engine::QuotaEngine;
 pub use pacing::{PacingThresholds, build_alerts, compute_pacing};
-pub use provider::{QuotaProvider, RawQuotaBucket};
+pub use provider::{ProviderFetchOutcome, QuotaProvider, RawQuotaBucket};
 pub use types::{
     PacingMetrics, PacingState, ProviderQuotaError, QUOTA_SCHEMA_VERSION, QuotaBucket,
     QuotaProviderKind, QuotaSnapshot, SuggestedAction, TokenmaxxAlert, format_duration_short,

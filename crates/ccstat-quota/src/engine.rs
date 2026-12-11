@@ -4,7 +4,10 @@ use crate::cache::QuotaCache;
 use crate::config::QuotaConfig;
 use crate::pacing::{build_alerts, compute_pacing};
 use crate::provider::QuotaProvider;
-use crate::providers::{AntigravityQuotaProvider, CodexQuotaProvider, ZaiQuotaProvider};
+use crate::providers::{
+    AntigravityQuotaProvider, ClaudeQuotaProvider, CliproxyQuotaProvider, CodexQuotaProvider,
+    ZaiQuotaProvider,
+};
 use crate::types::{
     ProviderQuotaError, QUOTA_SCHEMA_VERSION, QuotaBucket, QuotaProviderKind, QuotaSnapshot,
 };
@@ -33,6 +36,14 @@ impl QuotaEngine {
         }
         if config.zai.enabled {
             providers.push(Box::new(ZaiQuotaProvider::new(config.zai.clone())));
+        }
+        if config.cliproxy.enabled {
+            providers.push(Box::new(CliproxyQuotaProvider::new(
+                config.cliproxy.clone(),
+            )));
+        }
+        if config.claude.enabled {
+            providers.push(Box::new(ClaudeQuotaProvider::new(config.claude.clone())));
         }
         Self::with_providers(config, providers)
     }
@@ -77,47 +88,48 @@ impl QuotaEngine {
             .filter(|p| filter.is_none_or(|f| f == p.kind()))
             .collect();
 
-        let results = join_all(selected.into_iter().map(|p| async move { p.fetch().await })).await;
+        let outcomes = join_all(
+            selected
+                .into_iter()
+                .map(|p| async move { p.fetch_with_errors().await }),
+        )
+        .await;
 
         let mut buckets = Vec::new();
         let mut provider_errors: Vec<ProviderQuotaError> = Vec::new();
 
-        for result in results {
-            match result {
-                Ok(raw_buckets) => {
-                    for raw in raw_buckets {
-                        let pacing = compute_pacing(
-                            raw.used_pct,
-                            raw.window_minutes,
-                            raw.resets_at,
-                            now,
-                            &raw.provider,
-                            &raw.window_label,
-                            &self.config.thresholds,
-                        );
-                        let used_pct = raw.used_pct.clamp(0.0, 100.0);
-                        let remaining_pct = (100.0 - used_pct).clamp(0.0, 100.0);
-                        let resets_in_secs = raw.resets_at.map(|r| (r - now).num_seconds());
-                        buckets.push(QuotaBucket {
-                            id: raw.id,
-                            provider: raw.provider,
-                            account: raw.account,
-                            group: raw.group,
-                            window_label: raw.window_label,
-                            window_minutes: raw.window_minutes,
-                            used_pct,
-                            remaining_pct,
-                            resets_at: raw.resets_at,
-                            resets_in_secs,
-                            credits_balance: raw.credits_balance,
-                            plan_type: raw.plan_type,
-                            source: raw.source,
-                            fetched_at: raw.observed_at,
-                            pacing,
-                        });
-                    }
-                }
-                Err(err) => provider_errors.push(err),
+        for outcome in outcomes {
+            provider_errors.extend(outcome.errors);
+            for raw in outcome.buckets {
+                let pacing = compute_pacing(
+                    raw.used_pct,
+                    raw.window_minutes,
+                    raw.resets_at,
+                    now,
+                    &raw.provider,
+                    &raw.window_label,
+                    &self.config.thresholds,
+                );
+                let used_pct = raw.used_pct.clamp(0.0, 100.0);
+                let remaining_pct = (100.0 - used_pct).clamp(0.0, 100.0);
+                let resets_in_secs = raw.resets_at.map(|r| (r - now).num_seconds());
+                buckets.push(QuotaBucket {
+                    id: raw.id,
+                    provider: raw.provider,
+                    account: raw.account,
+                    group: raw.group,
+                    window_label: raw.window_label,
+                    window_minutes: raw.window_minutes,
+                    used_pct,
+                    remaining_pct,
+                    resets_at: raw.resets_at,
+                    resets_in_secs,
+                    credits_balance: raw.credits_balance,
+                    plan_type: raw.plan_type,
+                    source: raw.source,
+                    fetched_at: raw.observed_at,
+                    pacing,
+                });
             }
         }
 

@@ -71,20 +71,143 @@ impl Default for ZaiQuotaConfig {
     }
 }
 
+fn redact_debug_secret(val: Option<&str>) -> Option<&'static str> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|_| "[REDACTED]")
+}
+
 impl std::fmt::Debug for ZaiQuotaConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let masked_key = self
-            .api_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|_| "[REDACTED]");
         f.debug_struct("ZaiQuotaConfig")
             .field("enabled", &self.enabled)
             .field("base_url", &self.base_url)
             .field("api_key_env", &self.api_key_env)
-            .field("api_key", &masked_key)
+            .field("api_key", &redact_debug_secret(self.api_key.as_deref()))
             .field("organization", &self.organization)
             .field("project", &self.project)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+/// Individual CLIProxyAPI management hub endpoint configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CliproxyHubConfig {
+    pub label: String,
+    pub url: String,
+    pub management_key_env: Option<String>,
+    #[serde(skip_serializing)]
+    pub management_key: Option<String>,
+    pub api_version: String,
+    pub enabled: bool,
+}
+
+impl Default for CliproxyHubConfig {
+    fn default() -> Self {
+        Self {
+            label: "cliproxy".to_string(),
+            url: String::new(),
+            management_key_env: None,
+            management_key: None,
+            api_version: "auto".to_string(),
+            enabled: true,
+        }
+    }
+}
+
+impl std::fmt::Debug for CliproxyHubConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliproxyHubConfig")
+            .field("label", &self.label)
+            .field("url", &self.url)
+            .field("management_key_env", &self.management_key_env)
+            .field(
+                "management_key",
+                &redact_debug_secret(self.management_key.as_deref()),
+            )
+            .field("api_version", &self.api_version)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+/// CLIProxyAPI multi-account hub quota configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CliproxyQuotaConfig {
+    pub enabled: bool,
+    pub hubs: Vec<CliproxyHubConfig>,
+    pub import_t3_settings: bool,
+    pub t3_settings_path: Option<PathBuf>,
+    pub timeout_secs: u64,
+}
+
+impl Default for CliproxyQuotaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hubs: Vec::new(),
+            import_t3_settings: false,
+            t3_settings_path: None,
+            timeout_secs: 15,
+        }
+    }
+}
+
+/// Direct Claude OAuth and local 5-hour billing-block fallback quota configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeQuotaConfig {
+    pub enabled: bool,
+    pub oauth_usage_url: String,
+    pub oauth_token_env: Option<String>,
+    #[serde(skip_serializing)]
+    pub oauth_token: Option<String>,
+    pub credentials_path: Option<PathBuf>,
+    pub use_oauth_api: bool,
+    pub fallback_local_blocks: bool,
+    pub claude_data_dirs: Vec<PathBuf>,
+    pub estimated_block_token_limit: u64,
+    pub timeout_secs: u64,
+}
+
+impl Default for ClaudeQuotaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            oauth_usage_url: "https://api.anthropic.com/api/oauth/usage".to_string(),
+            oauth_token_env: None,
+            oauth_token: None,
+            credentials_path: None,
+            use_oauth_api: false,
+            fallback_local_blocks: true,
+            claude_data_dirs: Vec::new(),
+            estimated_block_token_limit: 5_000_000,
+            timeout_secs: 15,
+        }
+    }
+}
+
+impl std::fmt::Debug for ClaudeQuotaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeQuotaConfig")
+            .field("enabled", &self.enabled)
+            .field("oauth_usage_url", &self.oauth_usage_url)
+            .field("oauth_token_env", &self.oauth_token_env)
+            .field(
+                "oauth_token",
+                &redact_debug_secret(self.oauth_token.as_deref()),
+            )
+            .field("credentials_path", &self.credentials_path)
+            .field("use_oauth_api", &self.use_oauth_api)
+            .field("fallback_local_blocks", &self.fallback_local_blocks)
+            .field("claude_data_dirs", &self.claude_data_dirs)
+            .field(
+                "estimated_block_token_limit",
+                &self.estimated_block_token_limit,
+            )
             .field("timeout_secs", &self.timeout_secs)
             .finish()
     }
@@ -100,6 +223,8 @@ pub struct QuotaConfig {
     pub codex: CodexQuotaConfig,
     pub antigravity: AntigravityQuotaConfig,
     pub zai: ZaiQuotaConfig,
+    pub cliproxy: CliproxyQuotaConfig,
+    pub claude: ClaudeQuotaConfig,
 }
 
 impl Default for QuotaConfig {
@@ -111,6 +236,8 @@ impl Default for QuotaConfig {
             codex: CodexQuotaConfig::default(),
             antigravity: AntigravityQuotaConfig::default(),
             zai: ZaiQuotaConfig::default(),
+            cliproxy: CliproxyQuotaConfig::default(),
+            claude: ClaudeQuotaConfig::default(),
         }
     }
 }
@@ -326,5 +453,89 @@ timeout_secs = 9
 
         let toml_str = toml::to_string(&cfg).unwrap();
         assert!(!toml_str.contains(secret));
+    }
+
+    #[test]
+    fn test_parse_cliproxy_and_claude_toml() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[quota.cliproxy]
+enabled = true
+import_t3_settings = true
+t3_settings_path = "/tmp/t3-settings.json"
+timeout_secs = 12
+
+[[quota.cliproxy.hubs]]
+label = "BP-CLIProxyAPI"
+url = "https://unraid.tail.ts.net:8317"
+management_key_env = "BP_MGMT_KEY"
+api_version = "v8"
+enabled = true
+
+[quota.claude]
+enabled = true
+use_oauth_api = true
+oauth_usage_url = "http://127.0.0.1:9000/api/oauth/usage"
+oauth_token_env = "CLAUDE_OAUTH_TEST"
+fallback_local_blocks = false
+estimated_block_token_limit = 8000000
+timeout_secs = 8
+"#,
+        )
+        .unwrap();
+
+        let cfg = QuotaConfig::load(Some(&path)).unwrap();
+        assert!(cfg.cliproxy.import_t3_settings);
+        assert_eq!(
+            cfg.cliproxy.t3_settings_path,
+            Some(PathBuf::from("/tmp/t3-settings.json"))
+        );
+        assert_eq!(cfg.cliproxy.timeout_secs, 12);
+        assert_eq!(cfg.cliproxy.hubs.len(), 1);
+        assert_eq!(cfg.cliproxy.hubs[0].label, "BP-CLIProxyAPI");
+        assert_eq!(cfg.cliproxy.hubs[0].api_version, "v8");
+
+        assert!(cfg.claude.use_oauth_api);
+        assert!(!cfg.claude.fallback_local_blocks);
+        assert_eq!(cfg.claude.estimated_block_token_limit, 8_000_000);
+        assert_eq!(cfg.claude.timeout_secs, 8);
+    }
+
+    #[test]
+    fn test_cliproxy_and_claude_config_redacts_secrets() {
+        let mgmt_secret = "mgmt_secret_value_abc123";
+        let oauth_secret = "sk-ant-oat01-supersecret999";
+        let cfg = QuotaConfig {
+            cliproxy: CliproxyQuotaConfig {
+                hubs: vec![CliproxyHubConfig {
+                    label: "hub".to_string(),
+                    url: "https://proxy.example".to_string(),
+                    management_key: Some(mgmt_secret.to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            claude: ClaudeQuotaConfig {
+                oauth_token: Some(oauth_secret.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(mgmt_secret));
+        assert!(!dbg.contains(oauth_secret));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains(mgmt_secret));
+        assert!(!json.contains(oauth_secret));
+
+        let toml_str = toml::to_string(&cfg).unwrap();
+        assert!(!toml_str.contains(mgmt_secret));
+        assert!(!toml_str.contains(oauth_secret));
     }
 }

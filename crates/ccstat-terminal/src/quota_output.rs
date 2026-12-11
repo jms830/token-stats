@@ -243,6 +243,12 @@ fn format_statusline_provider(bucket: &QuotaBucket) -> String {
     if bucket.provider == "zai" && bucket.group.as_deref() == Some("mcp/tools") {
         return "zai/tools".to_string();
     }
+    if bucket.provider == "claude" && bucket.group.as_deref() == Some("local-est") {
+        return "claude/est".to_string();
+    }
+    if bucket.provider == "cliproxy" && !bucket.account.trim().is_empty() {
+        return format!("cpa:{}", bucket.account);
+    }
     format_provider_cell(bucket)
 }
 
@@ -647,6 +653,84 @@ mod tests {
         assert!(table.contains("30d (pro)"));
         assert!(table.contains("5h (pro)"));
         assert!(table.contains("7d (pro)"));
+
+        let json_str = format_quota_json(&snap);
+        let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded, snap);
+    }
+
+    #[test]
+    fn test_format_cliproxy_and_claude_table_json_and_statusline() {
+        let now = Utc::now();
+        let snap = QuotaSnapshot {
+            schema_version: QUOTA_SCHEMA_VERSION,
+            generated_at: now,
+            stale_after_secs: 60,
+            from_cache: false,
+            buckets: vec![
+                QuotaBucket {
+                    id: "cliproxy:bp:team-alpha:5h".to_string(),
+                    provider: "cliproxy".to_string(),
+                    account: "bp:team-alpha".to_string(),
+                    group: Some("BP-CLIProxyAPI".to_string()),
+                    window_label: "5h".to_string(),
+                    window_minutes: Some(300),
+                    used_pct: 10.0,
+                    remaining_pct: 90.0,
+                    resets_at: Some(now + Duration::hours(1)),
+                    resets_in_secs: Some(3600),
+                    credits_balance: None,
+                    plan_type: None,
+                    source: "cliproxy_management_v0".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: Some(80.0),
+                        time_remaining_pct: Some(20.0),
+                        surplus_pct: Some(70.0),
+                        burn_multiplier_needed: Some(4.5),
+                        state: PacingState::PushHard,
+                        recommendation: "push flagship".to_string(),
+                        suggested_action: SuggestedAction::PushFlagshipFast,
+                    },
+                },
+                QuotaBucket {
+                    id: "claude:local:5h".to_string(),
+                    provider: "claude".to_string(),
+                    account: "default".to_string(),
+                    group: Some("local-est".to_string()),
+                    window_label: "5h".to_string(),
+                    window_minutes: Some(300),
+                    used_pct: 25.0,
+                    remaining_pct: 75.0,
+                    resets_at: Some(now + Duration::hours(3)),
+                    resets_in_secs: Some(3 * 3600),
+                    credits_balance: None,
+                    plan_type: Some("est".to_string()),
+                    source: "claude_local_5h_block_estimate".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: Some(40.0),
+                        time_remaining_pct: Some(60.0),
+                        surplus_pct: Some(15.0),
+                        burn_multiplier_needed: Some(1.25),
+                        state: PacingState::OnPace,
+                        recommendation: "claude 5h on pace".to_string(),
+                        suggested_action: SuggestedAction::Maintain,
+                    },
+                },
+            ],
+            alerts: vec![],
+            provider_errors: vec![],
+        };
+
+        let status = format_quota_statusline(&snap);
+        assert!(status.contains("cpa:bp:team-alpha 5h 90% left (1h 0m) [PUSH!]"));
+        assert!(status.contains("claude/est 5h 75% left (3h 0m) [OK]"));
+
+        let table = console::strip_ansi_codes(&format_quota_table(&snap, Some(160))).to_string();
+        assert!(table.contains("cliproxy:bp:team-alpha (BP-CLIProxyAPI)"));
+        assert!(table.contains("claude (local-est)"));
+        assert!(table.contains("5h (est)"));
 
         let json_str = format_quota_json(&snap);
         let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();
