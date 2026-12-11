@@ -1,0 +1,12 @@
+{
+  "name": "pi-tokenmaxx",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi Coding Agent extension for ccstat live quota inspection, agent tool routing, and throttled status readouts",
+  "type": "module",
+  "main": "./index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test ./test/pi-tokenmaxx.test.ts"
+  }
+}

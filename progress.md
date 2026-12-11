@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-Slice 6 (`#7`) Complete — Slices 7–8 (`#8`–`#9`) Remaining
+Slice 7 (`#8`) Complete — Slice 8 (`#9`) Remaining
 
 ## Completed Work
 
@@ -50,11 +50,15 @@ Slice 6 (`#7`) Complete — Slices 7–8 (`#8`–`#9`) Remaining
 - [x] Implemented zero-dependency ESM helper & CLI at `integrations/herdr-tokenmaxx/lib/tokenmaxx.mjs` and `integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs` consuming `ccstat quota --statusline`, `--json`, and `--alerts-only --json` and dispatching `herdr notification show` alerts for Herdr & Herdr Desktop
 - [x] Added `tab_bar_right` & keybinding example config (`config.example.toml`), link/install `README.md`, and `node --test` unit + mocked-subprocess suite (`test/tokenmaxx.test.mjs`)
 
+### Slice 7 (`#8`): Pi Coding Agent Extension (`pi-tokenmaxx`)
+- [x] Created strict TypeScript Pi extension package at `integrations/pi-tokenmaxx/` (`package.json`, `tsconfig.json`, `types/ambient.d.ts`, `index.ts`, `lib/quota.ts`, `README.md`) exporting `default` and `activate` registration functions
+- [x] Implemented `/quota` command (provider filter, `--fresh`, `--alerts`, argument completions), `get_quota_status` agent tool (structured JSON snapshot + `recommended_action` for model selection without LLM token spend), and non-blocking throttled status readout (`tokenmaxx-quota` on `session_start`/`turn_end`) with missing-binary fallback
+- [x] Added unit + real fake-CLI subprocess tests in `integrations/pi-tokenmaxx/test/pi-tokenmaxx.test.ts` verified with `tsc --noEmit` and `bun test`
+
 ## Verification
-- `node --check integrations/herdr-tokenmaxx/lib/tokenmaxx.mjs && node --check integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs`: passed
-- `node --test integrations/herdr-tokenmaxx/test/tokenmaxx.test.mjs`: 8/8 passed
-- Live dry-run smoke checks (`statusline`, `dashboard --once`, `notify --no-cooldown --dry-run`): passed against `./target/debug/ccstat`
-- TOML validation (`herdr-plugin.toml`, `config.example.toml`): passed
+- `tsc --noEmit -p integrations/pi-tokenmaxx/tsconfig.json`: passed (0 errors)
+- `bun test integrations/pi-tokenmaxx/test/pi-tokenmaxx.test.ts`: 7/7 passed
+- Live Pi extension smoke test against `./target/debug/ccstat`: `get_quota_status` (`8` buckets, `2` alerts, `recommended_action = "push_flagship_fast"`) and `/quota` command succeeded
 - `cargo fmt --check`: passed
 - `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
 - `cargo test --workspace`: 371/371 passed
