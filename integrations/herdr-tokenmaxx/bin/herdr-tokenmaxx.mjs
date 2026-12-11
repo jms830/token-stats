@@ -1,37 +1,49 @@
 #!/usr/bin/env node
 
 import {
+  DEFAULT_COOLDOWN_SECS,
+  MAX_HERDR_STATUSLINE_LEN,
   fetchQuotaSnapshot,
   renderPopupDashboard,
   runNotifyFlow,
   runStatuslineFlow,
   runSummaryFlow,
+  runSyncSidebarFlow,
 } from "../lib/tokenmaxx.mjs";
 
 function printHelp() {
-  process.stdout.write(`herdr-tokenmaxx — Herdr & Herdr Desktop integration for ccstat quota
+  process.stdout.write(`herdr-tokenmaxx — Herdr TUI (0.9.1+) integration for ccstat quota
 
 Usage:
-  herdr-tokenmaxx.mjs statusline [--provider <name>] [--max-len <n>] [--timeout-ms <ms>]
-  herdr-tokenmaxx.mjs dashboard  [--provider <name>] [--no-cache] [--once] [--interval <secs>]
-  herdr-tokenmaxx.mjs notify     [--provider <name>] [--no-cache] [--no-cooldown] [--dry-run]
-                                 [--position <top-left|top-right|bottom-left|bottom-right>]
-                                 [--sound <auto|none|done|request>]
-  herdr-tokenmaxx.mjs summary    [--provider <name>] [--no-cache] [--dry-run] [--position <pos>]
-  herdr-tokenmaxx.mjs watch      [--interval <secs>] [--provider <name>] [--dry-run]
-                                 [--position <pos>] [--sound <auto|none|done|request>]
+  herdr-tokenmaxx.mjs statusline   [--provider <name>] [--max-len <n>] [--timeout-ms <ms>]
+  herdr-tokenmaxx.mjs sync-sidebar [--workspace <id>] [--ttl-ms <ms>] [--no-cache] [--dry-run] [--quiet]
+  herdr-tokenmaxx.mjs dashboard    [--provider <name>] [--no-cache] [--once] [--interval <secs>]
+  herdr-tokenmaxx.mjs notify       [--provider <name>] [--no-cache] [--no-cooldown] [--cooldown-secs <n>]
+                                   [--state-file <path>] [--dry-run] [--wake-desktop] [--notify-os]
+                                   [--position <top-left|top-right|bottom-left|bottom-right>]
+                                   [--sound <auto|none|done|request>]
+  herdr-tokenmaxx.mjs summary      [--provider <name>] [--no-cache] [--dry-run] [--position <pos>]
+  herdr-tokenmaxx.mjs watch        [--interval <secs>] [--provider <name>] [--dry-run]
+                                   [--wake-desktop] [--notify-os] [--position <pos>] [--sound <mode>]
 `);
 }
 
 function parseFlags(argv) {
   const opts = {
     provider: null,
-    maxLen: 96,
+    maxLen: MAX_HERDR_STATUSLINE_LEN,
     timeoutMs: 10000,
     intervalSecs: 30,
+    cooldownSecs: DEFAULT_COOLDOWN_SECS,
+    stateFile: null,
+    workspaceId: null,
+    ttlMs: 90000,
     noCache: false,
     noCooldown: false,
     dryRun: false,
+    quiet: false,
+    wakeDesktop: false,
+    notifyOs: false,
     once: false,
     position: "top-right",
     sound: "auto",
@@ -44,13 +56,28 @@ function parseFlags(argv) {
         opts.provider = argv[++i] ?? null;
         break;
       case "--max-len":
-        opts.maxLen = Number(argv[++i]) || 96;
+        opts.maxLen = Math.min(
+          MAX_HERDR_STATUSLINE_LEN,
+          Number(argv[++i]) || MAX_HERDR_STATUSLINE_LEN,
+        );
         break;
       case "--timeout-ms":
         opts.timeoutMs = Number(argv[++i]) || 10000;
         break;
       case "--interval":
         opts.intervalSecs = Math.max(1, Number(argv[++i]) || 30);
+        break;
+      case "--cooldown-secs":
+        opts.cooldownSecs = Math.max(1, Number(argv[++i]) || DEFAULT_COOLDOWN_SECS);
+        break;
+      case "--state-file":
+        opts.stateFile = argv[++i] ?? null;
+        break;
+      case "--workspace":
+        opts.workspaceId = argv[++i] ?? null;
+        break;
+      case "--ttl-ms":
+        opts.ttlMs = Math.max(5000, Number(argv[++i]) || 90000);
         break;
       case "--no-cache":
         opts.noCache = true;
@@ -60,6 +87,15 @@ function parseFlags(argv) {
         break;
       case "--dry-run":
         opts.dryRun = true;
+        break;
+      case "--quiet":
+        opts.quiet = true;
+        break;
+      case "--wake-desktop":
+        opts.wakeDesktop = true;
+        break;
+      case "--notify-os":
+        opts.notifyOs = true;
         break;
       case "--once":
         opts.once = true;
@@ -104,8 +140,16 @@ async function runDashboard(opts) {
   }
 
   let statusMessage = "";
+  let renderSeq = 0;
+  let appliedSeq = 0;
+
   const paint = async (forceNoCache) => {
+    const seq = ++renderSeq;
     const frame = await drawFrame(forceNoCache, statusMessage);
+    if (seq < appliedSeq) {
+      return;
+    }
+    appliedSeq = seq;
     process.stdout.write(`\x1b[2J\x1b[H${frame}\n`);
   };
 
@@ -149,16 +193,23 @@ async function runDashboard(opts) {
         const res = await runNotifyFlow({
           provider: opts.provider,
           noCache: true,
+          noCooldown: opts.noCooldown,
+          cooldownSecs: opts.cooldownSecs,
+          statePath: opts.stateFile,
           dryRun: opts.dryRun,
+          wakeDesktop: opts.wakeDesktop,
+          notifyOs: opts.notifyOs,
           position: opts.position,
           sound: opts.sound,
           timeoutMs: opts.timeoutMs,
         });
         statusMessage = res.error
           ? `notify err: ${res.error}`
-          : res.dispatched > 0
-            ? `sent ${res.dispatched} notification(s)`
-            : "no new alerts to send";
+          : res.shown > 0
+            ? "sent Herdr notification"
+            : res.suppressed > 0
+              ? `suppressed (${res.reason})`
+              : "no new alerts to send";
         await paint(false);
       }
     });
@@ -186,9 +237,32 @@ async function main() {
       const line = await runStatuslineFlow({
         provider: opts.provider,
         maxLen: opts.maxLen,
-        timeoutMs: Math.min(opts.timeoutMs, 5000),
+        timeoutMs: Math.min(opts.timeoutMs, 3000),
       });
       process.stdout.write(`${line}\n`);
+      break;
+    }
+    case "sync-sidebar": {
+      const res = await runSyncSidebarFlow({
+        workspaceId: opts.workspaceId,
+        ttlMs: opts.ttlMs,
+        noCache: opts.noCache,
+        dryRun: opts.dryRun,
+        timeoutMs: opts.timeoutMs,
+      });
+      if (!opts.quiet) {
+        if (opts.dryRun) {
+          process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        } else {
+          process.stdout.write(
+            `Synced sidebar $quota token ("${res.token ?? ""}") across ${res.updated} workspace(s).\n`,
+          );
+        }
+      }
+      if (!res.ok && !opts.quiet) {
+        process.stderr.write(`${res.error}\n`);
+        process.exit(1);
+      }
       break;
     }
     case "dashboard": {
@@ -200,7 +274,11 @@ async function main() {
         provider: opts.provider,
         noCache: opts.noCache,
         noCooldown: opts.noCooldown,
+        cooldownSecs: opts.cooldownSecs,
+        statePath: opts.stateFile,
         dryRun: opts.dryRun,
+        wakeDesktop: opts.wakeDesktop,
+        notifyOs: opts.notifyOs,
         position: opts.position,
         sound: opts.sound,
         timeoutMs: opts.timeoutMs,
@@ -209,7 +287,7 @@ async function main() {
         process.stdout.write(
           `${JSON.stringify(
             {
-              alerts: res.notifications.length,
+              alerts: res.alertsTriggered.length,
               notifications: res.notifications,
               provider_errors: res.providerErrors,
             },
@@ -217,9 +295,13 @@ async function main() {
             2,
           )}\n`,
         );
-      } else if (res.dispatched > 0) {
+      } else if (res.shown > 0) {
         process.stdout.write(
-          `Dispatched ${res.dispatched} Herdr notification(s).\n`,
+          `Displayed ${res.shown} Herdr notification(s) (${res.alertsTriggered.length} alert(s)).\n`,
+        );
+      } else if (res.suppressed > 0 && !opts.quiet) {
+        process.stderr.write(
+          `Herdr suppressed notification (reason: ${res.reason}).\n`,
         );
       }
       if (!res.ok) {
@@ -238,6 +320,10 @@ async function main() {
       });
       if (opts.dryRun) {
         process.stdout.write(`${JSON.stringify(res.notification, null, 2)}\n`);
+      } else if (res.suppressed > 0 && res.ok) {
+        process.stderr.write(
+          `Herdr suppressed summary notification (reason: ${res.reason}).\n`,
+        );
       } else if (!res.ok) {
         process.stderr.write(`${res.error}\n`);
         process.exit(1);
@@ -247,8 +333,19 @@ async function main() {
     case "watch": {
       const intervalSecs = rest.includes("--interval") ? opts.intervalSecs : 300;
       let stopped = false;
+      let wakeTimer = null;
+      let wakeResolve = null;
+
       const onSignal = () => {
         stopped = true;
+        if (wakeTimer) {
+          clearTimeout(wakeTimer);
+          wakeTimer = null;
+        }
+        if (wakeResolve) {
+          wakeResolve();
+          wakeResolve = null;
+        }
       };
       process.on("SIGINT", onSignal);
       process.on("SIGTERM", onSignal);
@@ -258,22 +355,33 @@ async function main() {
           provider: opts.provider,
           noCache: opts.noCache,
           noCooldown: opts.noCooldown,
+          cooldownSecs: opts.cooldownSecs,
+          statePath: opts.stateFile,
           dryRun: opts.dryRun,
+          wakeDesktop: opts.wakeDesktop,
+          notifyOs: opts.notifyOs,
           position: opts.position,
           sound: opts.sound,
           timeoutMs: opts.timeoutMs,
         });
         if (!res.ok) {
           process.stderr.write(`[tokenmaxx watch] ${res.error}\n`);
-        } else if (opts.dryRun || res.dispatched > 0) {
+        } else if (opts.dryRun || res.shown > 0 || res.suppressed > 0) {
           process.stdout.write(
-            `[tokenmaxx watch] notifications=${res.notifications.length} dispatched=${res.dispatched}\n`,
+            `[tokenmaxx watch] alerts=${res.alertsTriggered.length} shown=${res.shown} suppressed=${res.suppressed} reason=${res.reason}\n`,
           );
         }
         if (stopped) {
           break;
         }
-        await new Promise((resolve) => setTimeout(resolve, intervalSecs * 1000));
+        await new Promise((resolve) => {
+          wakeResolve = resolve;
+          wakeTimer = setTimeout(() => {
+            wakeTimer = null;
+            wakeResolve = null;
+            resolve();
+          }, intervalSecs * 1000);
+        });
       }
       break;
     }

@@ -1,26 +1,43 @@
 # Snippet for ~/.config/herdr/config.toml (reload live with `herdr server reload-config`)
 
-# Compact right-side tab bar meter powered by ccstat's sub-second snapshot cache:
+# 1. Right-side tab bar meter (Herdr 0.9.1+ array-of-tables format; output capped <= 78 chars):
 [ui]
-tab_bar_right = "ccstat quota --statusline"
-# Alternatively, bound length & timeout explicitly via the linked plugin binary:
-# tab_bar_right = "~/.config/herdr/plugins/local/ccstat.tokenmaxx/bin/herdr-tokenmaxx.mjs statusline --max-len 92"
+tab_bar_right = [
+  { type = "command", command = "node /Users/taylor/Documents/Projects/03-tools/token-stats/integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs statusline", interval_seconds = 15, timeout_seconds = 3 },
+]
 
-# Open interactive Tokenmaxx Quota popup dashboard (prefix + Q)
+# 2. Enable in-app / system notifications (Herdr defaults `ui.toast.delivery` to "off"):
+[ui.toast]
+delivery = "herdr"
+
+# 3. Optional: show live `$quota` metadata token in expanded workspace sidebar rows:
+# [ui.sidebar.spaces]
+# rows = [
+#   { left = ["$summary"], right = ["$quota"] },
+# ]
+#
+# [ui.sidebar.token_styles.quota]
+# rules = [
+#   { starts_with = "PUSH!", fg = "yellow", bold = true },
+#   { starts_with = "UPGRADE", fg = "cyan", bold = true },
+#   { starts_with = "THROTTLE", fg = "magenta" },
+#   { starts_with = "EMPTY", fg = "red", bold = true },
+#   { starts_with = "OK", fg = "green" },
+# ]
+
+# 4. Keybindings for popup dashboard, coalesced alerts, and summary toast:
 [[keys.command]]
 key = "prefix+shift+q"
 type = "plugin_action"
 command = "ccstat.tokenmaxx.dashboard"
 description = "open Tokenmaxx quota dashboard"
 
-# Poll newly triggered alerts & fire `herdr notification show` (prefix + Alt+Q)
 [[keys.command]]
 key = "prefix+alt+q"
 type = "plugin_action"
 command = "ccstat.tokenmaxx.check-alerts"
 description = "check and notify Tokenmaxx quota alerts"
 
-# Show a silent one-off toast summary of top remaining windows
 [[keys.command]]
 key = "prefix+ctrl+q"
 type = "plugin_action"

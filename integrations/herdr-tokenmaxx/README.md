@@ -1,25 +1,25 @@
-# `herdr-tokenmaxx` (`ccstat.tokenmaxx`)
+# `herdr-tokenmaxx` (`ccstat.tokenmaxx`) — Herdr TUI (`0.9.1+`) Plugin
 
-Herdr & Herdr Desktop (`/Applications/Herdr.app`) plugin for `ccstat quota`.
+Terminal plugin for **Herdr TUI (`0.9.1+`)** backed by `ccstat quota`.
 
-All quota math, pacing classification, cooldown deduplication, and reset tracking stay inside `ccstat` (`ccstat quota --json`, `--statusline`, and `--alerts-only --json`). This plugin provides:
+> Looking for the native GUI mod for **Herdr Desktop (`/Applications/Herdr.app`)**? See [`integrations/herdr-desktop-tokenmaxx`](../herdr-desktop-tokenmaxx/README.md) (which runs as a native GPUI mod with sidebar widgets, clickable overlays, and in-app toasts).
 
-1. **`tab_bar_right` statusline widget**: compact top-3 urgent/active window meter via `ccstat quota --statusline` (or `herdr-tokenmaxx.mjs statusline` with graceful fallback when `ccstat` is absent or slow).
-2. **Popup Dashboard (`dashboard` pane)**: interactive popup showing progress bars, remaining percentages, reset countdowns, surplus pacing tags (`PUSH!`, `UPGRADE`, `OK`, `THROTTLE`, `EMPTY`), tier/fast-mode kickoff recommendations, credits, and provider warnings.
-3. **Notification Dispatcher (`notify` / `summary` / `watch`)**: converts active alerts from `ccstat quota --alerts-only --json` into `herdr notification show <TITLE> --body <TEXT> --position ... --sound ...` calls, which Herdr delivers to both in-terminal TUI toasts and Herdr Desktop macOS notifications.
+## What Changed for Verified Herdr `0.9.1+` Compliance
+
+- **`[ui] tab_bar_right` array syntax**: Uses Herdr `0.9.1`'s tagged command entry array (`type = "command"`, `interval_seconds = 15`, `timeout_seconds = 3`) and strictly caps output at **78 chars** (inside Herdr's 80-char hard limit).
+- **Cache-first statusline**: Reads `~/.cache/ccstat/quota-snapshot.json` directly when fresh (sub-5ms), recomputes reset countdowns live from `resets_at`, and falls back to `[STALE]` cache output if `ccstat` times out.
+- **Sidebar `$quota` metadata sync**: `[[startup]]` and `[[events]]` (`workspace.created`) populate `$quota` on workspaces via `herdr workspace report-metadata --source plugin:ccstat.tokenmaxx`.
+- **Rate-limit-safe alert coalescing & honest delivery tracking**: Coalesces simultaneous alerts into one `herdr notification show` call (1-second API rate limit), invokes `ccstat quota --alerts-only --json --no-cooldown --no-webhook` so dry-runs never burn shared cooldowns, checks `result.shown` before recording local state (`herdr-tui-alerts.json`), and supports optional `--wake-desktop` / `--notify-os`.
 
 ## Install / Link Locally
-
-Make sure `ccstat` is on your `PATH` (or set `CCSTAT_BIN`), and Node.js (`>= 18`) is installed:
 
 ```bash
 cd /Users/taylor/Documents/Projects/03-tools/token-stats
 cargo install --path .
 herdr plugin link ./integrations/herdr-tokenmaxx
-herdr plugin enable ccstat.tokenmaxx
 ```
 
-Add the `tab_bar_right` widget and optional keybindings from [`config.example.toml`](./config.example.toml) to `~/.config/herdr/config.toml`, then reload Herdr:
+Add the snippets from [`config.example.toml`](./config.example.toml) to `~/.config/herdr/config.toml` (remembering `[ui.toast] delivery = "herdr"` because Herdr defaults toast delivery to `"off"`), then reload:
 
 ```bash
 herdr server reload-config
@@ -28,22 +28,21 @@ herdr server reload-config
 ## Commands
 
 ```bash
-# Compact cached statusline (truncated cleanly for tab_bar_right)
-./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs statusline [--max-len 96]
+# Cache-first statusline (<= 78 chars for tab_bar_right)
+./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs statusline
 
-# Full popup dashboard (interactive TTY keys: [r] refresh, [n] notify alerts, [q] close)
-./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs dashboard [--once] [--no-cache] [--interval 30]
+# Sync workspace `$quota` token for sidebar display
+./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs sync-sidebar [--workspace <id>] [--dry-run]
 
-# Check deduplicated alerts and trigger `herdr notification show` (no-op when quiet)
-./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs notify [--no-cache] [--no-cooldown] [--dry-run] [--position top-right] [--sound auto]
+# Interactive popup dashboard ([r] refresh, [n] notify alerts, [q] close)
+./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs dashboard [--once]
 
-# Send a quiet single summary toast of active windows
+# Coalesced notification check (optional Desktop mod wakeup & macOS Notification fallback)
+./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs notify [--dry-run] [--wake-desktop] [--notify-os]
+
+# Quiet summary toast
 ./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs summary [--dry-run]
 
-# Background watcher loop polling deduplicated alerts every 5 minutes
-./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs watch [--interval 300]
+# Background watcher polling every 5 minutes
+./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs watch [--interval 300] [--wake-desktop] [--notify-os]
 ```
-
-## Background Polling (Optional)
-
-Run `herdr-tokenmaxx.mjs watch --interval 300` in a background tmux/herdr service or macOS `launchd` agent so newly escalated alerts push directly to Herdr Desktop without manual key presses. Cooldown deduplication (`quota-alerts-state.json`, default 30m) prevents toast spam while immediately surfacing urgency escalations (`UPGRADE` → `PUSH!` or `Throttle`/`Exhausted`).

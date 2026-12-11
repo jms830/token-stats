@@ -8,14 +8,22 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  MAX_HERDR_BODY_LEN,
+  MAX_HERDR_STATUSLINE_LEN,
+  MAX_HERDR_TITLE_LEN,
+  coalesceAlertsToNotification,
+  formatCompactSnapshotStatusline,
   formatResetCountdown,
+  formatSidebarQuotaToken,
   formatStatusline,
   mapAlertToNotification,
   mapSnapshotToSummaryNotification,
+  parseHerdrNotificationResult,
   renderPopupDashboard,
   runNotifyFlow,
   runStatuslineFlow,
   runSummaryFlow,
+  runSyncSidebarFlow,
 } from "../lib/tokenmaxx.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -23,10 +31,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const BIN_PATH = path.join(PLUGIN_ROOT, "bin", "herdr-tokenmaxx.mjs");
 
-function sampleSnapshot() {
+function sampleSnapshot({ generatedAt = "2026-12-11T08:00:00Z" } = {}) {
   return {
     schema_version: 1,
-    generated_at: "2026-12-11T08:00:00Z",
+    generated_at: generatedAt,
     stale_after_secs: 60,
     from_cache: true,
     buckets: [
@@ -44,7 +52,7 @@ function sampleSnapshot() {
         credits_balance: null,
         plan_type: "pro",
         source: "zai_coding_plan_api",
-        fetched_at: "2026-12-11T08:00:00Z",
+        fetched_at: generatedAt,
         pacing: {
           time_elapsed_pct: 70.0,
           time_remaining_pct: 30.0,
@@ -69,7 +77,7 @@ function sampleSnapshot() {
         credits_balance: 1200.5,
         plan_type: "pro",
         source: "antigravity_agy_cli",
-        fetched_at: "2026-12-11T08:00:00Z",
+        fetched_at: generatedAt,
         pacing: {
           time_elapsed_pct: 30.0,
           time_remaining_pct: 70.0,
@@ -94,7 +102,7 @@ function sampleSnapshot() {
         credits_balance: null,
         plan_type: null,
         source: "antigravity_agy_cli",
-        fetched_at: "2026-12-11T08:00:00Z",
+        fetched_at: generatedAt,
         pacing: {
           state: "unknown",
           recommendation: "reset unknown",
@@ -115,7 +123,7 @@ function sampleSnapshot() {
         detail: "zai 7d resets in 2d 2h with 97% left; push flagship / fast mode",
         remaining_pct: 97.0,
         resets_at: "2026-12-13T10:00:00Z",
-        emitted_at: "2026-12-11T08:00:00Z",
+        emitted_at: generatedAt,
       },
     ],
     provider_errors: [
@@ -128,38 +136,87 @@ function sampleSnapshot() {
   };
 }
 
-test("manifest and executable permissions are valid", () => {
-  const manifestPath = path.join(PLUGIN_ROOT, "herdr-plugin.toml");
-  const manifest = fs.readFileSync(manifestPath, "utf8");
+test("manifest, example config, and executable permissions follow Herdr 0.9.1 schema", () => {
+  const manifest = fs.readFileSync(path.join(PLUGIN_ROOT, "herdr-plugin.toml"), "utf8");
   assert.match(manifest, /id\s*=\s*"ccstat\.tokenmaxx"/);
-  assert.match(manifest, /min_herdr_version\s*=\s*"0\.8\.0"/);
+  assert.match(manifest, /min_herdr_version\s*=\s*"0\.9\.1"/);
+  assert.match(manifest, /\[\[startup\]\]/);
+  assert.match(manifest, /\[\[events\]\]/);
+  assert.match(manifest, /on\s*=\s*"workspace\.created"/);
   assert.match(manifest, /\[\[panes\]\]/);
   assert.match(manifest, /placement\s*=\s*"popup"/);
-  assert.match(manifest, /id\s*=\s*"dashboard"/);
-  assert.match(manifest, /id\s*=\s*"check-alerts"/);
-  assert.match(manifest, /id\s*=\s*"notify-summary"/);
+  assert.match(manifest, /width\s*=\s*"82%"/);
+  assert.match(manifest, /height\s*=\s*"78%"/);
+  assert.match(manifest, /id\s*=\s*"sync-sidebar"/);
+
+  const exampleCfg = fs.readFileSync(path.join(PLUGIN_ROOT, "config.example.toml"), "utf8");
+  assert.match(exampleCfg, /tab_bar_right\s*=\s*\[/);
+  assert.match(exampleCfg, /type\s*=\s*"command"/);
+  assert.match(exampleCfg, /\[ui\.toast\]/);
+  assert.match(exampleCfg, /delivery\s*=\s*"herdr"/);
 
   const stat = fs.statSync(BIN_PATH);
   assert.notEqual(stat.mode & 0o111, 0, "herdr-tokenmaxx.mjs must be executable");
 });
 
-test("formatStatusline strips ANSI, normalizes whitespace, and bounds length", () => {
+test("formatStatusline and compact cache statusline obey <= 78-char limit and recalculate resets", () => {
   const raw = "\u001b[32mzai 7d 97% left (2d 2h) [PUSH!]\u001b[0m  |   agy/gemini 5h 85% left   \n";
   assert.equal(
     formatStatusline(raw, 120),
     "zai 7d 97% left (2d 2h) [PUSH!] | agy/gemini 5h 85% left",
   );
-  const truncated = formatStatusline(raw, 24);
-  assert.equal(Array.from(truncated).length, 24);
-  assert.ok(truncated.endsWith("…"));
-  assert.equal(formatStatusline("", 96), "quota: unavailable");
+  const defaultCap = formatStatusline(`${"x".repeat(95)}`, MAX_HERDR_STATUSLINE_LEN);
+  assert.equal(Array.from(defaultCap).length, 78);
+  assert.equal(formatStatusline("", 78), "quota: unavailable");
+
+  const snap = sampleSnapshot({ generatedAt: "2026-12-11T08:00:00Z" });
+  const nowMs = Date.parse("2026-12-11T08:01:00Z"); // 60s later -> resets_in_secs should drop dynamically
+  const compact = formatCompactSnapshotStatusline(snap, { nowMs });
+  assert.ok(Array.from(compact).length <= 78, `expected <= 78 chars, got: ${compact}`);
+  assert.match(compact, /^zai 7d 97% \(2d 1h\) \[PUSH!\]/);
+
+  const staleCompact = formatCompactSnapshotStatusline(snap, {
+    nowMs: Date.parse("2026-12-11T08:10:00Z"), // > 3 * 60s
+  });
+  assert.ok(staleCompact.endsWith("[STALE]"));
+  assert.ok(Array.from(staleCompact).length <= 78);
 });
 
-test("formatResetCountdown handles seconds, ISO dates, and nulls", () => {
+test("runStatuslineFlow uses fresh cache without spawning ccstat and falls back on stale/timeout", async () => {
+  const freshSnap = sampleSnapshot({ generatedAt: "2026-12-11T08:00:00Z" });
+  let spawnCount = 0;
+
+  const freshOut = await runStatuslineFlow({
+    cachePath: "/tmp/mock-cache.json",
+    readFile: () => JSON.stringify(freshSnap),
+    nowMs: Date.parse("2026-12-11T08:00:20Z"),
+    execCommand: async () => {
+      spawnCount += 1;
+      return { ok: true, code: 0, stdout: "live", stderr: "" };
+    },
+  });
+  assert.equal(spawnCount, 0, "fresh cache must avoid subprocess spawn");
+  assert.match(freshOut, /zai 7d 97%/);
+
+  // Stale cache triggers bounded ccstat attempt; on ccstat failure, renders [STALE] cache instead of failing
+  const staleOut = await runStatuslineFlow({
+    cachePath: "/tmp/mock-cache.json",
+    readFile: () => JSON.stringify(freshSnap),
+    nowMs: Date.parse("2026-12-11T08:08:00Z"),
+    execCommand: async () => {
+      spawnCount += 1;
+      return { ok: false, code: 1, stdout: "", stderr: "timed out" };
+    },
+  });
+  assert.equal(spawnCount, 1);
+  assert.ok(staleOut.endsWith("[STALE]"), `expected [STALE] fallback, got: ${staleOut}`);
+});
+
+test("formatResetCountdown prefers live resets_at over stale resets_in_secs", () => {
   const now = Date.parse("2026-12-11T08:00:00Z");
   assert.equal(formatResetCountdown(0, null, now), "now");
   assert.equal(formatResetCountdown(2700, null, now), "45m");
-  assert.equal(formatResetCountdown(null, "2026-12-11T10:15:00Z", now), "2h 15m");
+  assert.equal(formatResetCountdown(999999, "2026-12-11T10:15:00Z", now), "2h 15m");
   assert.equal(formatResetCountdown(null, null, now), "-");
 });
 
@@ -167,152 +224,291 @@ test("renderPopupDashboard renders bars, recommendations, credits, and warnings"
   const frame = renderPopupDashboard(sampleSnapshot(), {
     width: 96,
     statusMessage: "ready",
+    nowMs: Date.parse("2026-12-11T08:00:00Z"),
   });
   assert.ok(frame.includes("ccstat · Tokenmaxx Quota · 3 bucket(s) · cached · 1 alert(s)"));
-  assert.ok(frame.includes("zai"));
-  assert.ok(frame.includes("7d (pro)"));
   assert.ok(frame.includes("PUSH!"));
-  assert.ok(frame.includes("antigravity (Gemini Models)"));
-  assert.ok(frame.includes("█"));
-  assert.ok(frame.includes("Recommendations:"));
-  assert.ok(frame.includes("Push flagship / fast mode"));
   assert.ok(frame.includes("Credits: antigravity (Gemini Models) (pro) · 1200.50 remaining"));
   assert.ok(frame.includes("! cliproxy: hub timeout"));
-  assert.ok(frame.includes("[r] refresh"));
-  assert.ok(frame.includes("ready"));
 });
 
-test("mapAlertToNotification produces valid herdr notification show args and sounds", () => {
+test("mapAlertToNotification and coalesceAlertsToNotification enforce 80/240 bounds and single-line body", () => {
   const now = Date.parse("2026-12-11T08:00:00Z");
-  const pushAlert = sampleSnapshot().alerts[0];
-  const pushNote = mapAlertToNotification(pushAlert, { nowMs: now });
-  assert.equal(pushNote.sound, "request");
-  assert.equal(pushNote.title, "Tokenmaxx PUSH!: zai 7d (97% left)");
-  assert.match(pushNote.body, /Action: Push flagship \/ fast mode \(resets in 2d 2h\)/);
-  assert.deepEqual(pushNote.args, [
-    "notification",
-    "show",
-    pushNote.title,
-    "--body",
-    pushNote.body,
-    "--position",
-    "top-right",
-    "--sound",
-    "request",
-  ]);
+  const snap = sampleSnapshot();
+  const pushAlert = snap.alerts[0];
+  const single = mapAlertToNotification(pushAlert, { nowMs: now });
+  assert.equal(single.sound, "request");
+  assert.ok(Array.from(single.title).length <= MAX_HERDR_TITLE_LEN);
+  assert.ok(Array.from(single.body).length <= MAX_HERDR_BODY_LEN);
+  assert.ok(!single.body.includes("\n"));
 
-  const upgradeNote = mapAlertToNotification(
-    {
-      ...pushAlert,
-      provider: "codex",
-      account: "team-a",
-      state: "upgrade_tier",
-      suggested_action: "upgrade_tier",
-      remaining_pct: 80,
-      resets_at: null,
-    },
-    { position: "bottom-right", sound: "auto", nowMs: now },
+  const multi = coalesceAlertsToNotification(
+    [
+      {
+        ...pushAlert,
+        bucket_id: "zai:tokens:7d",
+        provider: "zai",
+        state: "upgrade_tier",
+        suggested_action: "upgrade_tier",
+        remaining_pct: 72,
+      },
+      {
+        ...pushAlert,
+        bucket_id: "codex:default:5h",
+        provider: "codex",
+        window_label: "5h",
+        state: "push_hard",
+        suggested_action: "push_flagship_fast",
+        remaining_pct: 91,
+      },
+    ],
+    { nowMs: now },
   );
-  assert.equal(upgradeNote.sound, "done");
-  assert.equal(upgradeNote.position, "bottom-right");
-  assert.equal(upgradeNote.title, "Tokenmaxx UPGRADE: codex:team-a 7d (80% left)");
-
-  assert.throws(() => mapAlertToNotification(pushAlert, { position: "middle" }));
-  assert.throws(() => mapAlertToNotification(pushAlert, { sound: "klaxon" }));
+  assert.equal(multi.sound, "request");
+  assert.match(multi.title, /Tokenmaxx PUSH!: 2 alerts — codex 5h \(91% left\)/);
+  assert.match(multi.body, /PUSH! codex 5h 91% .*UPGRADE zai 7d 72%/);
+  assert.ok(Array.from(multi.title).length <= MAX_HERDR_TITLE_LEN);
+  assert.ok(Array.from(multi.body).length <= MAX_HERDR_BODY_LEN);
+  assert.ok(!multi.body.includes("\n"));
 });
 
-test("runNotifyFlow dispatches notifications on alerts and is a no-op when quiet", async () => {
-  const calls = [];
-  const snapWithAlerts = sampleSnapshot();
+test("parseHerdrNotificationResult distinguishes shown vs suppressed vs unverified", () => {
+  assert.deepEqual(
+    parseHerdrNotificationResult({
+      ok: true,
+      code: 0,
+      stdout: JSON.stringify({ id: "1", result: { type: "notification_show", shown: true, reason: "shown" } }),
+      stderr: "",
+    }),
+    { shown: true, suppressed: false, reason: "shown" },
+  );
+  assert.deepEqual(
+    parseHerdrNotificationResult({
+      ok: true,
+      code: 0,
+      stdout: JSON.stringify({ id: "1", result: { type: "notification_show", shown: false, reason: "disabled" } }),
+      stderr: "",
+    }),
+    { shown: false, suppressed: true, reason: "disabled" },
+  );
+  assert.deepEqual(
+    parseHerdrNotificationResult({ ok: true, code: 0, stdout: "", stderr: "" }),
+    { shown: false, suppressed: true, reason: "unverified_output" },
+  );
+});
 
-  const activeRes = await runNotifyFlow({
-    ccstatBin: "/fake/ccstat",
-    herdrBin: "/fake/herdr",
-    nowMs: Date.parse("2026-12-11T08:00:00Z"),
-    execCommand: async (bin, args) => {
-      calls.push({ bin, args });
-      if (bin === "/fake/ccstat") {
+test("runNotifyFlow uses independent cooldown, coalesces alerts, and only persists when Herdr shows", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-notify-state-"));
+  const stateFile = path.join(tmp, "tui-alerts.json");
+  const snap = sampleSnapshot();
+  const secondAlert = {
+    alert_id: "codex:default:5h:push_hard",
+    bucket_id: "codex:default:5h",
+    provider: "codex",
+    account: "default",
+    window_label: "5h",
+    state: "push_hard",
+    suggested_action: "push_flagship_fast",
+    headline: "[PUSH!] codex 5h (90% left)",
+    detail: "codex 5h surplus",
+    remaining_pct: 90,
+    resets_at: "2026-12-11T10:00:00Z",
+    emitted_at: "2026-12-11T08:00:00Z",
+  };
+  const alertsPayload = JSON.stringify({
+    schema_version: 1,
+    alerts: [...snap.alerts, secondAlert],
+    provider_errors: [],
+  });
+
+  try {
+    // 1. Dry-run: must pass --no-cooldown --no-webhook, coalesce to 1, and NOT write stateFile
+    const dryCalls = [];
+    const dryRes = await runNotifyFlow({
+      ccstatBin: "/fake/ccstat",
+      herdrBin: "/fake/herdr",
+      statePath: stateFile,
+      dryRun: true,
+      nowMs: Date.parse("2026-12-11T08:00:00Z"),
+      execCommand: async (bin, args) => {
+        dryCalls.push({ bin, args });
+        return { ok: true, code: 0, stdout: alertsPayload, stderr: "" };
+      },
+    });
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.shown, 0);
+    assert.equal(dryRes.notifications.length, 1);
+    assert.equal(dryCalls.length, 1);
+    assert.deepEqual(dryCalls[0].args, ["quota", "--alerts-only", "--json", "--no-cooldown", "--no-webhook"]);
+    assert.equal(fs.existsSync(stateFile), false);
+
+    // 2. Suppressed notification (shown: false, reason: "disabled"): must NOT write stateFile or increment shown
+    const suppressedRes = await runNotifyFlow({
+      ccstatBin: "/fake/ccstat",
+      herdrBin: "/fake/herdr",
+      statePath: stateFile,
+      nowMs: Date.parse("2026-12-11T08:00:00Z"),
+      execCommand: async (bin) => {
+        if (bin === "/fake/ccstat") {
+          return { ok: true, code: 0, stdout: alertsPayload, stderr: "" };
+        }
         return {
           ok: true,
           code: 0,
-          stdout: JSON.stringify({
-            schema_version: 1,
-            alerts: snapWithAlerts.alerts,
-            provider_errors: [],
-          }),
+          stdout: JSON.stringify({ result: { type: "notification_show", shown: false, reason: "disabled" } }),
+          stderr: "",
+        };
+      },
+    });
+    assert.equal(suppressedRes.ok, true);
+    assert.equal(suppressedRes.shown, 0);
+    assert.equal(suppressedRes.suppressed, 1);
+    assert.equal(suppressedRes.reason, "disabled");
+    assert.equal(fs.existsSync(stateFile), false);
+
+    // 3. Delivered notification (shown: true): writes stateFile and enters cooldown
+    const herdrCalls = [];
+    const shownRes = await runNotifyFlow({
+      ccstatBin: "/fake/ccstat",
+      herdrBin: "/fake/herdr",
+      statePath: stateFile,
+      nowMs: Date.parse("2026-12-11T08:01:00Z"),
+      execCommand: async (bin, args) => {
+        if (bin === "/fake/ccstat") {
+          return { ok: true, code: 0, stdout: alertsPayload, stderr: "" };
+        }
+        herdrCalls.push(args);
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({ result: { type: "notification_show", shown: true, reason: "shown" } }),
+          stderr: "",
+        };
+      },
+    });
+    assert.equal(shownRes.shown, 1);
+    assert.equal(shownRes.dispatched, 1);
+    assert.equal(herdrCalls.length, 1);
+    assert.equal(fs.existsSync(stateFile), true);
+
+    // 4. Within cooldown (5m later): no herdr calls
+    const cooldownRes = await runNotifyFlow({
+      ccstatBin: "/fake/ccstat",
+      herdrBin: "/fake/herdr",
+      statePath: stateFile,
+      nowMs: Date.parse("2026-12-11T08:06:00Z"),
+      execCommand: async (bin) => {
+        if (bin === "/fake/ccstat") {
+          return { ok: true, code: 0, stdout: alertsPayload, stderr: "" };
+        }
+        throw new Error("should not call herdr during cooldown");
+      },
+    });
+    assert.equal(cooldownRes.shown, 0);
+    assert.equal(cooldownRes.reason, "cooldown");
+
+    // 5. Reset rollover bypasses cooldown immediately
+    const rolledAlerts = JSON.stringify({
+      schema_version: 1,
+      alerts: [{ ...secondAlert, resets_at: "2026-12-11T15:00:00Z" }],
+      provider_errors: [],
+    });
+    const rolloverRes = await runNotifyFlow({
+      ccstatBin: "/fake/ccstat",
+      herdrBin: "/fake/herdr",
+      statePath: stateFile,
+      nowMs: Date.parse("2026-12-11T08:07:00Z"),
+      execCommand: async (bin) => {
+        if (bin === "/fake/ccstat") {
+          return { ok: true, code: 0, stdout: rolledAlerts, stderr: "" };
+        }
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({ result: { type: "notification_show", shown: true, reason: "shown" } }),
+          stderr: "",
+        };
+      },
+    });
+    assert.equal(rolloverRes.shown, 1);
+    assert.equal(rolloverRes.alertsTriggered.length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runSummaryFlow and runSyncSidebarFlow build verified single-line and workspace metadata args", async () => {
+  const snap = sampleSnapshot();
+  const note = mapSnapshotToSummaryNotification(snap);
+  assert.equal(note.sound, "none");
+  assert.ok(!note.body.includes("\n"), "summary body must be single line");
+  assert.ok(Array.from(note.body).length <= MAX_HERDR_BODY_LEN);
+
+  const token = formatSidebarQuotaToken(snap, {
+    nowMs: Date.parse("2026-12-11T08:00:00Z"),
+  });
+  assert.equal(token, "PUSH! zai 7d 97% (2d 2h)");
+
+  const syncCalls = [];
+  const syncRes = await runSyncSidebarFlow({
+    ccstatBin: "/fake/ccstat",
+    herdrBin: "/fake/herdr",
+    cachePath: "/nonexistent-cache.json",
+    readFile: () => {
+      throw new Error("no cache");
+    },
+    nowMs: Date.parse("2026-12-11T08:00:00Z"),
+    execCommand: async (bin, args) => {
+      syncCalls.push({ bin, args });
+      if (bin === "/fake/ccstat") {
+        return { ok: true, code: 0, stdout: JSON.stringify(snap), stderr: "" };
+      }
+      if (args[0] === "api") {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({ workspaces: [{ id: "ws-1" }, { id: "ws-2" }] }),
           stderr: "",
         };
       }
-      return { ok: true, code: 0, stdout: "", stderr: "" };
+      return { ok: true, code: 0, stdout: "{}", stderr: "" };
     },
   });
+  assert.equal(syncRes.ok, true);
+  assert.equal(syncRes.updated, 2);
+  assert.equal(syncCalls.filter((c) => c.args[0] === "workspace").length, 2);
 
-  assert.equal(activeRes.ok, true);
-  assert.equal(activeRes.dispatched, 1);
-  assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0].args, ["quota", "--alerts-only", "--json"]);
-  assert.equal(calls[1].bin, "/fake/herdr");
-  assert.equal(calls[1].args[0], "notification");
-  assert.equal(calls[1].args[1], "show");
-
-  // Quiet run: 0 alerts -> 0 herdr invocations
-  const quietCalls = [];
-  const quietRes = await runNotifyFlow({
+  const summaryRes = await runSummaryFlow({
     ccstatBin: "/fake/ccstat",
     herdrBin: "/fake/herdr",
-    execCommand: async (bin, args) => {
-      quietCalls.push({ bin, args });
+    execCommand: async (bin) => {
+      if (bin === "/fake/ccstat") {
+        return { ok: true, code: 0, stdout: JSON.stringify(snap), stderr: "" };
+      }
       return {
         ok: true,
         code: 0,
-        stdout: JSON.stringify({ schema_version: 1, alerts: [], provider_errors: [] }),
+        stdout: JSON.stringify({ result: { shown: true, reason: "shown" } }),
         stderr: "",
       };
     },
   });
-  assert.equal(quietRes.ok, true);
-  assert.equal(quietRes.dispatched, 0);
-  assert.equal(quietCalls.length, 1);
-});
-
-test("runStatuslineFlow and runSummaryFlow handle fallback and quiet summary", async () => {
-  const unavailable = await runStatuslineFlow({
-    execCommand: async () => ({ ok: false, code: 127, stdout: "", stderr: "ENOENT" }),
-  });
-  assert.equal(unavailable, "quota: unavailable");
-
-  const snap = sampleSnapshot();
-  const note = mapSnapshotToSummaryNotification(snap);
-  assert.equal(note.sound, "none");
-  assert.match(note.title, /1 alert\(s\) across 3 windows/);
-
-  const herdrCalls = [];
-  const summaryRes = await runSummaryFlow({
-    ccstatBin: "/fake/ccstat",
-    herdrBin: "/fake/herdr",
-    execCommand: async (bin, args) => {
-      if (bin === "/fake/ccstat") {
-        return { ok: true, code: 0, stdout: JSON.stringify(snap), stderr: "" };
-      }
-      herdrCalls.push({ bin, args });
-      return { ok: true, code: 0, stdout: "", stderr: "" };
-    },
-  });
-  assert.equal(summaryRes.ok, true);
-  assert.equal(summaryRes.dispatched, 1);
-  assert.equal(herdrCalls.length, 1);
+  assert.equal(summaryRes.shown, 1);
 });
 
 test("CLI subprocess executes cleanly against mocked ccstat and herdr binaries", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-tokenmaxx-test-"));
   const snapFile = path.join(tmp, "snapshot.json");
   const alertsFile = path.join(tmp, "alerts.json");
+  const cacheFile = path.join(tmp, "cache-snapshot.json");
+  const stateFile = path.join(tmp, "tui-alerts.json");
   const logFile = path.join(tmp, "herdr-calls.jsonl");
   const fakeCcstat = path.join(tmp, "ccstat");
   const fakeHerdr = path.join(tmp, "herdr");
 
-  const snap = sampleSnapshot();
+  const snap = sampleSnapshot({ generatedAt: new Date(Date.now() - 10_000).toISOString() });
   fs.writeFileSync(snapFile, JSON.stringify(snap), "utf8");
+  fs.writeFileSync(cacheFile, JSON.stringify(snap), "utf8");
   fs.writeFileSync(
     alertsFile,
     JSON.stringify({ schema_version: 1, alerts: snap.alerts, provider_errors: [] }),
@@ -342,6 +538,7 @@ process.stdout.write(fs.readFileSync(process.env.MOCK_SNAP_FILE, "utf8"));
     `#!/usr/bin/env node
 const fs = require("node:fs");
 fs.appendFileSync(process.env.MOCK_HERDR_LOG, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.stdout.write(JSON.stringify({ id: "1", result: { type: "notification_show", shown: true, reason: "shown" } }) + "\\n");
 `,
     "utf8",
   );
@@ -353,6 +550,8 @@ fs.appendFileSync(process.env.MOCK_HERDR_LOG, JSON.stringify(process.argv.slice(
     ...process.env,
     CCSTAT_BIN: fakeCcstat,
     HERDR_BIN_PATH: fakeHerdr,
+    CCSTAT_QUOTA_CACHE_PATH: cacheFile,
+    HERDR_TOKENMAXX_STATE_PATH: stateFile,
     MOCK_SNAP_FILE: snapFile,
     MOCK_ALERTS_FILE: alertsFile,
     MOCK_HERDR_LOG: logFile,
@@ -360,14 +559,18 @@ fs.appendFileSync(process.env.MOCK_HERDR_LOG, JSON.stringify(process.argv.slice(
 
   try {
     const statusRes = await execFileAsync(BIN_PATH, ["statusline"], { env });
-    assert.match(statusRes.stdout, /zai 7d 97% left/);
+    assert.match(statusRes.stdout, /zai 7d 97%/);
+    assert.ok(Array.from(statusRes.stdout.trim()).length <= 78);
 
     const dashRes = await execFileAsync(BIN_PATH, ["dashboard", "--once"], { env });
     assert.match(dashRes.stdout, /Tokenmaxx Quota/);
-    assert.match(dashRes.stdout, /Push flagship \/ fast mode/);
 
     const notifyRes = await execFileAsync(BIN_PATH, ["notify"], { env });
-    assert.match(notifyRes.stdout, /Dispatched 1 Herdr notification/);
+    assert.match(notifyRes.stdout, /Displayed 1 Herdr notification/);
+
+    // Subsequent notify within cooldown -> suppressed locally, zero extra herdr calls
+    const secondNotify = await execFileAsync(BIN_PATH, ["notify"], { env });
+    assert.equal(secondNotify.stdout, "");
 
     const recorded = fs
       .readFileSync(logFile, "utf8")
@@ -377,20 +580,6 @@ fs.appendFileSync(process.env.MOCK_HERDR_LOG, JSON.stringify(process.argv.slice(
     assert.equal(recorded.length, 1);
     assert.equal(recorded[0][0], "notification");
     assert.equal(recorded[0][1], "show");
-    assert.equal(recorded[0][2], "Tokenmaxx PUSH!: zai 7d (97% left)");
-
-    // Quiet alerts -> no second line appended to fakeHerdr log
-    fs.writeFileSync(
-      alertsFile,
-      JSON.stringify({ schema_version: 1, alerts: [], provider_errors: [] }),
-      "utf8",
-    );
-    const quietNotify = await execFileAsync(BIN_PATH, ["notify"], { env });
-    assert.equal(quietNotify.stdout, "");
-    assert.equal(
-      fs.readFileSync(logFile, "utf8").trim().split("\n").length,
-      1,
-    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

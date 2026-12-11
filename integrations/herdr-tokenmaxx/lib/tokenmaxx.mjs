@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -12,6 +15,13 @@ export const VALID_POSITIONS = new Set([
 
 export const VALID_SOUNDS = new Set(["auto", "none", "done", "request"]);
 
+/** Herdr TUI `tab_bar_right` truncates at 80 characters; stay strictly below 80. */
+export const MAX_HERDR_STATUSLINE_LEN = 78;
+export const MAX_HERDR_TITLE_LEN = 80;
+export const MAX_HERDR_BODY_LEN = 240;
+export const MAX_HERDR_SIDEBAR_TOKEN_LEN = 48;
+export const DEFAULT_COOLDOWN_SECS = 1800;
+
 /** Resolve `ccstat` executable path (`CCSTAT_BIN` env override or PATH lookup). */
 export function resolveCcstatBin(env = process.env) {
   const override = env.CCSTAT_BIN?.trim();
@@ -22,6 +32,39 @@ export function resolveCcstatBin(env = process.env) {
 export function resolveHerdrBin(env = process.env) {
   const override = env.HERDR_BIN_PATH?.trim();
   return override || "herdr";
+}
+
+/** Resolve `herdr-app` executable path (`HERDR_APP_BIN` env override or PATH lookup). */
+export function resolveHerdrAppBin(env = process.env) {
+  const override = env.HERDR_APP_BIN?.trim();
+  return override || "herdr-app";
+}
+
+/** Resolve cached snapshot path written by `ccstat quota`. */
+export function resolveQuotaCachePath(env = process.env) {
+  const override = env.CCSTAT_QUOTA_CACHE_PATH?.trim();
+  if (override) {
+    return override;
+  }
+  const cacheBase = env.XDG_CACHE_HOME?.trim() || path.join(os.homedir(), ".cache");
+  return path.join(cacheBase, "ccstat", "quota-snapshot.json");
+}
+
+/** Resolve independent Herdr-TUI alert deduplication state path. */
+export function resolveTuiAlertStatePath(env = process.env, explicitPath = null) {
+  if (explicitPath?.trim()) {
+    return explicitPath.trim();
+  }
+  const envPath = env.HERDR_TOKENMAXX_STATE_PATH?.trim();
+  if (envPath) {
+    return envPath;
+  }
+  const pluginStateDir = env.HERDR_PLUGIN_STATE_DIR?.trim();
+  if (pluginStateDir) {
+    return path.join(pluginStateDir, "tokenmaxx-tui-alerts.json");
+  }
+  const cacheBase = env.XDG_CACHE_HOME?.trim() || path.join(os.homedir(), ".cache");
+  return path.join(cacheBase, "ccstat", "herdr-tui-alerts.json");
 }
 
 export function validatePosition(position = "top-right") {
@@ -85,23 +128,30 @@ export function stripAnsi(text) {
 
 /** Truncate text safely by Unicode code points. */
 export function truncateText(text, maxLen) {
+  const limit = Math.max(0, Number(maxLen) || 0);
   const chars = Array.from(String(text ?? ""));
-  if (chars.length <= maxLen) {
+  if (chars.length <= limit) {
     return chars.join("");
   }
-  if (maxLen <= 1) {
-    return chars.slice(0, Math.max(0, maxLen)).join("");
+  if (limit <= 1) {
+    return chars.slice(0, limit).join("");
   }
-  return `${chars.slice(0, maxLen - 1).join("")}…`;
+  return `${chars.slice(0, limit - 1).join("")}…`;
+}
+
+/** Collapse escape sequences and whitespace to a single line. */
+export function sanitizeSingleLine(text) {
+  return stripAnsi(text).replace(/\s+/g, " ").trim();
 }
 
 /** Sanitize and bound single-line output for Herdr `tab_bar_right`. */
-export function formatStatusline(rawOutput, maxLen = 96) {
-  const clean = stripAnsi(rawOutput).replace(/\s+/g, " ").trim();
+export function formatStatusline(rawOutput, maxLen = MAX_HERDR_STATUSLINE_LEN) {
+  const clean = sanitizeSingleLine(rawOutput);
   if (!clean) {
     return "quota: unavailable";
   }
-  return truncateText(clean, Math.max(16, Number(maxLen) || 96));
+  const bound = Math.max(16, Number(maxLen) || MAX_HERDR_STATUSLINE_LEN);
+  return truncateText(clean, bound);
 }
 
 /** Map snake_case pacing state into compact tag matching ccstat output. */
@@ -124,6 +174,24 @@ export function stateShortTag(state) {
   }
 }
 
+/** Urgency rank matching `PacingState::urgency_rank`. */
+export function stateUrgencyRank(state) {
+  switch (state) {
+    case "push_hard":
+      return 5;
+    case "exhausted":
+      return 4;
+    case "throttle":
+      return 3;
+    case "upgrade_tier":
+      return 2;
+    case "on_pace":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 /** Human-readable kickoff recommendation label matching `SuggestedAction`. */
 export function actionLabel(suggestedAction) {
   switch (suggestedAction) {
@@ -142,18 +210,17 @@ export function actionLabel(suggestedAction) {
   }
 }
 
-/** Format display countdown from precomputed `resets_in_secs` or ISO timestamp. */
+/** Format display countdown from dynamic `resets_at` (preferred) or static `resets_in_secs`. */
 export function formatResetCountdown(resetsInSecs, resetsAt = null, nowMs = Date.now()) {
-  let secs =
-    typeof resetsInSecs === "number" && Number.isFinite(resetsInSecs)
-      ? Math.trunc(resetsInSecs)
-      : null;
-
-  if (secs === null && resetsAt) {
+  let secs = null;
+  if (resetsAt) {
     const targetMs = Date.parse(resetsAt);
     if (Number.isFinite(targetMs)) {
       secs = Math.trunc((targetMs - nowMs) / 1000);
     }
+  }
+  if (secs === null && typeof resetsInSecs === "number" && Number.isFinite(resetsInSecs)) {
+    secs = Math.trunc(resetsInSecs);
   }
 
   if (secs === null) {
@@ -181,6 +248,23 @@ export function renderProgressBar(remainingPct, width = 10) {
   return `[${"█".repeat(filled)}${"░".repeat(Math.max(0, width - filled))}]`;
 }
 
+function shortProviderLabel(bucket) {
+  const prov = String(bucket?.provider || "quota");
+  const shortProv =
+    prov === "antigravity"
+      ? "agy"
+      : prov === "cliproxy"
+        ? "cpa"
+        : prov;
+  const acct =
+    bucket?.account &&
+    bucket.account !== "default" &&
+    bucket.account !== bucket.provider
+      ? `:${bucket.account}`
+      : "";
+  return `${shortProv}${acct}`;
+}
+
 function formatProviderDisplay(bucket) {
   const base =
     !bucket.account ||
@@ -199,6 +283,142 @@ function formatProviderDisplay(bucket) {
   return base;
 }
 
+function filterBucketsByProvider(snapshot, provider) {
+  const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
+  if (!provider || provider === "all") {
+    return buckets;
+  }
+  const target = provider.trim().toLowerCase();
+  return buckets.filter((b) => String(b?.provider || "").toLowerCase() === target);
+}
+
+/** Check snapshot freshness relative to `stale_after_secs`. */
+export function evaluateSnapshotFreshness(snapshot, nowMs = Date.now()) {
+  const staleAfterSecs = Math.max(5, Number(snapshot?.stale_after_secs) || 60);
+  const generatedMs = Date.parse(snapshot?.generated_at || "");
+  if (!Number.isFinite(generatedMs)) {
+    return { ageSecs: Number.POSITIVE_INFINITY, fresh: false, stale: true, staleAfterSecs };
+  }
+  const ageSecs = Math.max(0, (nowMs - generatedMs) / 1000);
+  return {
+    ageSecs,
+    fresh: ageSecs <= staleAfterSecs,
+    stale: ageSecs > staleAfterSecs * 3,
+    staleAfterSecs,
+  };
+}
+
+/** Format a <= 78-char compact statusline directly from a `QuotaSnapshot` with dynamic resets. */
+export function formatCompactSnapshotStatusline(
+  snapshot,
+  { provider = null, maxLen = MAX_HERDR_STATUSLINE_LEN, nowMs = Date.now(), forceStale = false } = {},
+) {
+  const bound = Math.min(
+    MAX_HERDR_STATUSLINE_LEN,
+    Math.max(16, Number(maxLen) || MAX_HERDR_STATUSLINE_LEN),
+  );
+  const buckets = filterBucketsByProvider(snapshot, provider)
+    .slice()
+    .sort((a, b) => {
+      const rankDiff = stateUrgencyRank(b?.pacing?.state) - stateUrgencyRank(a?.pacing?.state);
+      if (rankDiff !== 0) return rankDiff;
+      const pctDiff = (Number(b?.remaining_pct) || 0) - (Number(a?.remaining_pct) || 0);
+      if (pctDiff !== 0) return pctDiff;
+      return String(a?.id || "").localeCompare(String(b?.id || ""));
+    });
+
+  if (buckets.length === 0) {
+    return "quota: none";
+  }
+
+  const { stale } = evaluateSnapshotFreshness(snapshot, nowMs);
+  const staleSuffix = forceStale || stale ? " [STALE]" : "";
+  const budget = Math.max(16, bound - Array.from(staleSuffix).length);
+
+  const segments = buckets.map((b) => {
+    const label = shortProviderLabel(b);
+    const pct = Math.round(Math.max(0, Math.min(100, Number(b.remaining_pct) || 0)));
+    const reset = formatResetCountdown(b.resets_in_secs, b.resets_at ?? null, nowMs);
+    const tag = stateShortTag(b.pacing?.state);
+    const resetPart = reset !== "-" ? ` (${reset})` : "";
+    return `${label} ${b.window_label} ${pct}%${resetPart} [${tag}]`;
+  });
+
+  let joined = segments[0];
+  for (let i = 1; i < segments.length; i += 1) {
+    const candidate = `${joined} | ${segments[i]}`;
+    if (Array.from(candidate).length <= budget) {
+      joined = candidate;
+    } else {
+      break;
+    }
+  }
+
+  return `${truncateText(joined, budget)}${staleSuffix}`;
+}
+
+/** Format a compact <= 48-char token for Herdr sidebar `$quota`. */
+export function formatSidebarQuotaToken(
+  snapshot,
+  { provider = null, maxLen = MAX_HERDR_SIDEBAR_TOKEN_LEN, nowMs = Date.now() } = {},
+) {
+  const bound = Math.min(
+    MAX_HERDR_SIDEBAR_TOKEN_LEN,
+    Math.max(12, Number(maxLen) || MAX_HERDR_SIDEBAR_TOKEN_LEN),
+  );
+  const buckets = filterBucketsByProvider(snapshot, provider)
+    .slice()
+    .sort((a, b) => stateUrgencyRank(b?.pacing?.state) - stateUrgencyRank(a?.pacing?.state));
+  if (buckets.length === 0) {
+    return "quota: none";
+  }
+  const top = buckets[0];
+  const tag = stateShortTag(top.pacing?.state);
+  const pct = Math.round(Math.max(0, Math.min(100, Number(top.remaining_pct) || 0)));
+  const reset = formatResetCountdown(top.resets_in_secs, top.resets_at ?? null, nowMs);
+  const suffix = reset !== "-" ? ` (${reset})` : "";
+  const { stale } = evaluateSnapshotFreshness(snapshot, nowMs);
+  const staleMark = stale ? "!" : "";
+  return truncateText(
+    `${tag}${staleMark} ${shortProviderLabel(top)} ${top.window_label} ${pct}%${suffix}`,
+    bound,
+  );
+}
+
+function defaultReadFile(filePath) {
+  return fs.readFileSync(filePath, "utf8");
+}
+
+function defaultWriteFileAtomic(filePath, text) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+/** Read and parse a cached `QuotaSnapshot`, returning null if missing or invalid. */
+export function readCachedSnapshot(
+  cachePath,
+  { readFile = defaultReadFile } = {},
+) {
+  if (!cachePath) {
+    return null;
+  }
+  try {
+    const raw = readFile(cachePath);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.buckets)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function padRight(text, width) {
   const str = truncateText(text, width);
   const len = Array.from(str).length;
@@ -214,7 +434,7 @@ function padLeft(text, width) {
 /** Render a Herdr popup dashboard frame purely from `ccstat quota --json`. */
 export function renderPopupDashboard(
   snapshot,
-  { width = 98, statusMessage = "" } = {},
+  { width = 98, statusMessage = "", nowMs = Date.now() } = {},
 ) {
   const maxWidth = Math.max(72, Number(width) || 98);
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
@@ -258,7 +478,7 @@ export function renderPopupDashboard(
       const win = b.plan_type ? `${b.window_label} (${b.plan_type})` : b.window_label;
       const pct = Math.round(Math.max(0, Math.min(100, Number(b.remaining_pct) || 0)));
       const bar = `${renderProgressBar(pct, 10)} ${padLeft(`${pct}%`, 4)}`;
-      const reset = formatResetCountdown(b.resets_in_secs, b.resets_at ?? null);
+      const reset = formatResetCountdown(b.resets_in_secs, b.resets_at ?? null, nowMs);
       const state = stateShortTag(b.pacing?.state);
       lines.push(
         `${padRight(prov, provWidth)}  ${padRight(win, 10)}  ${padRight(bar, 19)}  ${padLeft(reset, 8)}  ${state}`,
@@ -274,7 +494,13 @@ export function renderPopupDashboard(
           detail: a.detail,
         }))
       : buckets
-          .filter((b) => b.pacing && ["push_hard", "upgrade_tier", "throttle", "exhausted"].includes(b.pacing.state))
+          .filter(
+            (b) =>
+              b.pacing &&
+              ["push_hard", "upgrade_tier", "throttle", "exhausted"].includes(
+                b.pacing.state,
+              ),
+          )
           .map((b) => ({
             state: b.pacing.state,
             action: b.pacing.suggested_action,
@@ -343,7 +569,7 @@ function resolveAlertSound(state, requestedSound) {
   }
 }
 
-/** Convert a `TokenmaxxAlert` into structured `herdr notification show` parameters. */
+/** Convert a single `TokenmaxxAlert` into bounded `herdr notification show` parameters. */
 export function mapAlertToNotification(
   alert,
   { position = "top-right", sound = "auto", nowMs = Date.now() } = {},
@@ -358,18 +584,23 @@ export function mapAlertToNotification(
       ? `:${alert.account}`
       : "";
   const pct = Math.round(Number(alert?.remaining_pct) || 0);
-  const title = `Tokenmaxx ${tag}: ${alert?.provider || "quota"}${accountSuffix} ${alert?.window_label || ""} (${pct}% left)`.replace(
-    /\s+/g,
-    " ",
+  const title = truncateText(
+    sanitizeSingleLine(
+      `Tokenmaxx ${tag}: ${alert?.provider || "quota"}${accountSuffix} ${alert?.window_label || ""} (${pct}% left)`,
+    ),
+    MAX_HERDR_TITLE_LEN,
   );
 
   const action = actionLabel(alert?.suggested_action);
   const reset = formatResetCountdown(null, alert?.resets_at ?? null, nowMs);
   const resetClause = reset !== "-" ? ` (resets in ${reset})` : "";
-  const detail = String(alert?.detail || alert?.headline || "").replace(/\s+/g, " ").trim();
-  const body = detail
-    ? `Action: ${action}${resetClause} — ${detail}`
-    : `Action: ${action}${resetClause}`;
+  const detail = sanitizeSingleLine(alert?.detail || alert?.headline || "");
+  const body = truncateText(
+    detail
+      ? `Action: ${action}${resetClause} — ${detail}`
+      : `Action: ${action}${resetClause}`,
+    MAX_HERDR_BODY_LEN,
+  );
 
   const args = [
     "notification",
@@ -392,18 +623,98 @@ export function mapAlertToNotification(
   };
 }
 
-/** Summarize top quota status as a quiet toast payload for manual trigger. */
+/** Coalesce 1..N actionable alerts into a single rate-limit-safe Herdr notification. */
+export function coalesceAlertsToNotification(
+  alerts,
+  { position = "top-right", sound = "auto", nowMs = Date.now() } = {},
+) {
+  const validPos = validatePosition(position);
+  const sorted = (Array.isArray(alerts) ? alerts : [])
+    .slice()
+    .sort((a, b) => {
+      const rankDiff = stateUrgencyRank(b?.state) - stateUrgencyRank(a?.state);
+      if (rankDiff !== 0) return rankDiff;
+      return (Number(b?.remaining_pct) || 0) - (Number(a?.remaining_pct) || 0);
+    });
+
+  if (sorted.length === 0) {
+    throw new Error("coalesceAlertsToNotification requires at least one alert.");
+  }
+  if (sorted.length === 1) {
+    return mapAlertToNotification(sorted[0], { position: validPos, sound, nowMs });
+  }
+
+  const top = sorted[0];
+  let resolvedSound = resolveAlertSound(top?.state, sound);
+  if (validateSound(sound) === "auto") {
+    for (const alert of sorted) {
+      const candidate = resolveAlertSound(alert?.state, "auto");
+      if (candidate === "request") {
+        resolvedSound = "request";
+        break;
+      }
+      if (candidate === "done" && resolvedSound === "none") {
+        resolvedSound = "done";
+      }
+    }
+  }
+
+  const topTag = stateShortTag(top?.state);
+  const title = truncateText(
+    sanitizeSingleLine(
+      `Tokenmaxx ${topTag}: ${sorted.length} alerts — ${shortProviderLabel(top)} ${top?.window_label || ""} (${Math.round(Number(top?.remaining_pct) || 0)}% left)`,
+    ),
+    MAX_HERDR_TITLE_LEN,
+  );
+
+  const segments = sorted.slice(0, 4).map((a) => {
+    const pct = Math.round(Number(a?.remaining_pct) || 0);
+    const reset = formatResetCountdown(null, a?.resets_at ?? null, nowMs);
+    const resetClause = reset !== "-" ? ` ${reset}` : "";
+    return `${stateShortTag(a?.state)} ${shortProviderLabel(a)} ${a?.window_label || ""} ${pct}%${resetClause}`;
+  });
+  const extra = sorted.length > 4 ? ` +${sorted.length - 4} more` : "";
+  const body = truncateText(
+    sanitizeSingleLine(
+      `Action: ${actionLabel(top?.suggested_action)} — ${segments.join(" · ")}${extra}`,
+    ),
+    MAX_HERDR_BODY_LEN,
+  );
+
+  return {
+    title,
+    body,
+    position: validPos,
+    sound: resolvedSound,
+    args: [
+      "notification",
+      "show",
+      title,
+      "--body",
+      body,
+      "--position",
+      validPos,
+      "--sound",
+      resolvedSound,
+    ],
+  };
+}
+
+/** Summarize top quota status as a single-line quiet toast payload (<= 80/240 chars). */
 export function mapSnapshotToSummaryNotification(
   snapshot,
-  { position = "top-right" } = {},
+  { position = "top-right", nowMs = Date.now() } = {},
 ) {
   const validPos = validatePosition(position);
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
   const alerts = Array.isArray(snapshot?.alerts) ? snapshot.alerts : [];
 
   if (buckets.length === 0) {
-    const title = "Tokenmaxx: no active quota buckets";
-    const body = "Run `ccstat quota` to verify configured providers.";
+    const title = truncateText("Tokenmaxx: no active quota buckets", MAX_HERDR_TITLE_LEN);
+    const body = truncateText(
+      "Run `ccstat quota` to verify configured providers.",
+      MAX_HERDR_BODY_LEN,
+    );
     return {
       title,
       body,
@@ -423,22 +734,26 @@ export function mapSnapshotToSummaryNotification(
     };
   }
 
-  const title =
-    alerts.length > 0
-      ? `Tokenmaxx: ${alerts.length} alert(s) across ${buckets.length} windows`
-      : `Tokenmaxx: ${buckets.length} quota windows on pace`;
+  const title = truncateText(
+    sanitizeSingleLine(
+      alerts.length > 0
+        ? `Tokenmaxx: ${alerts.length} alert(s) across ${buckets.length} windows`
+        : `Tokenmaxx: ${buckets.length} quota windows on pace`,
+    ),
+    MAX_HERDR_TITLE_LEN,
+  );
 
   const topLines = buckets
     .slice(0, 4)
     .map((b) => {
       const pct = Math.round(Number(b.remaining_pct) || 0);
-      const reset = formatResetCountdown(b.resets_in_secs, b.resets_at ?? null);
-      return `${formatProviderDisplay(b)} ${b.window_label}: ${pct}% left (${reset}) [${stateShortTag(b.pacing?.state)}]`;
+      const reset = formatResetCountdown(b.resets_in_secs, b.resets_at ?? null, nowMs);
+      return `${shortProviderLabel(b)} ${b.window_label}: ${pct}% (${reset}) [${stateShortTag(b.pacing?.state)}]`;
     })
-    .join(" | ");
+    .join(" · ");
 
-  const body =
-    alerts[0]?.detail ? `${alerts[0].detail}\n${topLines}` : topLines;
+  const rawBody = alerts[0]?.detail ? `${alerts[0].detail} — ${topLines}` : topLines;
+  const body = truncateText(sanitizeSingleLine(rawBody), MAX_HERDR_BODY_LEN);
 
   return {
     title,
@@ -459,24 +774,134 @@ export function mapSnapshotToSummaryNotification(
   };
 }
 
-/** Fetch compact statusline text from `ccstat quota --statusline`. */
+/** Parse Herdr `notification show` CLI JSON envelope accurately. */
+export function parseHerdrNotificationResult(cmdRes) {
+  if (!cmdRes?.ok) {
+    return {
+      shown: false,
+      suppressed: false,
+      reason: cmdRes?.stderr?.trim() || `herdr notification exit ${cmdRes?.code ?? 1}`,
+    };
+  }
+  const raw = String(cmdRes.stdout || "").trim();
+  if (!raw) {
+    return {
+      shown: false,
+      suppressed: true,
+      reason: "unverified_output",
+    };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    const resultObj = parsed?.result && typeof parsed.result === "object" ? parsed.result : parsed;
+    const shown = resultObj?.shown === true;
+    const reason =
+      typeof resultObj?.reason === "string" && resultObj.reason.trim()
+        ? resultObj.reason.trim()
+        : shown
+          ? "shown"
+          : "suppressed";
+    return {
+      shown,
+      suppressed: !shown,
+      reason,
+    };
+  } catch {
+    return {
+      shown: false,
+      suppressed: true,
+      reason: "unverified_output",
+    };
+  }
+}
+
+export function loadTuiAlertState(statePath, { readFile = defaultReadFile } = {}) {
+  const empty = { schema_version: 1, buckets: {} };
+  if (!statePath) {
+    return empty;
+  }
+  try {
+    const raw = readFile(statePath);
+    if (!raw) {
+      return empty;
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.buckets !== "object") {
+      return empty;
+    }
+    return { schema_version: 1, buckets: { ...parsed.buckets } };
+  } catch {
+    return empty;
+  }
+}
+
+export function shouldTriggerTuiAlert(
+  alert,
+  prevRecord,
+  { cooldownSecs = DEFAULT_COOLDOWN_SECS, noCooldown = false, nowMs = Date.now() } = {},
+) {
+  if (noCooldown || !prevRecord) {
+    return true;
+  }
+  if (stateUrgencyRank(alert?.state) > stateUrgencyRank(prevRecord.state)) {
+    return true;
+  }
+  const prevResetMs = prevRecord.resets_at ? Date.parse(prevRecord.resets_at) : Number.NaN;
+  const nextResetMs = alert?.resets_at ? Date.parse(alert.resets_at) : Number.NaN;
+  if (Number.isFinite(nextResetMs) && (!Number.isFinite(prevResetMs) || Math.abs(nextResetMs - prevResetMs) > 60_000)) {
+    return true;
+  }
+  const prevAlertMs = prevRecord.alerted_at ? Date.parse(prevRecord.alerted_at) : Number.NaN;
+  if (!Number.isFinite(prevAlertMs)) {
+    return true;
+  }
+  return (nowMs - prevAlertMs) / 1000 >= Math.max(1, Number(cooldownSecs) || DEFAULT_COOLDOWN_SECS);
+}
+
+/** Fetch cache-first compact statusline for Herdr `tab_bar_right` (<= 78 chars). */
 export async function runStatuslineFlow({
   execCommand = runBoundedCommand,
+  readFile = defaultReadFile,
   ccstatBin = resolveCcstatBin(),
+  cachePath = null,
   provider = null,
-  maxLen = 96,
-  timeoutMs = 5000,
+  maxLen = MAX_HERDR_STATUSLINE_LEN,
+  timeoutMs = 2500,
   env = process.env,
+  nowMs = Date.now(),
 } = {}) {
+  const resolvedCache = cachePath || resolveQuotaCachePath(env);
+  const cached = readCachedSnapshot(resolvedCache, { readFile });
+
+  if (cached) {
+    const freshness = evaluateSnapshotFreshness(cached, nowMs);
+    if (freshness.fresh) {
+      return formatCompactSnapshotStatusline(cached, { provider, maxLen, nowMs });
+    }
+  }
+
   const args = ["quota", "--statusline"];
   if (provider && provider !== "all") {
     args.push("--provider", provider);
   }
-  const res = await execCommand(ccstatBin, args, { timeoutMs, env });
-  if (!res.ok) {
-    return "quota: unavailable";
+  const res = await execCommand(ccstatBin, args, {
+    timeoutMs: Math.min(Number(timeoutMs) || 2500, 3000),
+    env,
+  });
+  if (res.ok && sanitizeSingleLine(res.stdout)) {
+    return formatStatusline(res.stdout, Math.min(MAX_HERDR_STATUSLINE_LEN, maxLen));
   }
-  return formatStatusline(res.stdout, maxLen);
+
+  if (cached) {
+    return formatCompactSnapshotStatusline(cached, {
+      provider,
+      maxLen,
+      nowMs,
+      forceStale: true,
+    });
+  }
+
+  return "quota: unavailable";
 }
 
 /** Fetch full JSON snapshot via `ccstat quota --json`. */
@@ -504,41 +929,103 @@ export async function fetchQuotaSnapshot({
   return JSON.parse(res.stdout);
 }
 
-/** Poll `ccstat quota --alerts-only --json` and dispatch Herdr notifications for active alerts. */
+/** Best-effort wake signal to any shown Herdr Desktop `tokenmaxx` mod copy. */
+export async function wakeHerdrDesktop({
+  execCommand = runBoundedCommand,
+  herdrAppBin = resolveHerdrAppBin(),
+  command = "tokenmaxx.refresh",
+  timeoutMs = 3000,
+  env = process.env,
+} = {}) {
+  return execCommand(herdrAppBin, ["do", command], { timeoutMs, env });
+}
+
+/** Escape string safely for AppleScript double-quoted string literal. */
+function escapeAppleScriptString(text) {
+  return String(text ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"');
+}
+
+/** Best-effort macOS native notification fallback for when Desktop/TUI toast is hidden. */
+export async function dispatchMacOsNotification(
+  note,
+  {
+    execCommand = runBoundedCommand,
+    platform = process.platform,
+    timeoutMs = 4000,
+    env = process.env,
+  } = {},
+) {
+  if (platform !== "darwin") {
+    return { ok: false, method: "unsupported_platform" };
+  }
+  const tn = await execCommand(
+    "terminal-notifier",
+    [
+      "-title",
+      note.title,
+      "-message",
+      note.body,
+      "-group",
+      "ccstat.tokenmaxx",
+    ],
+    { timeoutMs, env },
+  );
+  if (tn.ok) {
+    return { ok: true, method: "terminal-notifier" };
+  }
+  const script = `display notification "${escapeAppleScriptString(note.body)}" with title "${escapeAppleScriptString(note.title)}"`;
+  const osa = await execCommand("osascript", ["-e", script], { timeoutMs, env });
+  return { ok: osa.ok, method: "osascript", error: osa.ok ? null : osa.stderr };
+}
+
+/** Poll `ccstat quota --alerts-only --json --no-cooldown --no-webhook` and dispatch coalesced Herdr alert. */
 export async function runNotifyFlow({
   execCommand = runBoundedCommand,
+  readFile = defaultReadFile,
+  writeFile = defaultWriteFileAtomic,
   ccstatBin = resolveCcstatBin(),
   herdrBin = resolveHerdrBin(),
+  herdrAppBin = resolveHerdrAppBin(),
   provider = null,
   noCache = false,
   noCooldown = false,
+  cooldownSecs = DEFAULT_COOLDOWN_SECS,
+  statePath = null,
   dryRun = false,
+  wakeDesktop = false,
+  notifyOs = false,
   position = "top-right",
   sound = "auto",
   timeoutMs = 10000,
   env = process.env,
+  platform = process.platform,
   nowMs = Date.now(),
 } = {}) {
   const validPosition = validatePosition(position);
   const validSound = validateSound(sound);
+  const resolvedStatePath = resolveTuiAlertStatePath(env, statePath);
 
-  const args = ["quota", "--alerts-only", "--json"];
+  const args = ["quota", "--alerts-only", "--json", "--no-cooldown", "--no-webhook"];
   if (provider && provider !== "all") {
     args.push("--provider", provider);
   }
   if (noCache) {
     args.push("--no-cache");
   }
-  if (noCooldown) {
-    args.push("--no-cooldown");
-  }
 
   const res = await execCommand(ccstatBin, args, { timeoutMs, env });
   if (!res.ok) {
     return {
       ok: false,
+      shown: 0,
+      suppressed: 0,
+      reason: "ccstat_error",
       dispatched: 0,
       notifications: [],
+      alertsEvaluated: [],
+      alertsTriggered: [],
       providerErrors: [],
       error: `ccstat failed (exit ${res.code}): ${res.stderr.trim() || "unknown error"}`,
     };
@@ -550,68 +1037,108 @@ export async function runNotifyFlow({
   } catch (err) {
     return {
       ok: false,
+      shown: 0,
+      suppressed: 0,
+      reason: "invalid_json",
       dispatched: 0,
       notifications: [],
+      alertsEvaluated: [],
+      alertsTriggered: [],
       providerErrors: [],
       error: `Invalid JSON from ccstat: ${err.message}`,
     };
   }
 
-  const alerts = Array.isArray(parsed?.alerts) ? parsed.alerts : [];
+  const candidateAlerts = Array.isArray(parsed?.alerts) ? parsed.alerts : [];
   const providerErrors = Array.isArray(parsed?.provider_errors)
     ? parsed.provider_errors
     : [];
 
-  if (alerts.length === 0) {
+  const tuiState = loadTuiAlertState(resolvedStatePath, { readFile });
+  const dueAlerts = candidateAlerts.filter((alert) => {
+    const key = alert?.bucket_id || alert?.alert_id;
+    return shouldTriggerTuiAlert(alert, tuiState.buckets[key], {
+      cooldownSecs,
+      noCooldown,
+      nowMs,
+    });
+  });
+
+  if (dueAlerts.length === 0) {
     return {
       ok: true,
+      shown: 0,
+      suppressed: 0,
+      reason: candidateAlerts.length > 0 ? "cooldown" : "none",
       dispatched: 0,
       notifications: [],
+      alertsEvaluated: candidateAlerts,
+      alertsTriggered: [],
       providerErrors,
       error: null,
     };
   }
 
-  const notifications = alerts.map((alert) =>
-    mapAlertToNotification(alert, {
-      position: validPosition,
-      sound: validSound,
-      nowMs,
-    }),
-  );
+  const note = coalesceAlertsToNotification(dueAlerts, {
+    position: validPosition,
+    sound: validSound,
+    nowMs,
+  });
 
   if (dryRun) {
     return {
       ok: true,
+      shown: 0,
+      suppressed: 0,
+      reason: "dry_run",
       dispatched: 0,
-      notifications,
+      notifications: [note],
+      alertsEvaluated: candidateAlerts,
+      alertsTriggered: dueAlerts,
       providerErrors,
       error: null,
     };
   }
 
-  let dispatched = 0;
-  const dispatchErrors = [];
-  for (const note of notifications) {
-    const notifyRes = await execCommand(herdrBin, note.args, {
-      timeoutMs: 5000,
-      env,
-    });
-    if (notifyRes.ok) {
-      dispatched += 1;
-    } else {
-      dispatchErrors.push(
-        notifyRes.stderr.trim() || `herdr notification exit ${notifyRes.code}`,
-      );
+  const notifyRes = await execCommand(herdrBin, note.args, {
+    timeoutMs: 5000,
+    env,
+  });
+  const outcome = parseHerdrNotificationResult(notifyRes);
+
+  if (outcome.shown) {
+    const emittedIso = new Date(nowMs).toISOString();
+    for (const alert of dueAlerts) {
+      const key = alert?.bucket_id || alert?.alert_id;
+      if (key) {
+        tuiState.buckets[key] = {
+          state: alert.state,
+          resets_at: alert.resets_at ?? null,
+          alerted_at: emittedIso,
+        };
+      }
     }
+    writeFile(resolvedStatePath, `${JSON.stringify(tuiState, null, 2)}\n`);
+  }
+
+  if (wakeDesktop) {
+    await wakeHerdrDesktop({ execCommand, herdrAppBin, env }).catch(() => {});
+  }
+  if (notifyOs) {
+    await dispatchMacOsNotification(note, { execCommand, platform, env }).catch(() => {});
   }
 
   return {
-    ok: dispatchErrors.length === 0,
-    dispatched,
-    notifications,
+    ok: notifyRes.ok,
+    shown: outcome.shown ? 1 : 0,
+    suppressed: outcome.shown ? 0 : 1,
+    reason: outcome.reason,
+    dispatched: outcome.shown ? 1 : 0,
+    notifications: [note],
+    alertsEvaluated: candidateAlerts,
+    alertsTriggered: dueAlerts,
     providerErrors,
-    error: dispatchErrors.length > 0 ? dispatchErrors.join("; ") : null,
+    error: notifyRes.ok ? null : outcome.reason,
   };
 }
 
@@ -626,6 +1153,7 @@ export async function runSummaryFlow({
   position = "top-right",
   timeoutMs = 10000,
   env = process.env,
+  nowMs = Date.now(),
 } = {}) {
   const snapshot = await fetchQuotaSnapshot({
     execCommand,
@@ -635,20 +1163,166 @@ export async function runSummaryFlow({
     timeoutMs,
     env,
   });
-  const notification = mapSnapshotToSummaryNotification(snapshot, { position });
+  const notification = mapSnapshotToSummaryNotification(snapshot, { position, nowMs });
   if (dryRun) {
-    return { ok: true, dispatched: 0, notification, error: null };
+    return {
+      ok: true,
+      shown: 0,
+      suppressed: 0,
+      reason: "dry_run",
+      dispatched: 0,
+      notification,
+      error: null,
+    };
   }
   const notifyRes = await execCommand(herdrBin, notification.args, {
     timeoutMs: 5000,
     env,
   });
+  const outcome = parseHerdrNotificationResult(notifyRes);
   return {
     ok: notifyRes.ok,
-    dispatched: notifyRes.ok ? 1 : 0,
+    shown: outcome.shown ? 1 : 0,
+    suppressed: outcome.shown ? 0 : 1,
+    reason: outcome.reason,
+    dispatched: outcome.shown ? 1 : 0,
     notification,
-    error: notifyRes.ok
-      ? null
-      : notifyRes.stderr.trim() || `herdr notification exit ${notifyRes.code}`,
+    error: notifyRes.ok ? null : outcome.reason,
+  };
+}
+
+function extractWorkspaceIdsFromSnapshot(rawJson) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  const root = parsed?.result && typeof parsed.result === "object" ? parsed.result : parsed;
+  const list = Array.isArray(root?.workspaces)
+    ? root.workspaces
+    : Array.isArray(root?.spaces)
+      ? root.spaces
+      : [];
+  return list
+    .map((item) => item?.id || item?.workspace_id)
+    .filter((id) => typeof id === "string" && id.trim().length > 0);
+}
+
+/** Sync `$quota` token onto Herdr workspace metadata (`herdr workspace report-metadata`). */
+export async function runSyncSidebarFlow({
+  execCommand = runBoundedCommand,
+  readFile = defaultReadFile,
+  ccstatBin = resolveCcstatBin(),
+  herdrBin = resolveHerdrBin(),
+  cachePath = null,
+  workspaceId = null,
+  ttlMs = 90000,
+  noCache = false,
+  dryRun = false,
+  timeoutMs = 8000,
+  env = process.env,
+  nowMs = Date.now(),
+} = {}) {
+  const resolvedCache = cachePath || resolveQuotaCachePath(env);
+  let snapshot = !noCache ? readCachedSnapshot(resolvedCache, { readFile }) : null;
+  if (!snapshot || !evaluateSnapshotFreshness(snapshot, nowMs).fresh) {
+    try {
+      snapshot = await fetchQuotaSnapshot({
+        execCommand,
+        ccstatBin,
+        noCache,
+        timeoutMs,
+        env,
+      });
+    } catch (err) {
+      if (!snapshot) {
+        return { ok: false, updated: 0, token: null, targets: [], error: err.message };
+      }
+    }
+  }
+
+  const tokenValue = formatSidebarQuotaToken(snapshot, { nowMs });
+
+  let targets = [];
+  if (workspaceId?.trim()) {
+    targets = [workspaceId.trim()];
+  } else if (env.HERDR_WORKSPACE_ID?.trim()) {
+    targets = [env.HERDR_WORKSPACE_ID.trim()];
+  } else if (env.HERDR_ACTIVE_WORKSPACE_ID?.trim()) {
+    targets = [env.HERDR_ACTIVE_WORKSPACE_ID.trim()];
+  } else {
+    const snapRes = await execCommand(herdrBin, ["api", "snapshot", "--json"], {
+      timeoutMs: 3000,
+      env,
+    });
+    if (snapRes.ok) {
+      targets = extractWorkspaceIdsFromSnapshot(snapRes.stdout);
+    }
+  }
+
+  if (targets.length === 0) {
+    return {
+      ok: true,
+      updated: 0,
+      token: tokenValue,
+      targets: [],
+      error: null,
+    };
+  }
+
+  const validTtl = Math.max(5000, Number(ttlMs) || 90000);
+  if (dryRun) {
+    return {
+      ok: true,
+      updated: 0,
+      token: tokenValue,
+      targets,
+      argsList: targets.map((id) => [
+        "workspace",
+        "report-metadata",
+        id,
+        "--source",
+        "plugin:ccstat.tokenmaxx",
+        "--token",
+        `quota=${tokenValue}`,
+        "--ttl-ms",
+        String(validTtl),
+      ]),
+      error: null,
+    };
+  }
+
+  let updated = 0;
+  const errors = [];
+  for (const id of targets) {
+    const res = await execCommand(
+      herdrBin,
+      [
+        "workspace",
+        "report-metadata",
+        id,
+        "--source",
+        "plugin:ccstat.tokenmaxx",
+        "--token",
+        `quota=${tokenValue}`,
+        "--ttl-ms",
+        String(validTtl),
+      ],
+      { timeoutMs: 3000, env },
+    );
+    if (res.ok) {
+      updated += 1;
+    } else {
+      errors.push(res.stderr.trim() || `exit ${res.code}`);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    updated,
+    token: tokenValue,
+    targets,
+    error: errors.length > 0 ? errors.join("; ") : null,
   };
 }

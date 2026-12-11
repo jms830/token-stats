@@ -1,0 +1,16 @@
+{
+  "description": "Insert this block immediately above `sidebar-footer` inside a personal clone of ~/.config/herdr-app/layouts/main.json (for example layouts/main-tokenmaxx.json).",
+  "block": {
+    "id": "tokenmaxx-meter",
+    "type": "block",
+    "size": { "px": 54 },
+    "content": {
+      "mod": "tokenmaxx",
+      "props": {
+        "view": "sidebar",
+        "toastOwner": true,
+        "dockBadge": false
+      }
+    }
+  }
+}

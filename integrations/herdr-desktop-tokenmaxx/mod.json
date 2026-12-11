@@ -1,0 +1,27 @@
+{
+  "place": "none",
+  "title": "Tokenmaxx Quota",
+  "overlay": {
+    "kind": "dialog",
+    "width": 740,
+    "height": 540
+  },
+  "palette": [
+    {
+      "title": "Tokenmaxx: Open Quota Dashboard",
+      "command": "mod.open",
+      "args": { "name": "tokenmaxx" },
+      "words": "quota tokens pacing headroom push maxx"
+    },
+    {
+      "title": "Tokenmaxx: Refresh Quota Now",
+      "command": "tokenmaxx.refresh",
+      "words": "quota refresh sync"
+    },
+    {
+      "title": "Tokenmaxx: Check & Notify Alerts",
+      "command": "tokenmaxx.alert",
+      "words": "quota alert toast notify"
+    }
+  ]
+}
