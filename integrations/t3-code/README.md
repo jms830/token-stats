@@ -1,20 +1,62 @@
-# T3 Code Integration (`ccstat mcp` & Tokenmaxx Kickoffs)
+# T3 Code Integration (`ccstat serve`, `ccstat mcp` UI App & Tokenmaxx Kickoffs)
 
-Connect `ccstat` to **T3 Code** so orchestrator threads can inspect live subscription quotas and active 5-hour spend directly over MCP (`ccstat mcp`), and schedule or webhook-trigger higher-tier / fast-mode project kickoffs when quota windows are about to expire unused.
+Connect `ccstat` to **T3 Code** (`0.1.15-nightly+` for native HTTP quota sources, plus `0.1.5+` for MCP Apps & webhooks) across all three verified T3 Code surfaces:
+
+1. **Native Usage Display (`ccstat serve` → `usageLimitSources` `kind: "http"`)**: Feeds live normalized quota windows across **Codex, Antigravity (Gemini + 3P), Z.ai, CLIProxyAPI, and Claude** straight into T3 Code Nightly's built-in **Usage Dialog** and **Thread Details Usage Panel** (`threadDetailsUsageEnabled: true`).
+2. **Interactive In-Thread Dashboard (`ccstat mcp` → `ui://ccstat/quota`)**: Attaches `_meta.ui.resourceUri` (`ui://ccstat/quota`, `text/html;profile=mcp-app`) to `ccstat_quota` and `ccstat_alerts` so T3 Code renders an interactive theme-matched HTML widget with progress bars, surplus alerts, a copyable kickoff prompt, and a one-click `t3code://new?...` draft launcher.
+3. **Scheduled / Webhook Tokenmaxx Alerts (`t3-tokenmaxx-alert.mjs`)**: Fires deduplicated alerts to T3 Code's verified webhook endpoint (`POST http://127.0.0.1:3773/api/hooks/<taskId>/<token>` locally or `${relayUrl}/v1/hooks/<tunnel>/<taskId>/<token>` over T3 Connect) and optional click-to-open macOS notifications.
+
+---
 
 ## 1. Install `ccstat`
-
-Ensure `ccstat` is on `PATH` (for example `~/.cargo/bin/ccstat`):
 
 ```bash
 cd /Users/taylor/Documents/Projects/03-tools/token-stats
 cargo install --path .
-ccstat mcp --help
+ccstat serve --help
 ```
 
-## 2. Register `ccstat mcp` in T3 Code
+---
 
-In a T3 Code thread, you can ask your orchestrator agent to register it via `t3_mcp_server_update`, or add it under **Settings → MCP Servers** using [`mcp-config.example.json`](./mcp-config.example.json):
+## 2. Native Usage UI in T3 Code Nightly (`ccstat serve`)
+
+Start the loopback HTTP quota server (optionally via the LaunchAgent template [`ccstat-serve.launchd.plist.example`](./ccstat-serve.launchd.plist.example)):
+
+```bash
+# Unauthenticated loopback (or set CCSTAT_SERVE_TOKEN for Bearer auth):
+ccstat serve --bind 127.0.0.1:8787
+```
+
+Endpoints exposed:
+- `GET /health` → `{"status":"ok","schema_version":1}` (unauthenticated)
+- `GET /v1/quota-accounts` → T3 Code Nightly `HttpQuotaResponse` (`{ version: 1, accounts: [...] }`, tagging urgent windows with `[PUSH! · tokenmaxx]`, `[UPGRADE]`, etc., and setting `providerInstanceId` via `[quota.t3code.provider_instance_map]`)
+- `GET /v1/quota` → Full normalized `QuotaSnapshot`
+- `GET /v1/alerts?deduplicate=1` → Actionable `TokenmaxxAlert` list
+
+Add [`usage-limit-source.example.json`](./usage-limit-source.example.json) in **Settings → Providers → Usage Limit Sources** (requires T3 Code Nightly `0.1.15+`; Beta `0.1.5` does not support `kind: "http"` sources):
+
+```json
+{
+  "usageLimitSources": {
+    "ccstat-tokenmaxx": {
+      "kind": "http",
+      "label": "ccstat Tokenmaxx (All Providers)",
+      "url": "http://127.0.0.1:8787/v1/quota-accounts",
+      "managementKey": "",
+      "enabled": true
+    }
+  },
+  "threadDetailsUsageEnabled": true
+}
+```
+
+> If you set `CCSTAT_SERVE_TOKEN` in the server environment, store the same token in `managementKey` via T3 Code's Providers settings (`t3-code` validates Bearer auth on all `/v1/*` routes).
+
+---
+
+## 3. MCP Server & Interactive MCP App (`ccstat mcp`)
+
+Ask your T3 Code orchestrator to register `ccstat` via `t3_mcp_server_update` (never edit `settings.json` manually for MCP servers while agents are running), or configure [`mcp-config.example.json`](./mcp-config.example.json):
 
 ```json
 {
@@ -30,41 +72,32 @@ In a T3 Code thread, you can ask your orchestrator agent to register it via `t3_
 }
 ```
 
-> `ccstat mcp` routes all tracing output exclusively to `stderr` so `stdout` carries clean newline-delimited JSON-RPC 2.0 frames.
+When a Claude-driver thread invokes `ccstat_quota` or `ccstat_alerts`, T3 Code reads `ui://ccstat/quota` (`text/html;profile=mcp-app`) and renders an inline themed dashboard with live reset timers and a **Launch Flagship Draft** (`t3code://new?...`) button.
 
-### Available MCP Tools
+---
 
-| Tool | Parameters | Purpose |
-| --- | --- | --- |
-| `ccstat_quota` | `provider?: "all" \| "codex" \| "antigravity" \| "zai" \| "cliproxy" \| "claude"`, `no_cache?: boolean` | Full `QuotaSnapshot` with remaining percentages, reset countdowns, credits, and pacing states |
-| `ccstat_alerts` | `provider?: ...`, `no_cache?: boolean`, `deduplicate?: boolean` | Actionable tokenmaxx alerts (`PushHard`, `UpgradeTier`, `Throttle`, `Exhausted`); optional cooldown deduplication |
-| `ccstat_usage_summary` | `days?: 1..365`, `provider?: "all" \| "claude" \| "codex"` | Compact daily spend, top models, and active 5-hour billing block summary |
+## 4. Automated Tokenmaxx Kickoffs (Scheduled Task / Webhook / Deep Link)
 
-## 3. Automated Kickoffs (Scheduled Task or Webhook)
+### Option A — Interval Scheduled Task (`schedule_task`)
+Create a periodic task (`{ "type": "interval", "everyMs": 1800000 }`) using [`kickoff-prompt.example.md`](./kickoff-prompt.example.md) pinned to your target flagship `modelSelection`.
 
-### Option A — T3 Code Scheduled Task (`schedule_task`)
+### Option B — Verified T3 Webhook Trigger (`POST /api/hooks/<taskId>/<token>`)
+1. Create a T3 Code webhook scheduled task (`schedule: { type: "webhook" }`) with:
+   - `filters`: `[{ path: "body.event", op: "equals", value: "ccstat.quota.alerts" }]`
+   - `dedupe`: `{ coalesceKey: "{{body.alert_id}}" }`
+   - Copy the returned webhook URL (only returned at creation time or visible in **Settings → Scheduled tasks**):
+     - Local T3 server: `http://127.0.0.1:3773/api/hooks/<taskId>/<token>`
+     - T3 Connect relay: `${relayUrl}/v1/hooks/<tunnel>/<taskId>/<token>`
+2. Trigger directly from `t3-tokenmaxx-alert.mjs` (uses independent cooldown state `~/.cache/ccstat/t3-tokenmaxx-alerts.json`, signs `X-Tokenmaxx-Signature` if `T3_TOKENMAXX_WEBHOOK_SECRET` is set, and optionally fires a click-to-open macOS notification):
 
-Schedule a periodic check (e.g. every 30 minutes) using [`kickoff-prompt.example.md`](./kickoff-prompt.example.md):
+```bash
+./integrations/t3-code/bin/t3-tokenmaxx-alert.mjs \
+  --webhook-url "http://127.0.0.1:3773/api/hooks/<taskId>/<token>" \
+  --notify-os
+```
 
-- `schedule`: `{ "type": "interval", "everyMs": 1800000 }`
-- The scheduled prompt calls `ccstat_quota` and `ccstat_alerts` (`deduplicate: true`) and launches or upgrades queued work only when actionable surplus exists (`push_hard` or `upgrade_tier`).
+Or run `ccstat serve --bind 127.0.0.1:8787 --alert-interval 300` with `[quota.alerts] webhook_url = "..."` in `~/.config/ccstat/config.toml` to evaluate and dispatch webhooks automatically alongside the HTTP usage source.
 
-### Option B — Webhook-Triggered Kickoff (`ccstat` Alert Webhook → T3 Webhook)
-
-1. Create a T3 Code webhook scheduled task (`schedule: { type: "webhook" }`) scoped to your target project with a safe filter (for example `[{ path: "body.event", op: "equals", value: "ccstat.quota.alerts" }]`).
-2. Add the returned webhook URL (and optional secret env var) to `~/.config/ccstat/config.toml`:
-
-   ```toml
-   [quota.alerts]
-   cooldown_secs = 1800
-   webhook_url = "https://your-t3-connect-host/webhooks/<token>"
-   webhook_secret_env = "T3_TOKENMAXX_WEBHOOK_SECRET"
-   ```
-
-3. Trigger evaluation via `ccstat quota --alerts-only --json` (or `ccstat quota --watch --interval 300 --alerts-only`) so newly escalated `PushHard` / `UpgradeTier` / `Throttle` alerts POST structured `WebhookAlertPayload` JSON to T3 Code.
-
-## 4. Safety Guardrails
-
-- **Explicit opt-in targets only**: Never allow autonomous kickoff prompts to push branches, merge PRs, or edit unapproved repositories without explicit user rules or backlog labels.
-- **Respect cooldowns**: Keep `cooldown_secs = 1800` (30m) and use `deduplicate: true` in automated triggers so repeated polls don't spawn duplicate threads.
-- **No secret leakage**: Never inline raw tokens in prompts or T3 task descriptions; rely on environment variables (`ZAI_API_KEY`, `T3_TOKENMAXX_WEBHOOK_SECRET`, etc.) and `#[serde(skip_serializing)]` / `redact_secrets` in `ccstat`.
+## Safety Guardrails
+- **Explicit opt-in targets only**: Never allow autonomous kickoff prompts to push branches, merge PRs, or edit unapproved repositories.
+- **No secret leakage**: Bearer/webhook/API keys stay in env vars or T3's secret storage and are never printed in alerts or UI HTML.

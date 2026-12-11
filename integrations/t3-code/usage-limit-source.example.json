@@ -1,0 +1,12 @@
+{
+  "usageLimitSources": {
+    "ccstat-tokenmaxx": {
+      "kind": "http",
+      "label": "ccstat Tokenmaxx (All Providers)",
+      "url": "http://127.0.0.1:8787/v1/quota-accounts",
+      "managementKey": "",
+      "enabled": true
+    }
+  },
+  "threadDetailsUsageEnabled": true
+}

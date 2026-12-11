@@ -4,6 +4,7 @@ pub mod alerts;
 pub mod cache;
 pub mod config;
 pub mod engine;
+pub mod http_server;
 pub mod pacing;
 pub mod provider;
 pub mod providers;
@@ -16,9 +17,13 @@ pub use alerts::{
 pub use cache::QuotaCache;
 pub use config::{
     AlertConfig, AntigravityQuotaConfig, ClaudeQuotaConfig, CliproxyHubConfig, CliproxyQuotaConfig,
-    CodexQuotaConfig, QuotaConfig, ZaiQuotaConfig,
+    CodexQuotaConfig, QuotaConfig, T3CodeConfig, ZaiQuotaConfig,
 };
 pub use engine::QuotaEngine;
+pub use http_server::{
+    QuotaHttpServer, T3HttpQuotaAccount, T3HttpQuotaResponse, T3HttpQuotaWindow,
+    snapshot_to_t3_http_quota,
+};
 pub use pacing::{PacingThresholds, build_alerts, compute_pacing};
 pub use provider::{ProviderFetchOutcome, QuotaProvider, RawQuotaBucket};
 pub use types::{

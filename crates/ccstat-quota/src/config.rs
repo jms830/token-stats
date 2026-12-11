@@ -3,6 +3,7 @@
 use crate::pacing::PacingThresholds;
 use ccstat_core::error::{CcstatError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Codex local telemetry quota configuration.
@@ -255,6 +256,26 @@ impl std::fmt::Debug for AlertConfig {
     }
 }
 
+/// Optional provider-to-T3-Code `providerInstanceId` mapping used by `ccstat serve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct T3CodeConfig {
+    pub provider_instance_map: BTreeMap<String, String>,
+}
+
+impl Default for T3CodeConfig {
+    fn default() -> Self {
+        let mut map = BTreeMap::new();
+        map.insert("codex".to_string(), "codex".to_string());
+        map.insert("antigravity".to_string(), "antigravity".to_string());
+        map.insert("claude".to_string(), "claudeAgent".to_string());
+        map.insert("cliproxy".to_string(), "claude-cliproxyapi".to_string());
+        Self {
+            provider_instance_map: map,
+        }
+    }
+}
+
 /// Top-level quota engine configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -268,6 +289,7 @@ pub struct QuotaConfig {
     pub cliproxy: CliproxyQuotaConfig,
     pub claude: ClaudeQuotaConfig,
     pub alerts: AlertConfig,
+    pub t3code: T3CodeConfig,
 }
 
 impl Default for QuotaConfig {
@@ -282,6 +304,7 @@ impl Default for QuotaConfig {
             cliproxy: CliproxyQuotaConfig::default(),
             claude: ClaudeQuotaConfig::default(),
             alerts: AlertConfig::default(),
+            t3code: T3CodeConfig::default(),
         }
     }
 }

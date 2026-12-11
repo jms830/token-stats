@@ -1,5 +1,6 @@
 //! MCP stdio JSON-RPC 2.0 server exposing `ccstat_quota`, `ccstat_alerts`, and `ccstat_usage_summary`.
 
+use crate::ui::{MCP_APP_MIME_TYPE, QUOTA_APP_URI, render_quota_mcp_app_html};
 use crate::usage::{DefaultUsageSummaryProvider, UsageSummaryProvider};
 use ccstat_core::error::Result;
 use ccstat_quota::{QuotaConfig, QuotaEngine, QuotaProviderKind};
@@ -126,10 +127,43 @@ impl McpServer {
             "ping" => Ok(json!({})),
             "tools/list" => Ok(handle_tools_list()),
             "tools/call" => self.handle_tools_call(params).await,
+            "resources/list" => Ok(handle_resources_list()),
+            "resources/read" => self.handle_resources_read(params).await,
             other => Err(RpcError::method_not_found(format!(
                 "Method not found: {other}"
             ))),
         }
+    }
+
+    async fn handle_resources_read(&self, params: Value) -> std::result::Result<Value, RpcError> {
+        let Some(uri) = params.get("uri").and_then(Value::as_str).map(str::trim) else {
+            return Err(RpcError::invalid_params(
+                "resources/read requires string `uri`",
+            ));
+        };
+        if uri != QUOTA_APP_URI {
+            return Err(RpcError::invalid_params(format!(
+                "Unknown MCP App resource URI: {uri}"
+            )));
+        }
+
+        let snapshot = self
+            .engine
+            .collect(None, false)
+            .await
+            .map_err(|err| RpcError::internal(format!("Quota collection failed: {err}")))?;
+        let html = render_quota_mcp_app_html(&snapshot);
+
+        Ok(json!({
+            "contents": [
+                {
+                    "uri": QUOTA_APP_URI,
+                    "mimeType": MCP_APP_MIME_TYPE,
+                    "text": html,
+                    "_meta": mcp_ui_resource_meta()
+                }
+            ]
+        }))
     }
 
     async fn handle_tools_call(&self, params: Value) -> std::result::Result<Value, RpcError> {
@@ -309,6 +343,10 @@ fn handle_initialize(params: Value) -> Value {
         "capabilities": {
             "tools": {
                 "listChanged": false
+            },
+            "resources": {
+                "subscribe": false,
+                "listChanged": false
             }
         },
         "serverInfo": {
@@ -319,12 +357,52 @@ fn handle_initialize(params: Value) -> Value {
     })
 }
 
+fn mcp_ui_tool_meta() -> Value {
+    json!({
+        "ui": {
+            "resourceUri": QUOTA_APP_URI,
+            "prefersBorder": true,
+            "csp": {
+                "connectDomains": [],
+                "resourceDomains": []
+            }
+        },
+        "ui/resourceUri": QUOTA_APP_URI
+    })
+}
+
+fn mcp_ui_resource_meta() -> Value {
+    json!({
+        "ui": {
+            "prefersBorder": true,
+            "csp": {
+                "connectDomains": [],
+                "resourceDomains": []
+            }
+        }
+    })
+}
+
+fn handle_resources_list() -> Value {
+    json!({
+        "resources": [
+            {
+                "uri": QUOTA_APP_URI,
+                "name": "Tokenmaxx Quota Dashboard",
+                "description": "Interactive themed HTML quota dashboard with remaining headroom bars, live reset timers, copyable kickoff prompt, and t3code://new deep link.",
+                "mimeType": MCP_APP_MIME_TYPE
+            }
+        ]
+    })
+}
+
 fn handle_tools_list() -> Value {
     json!({
         "tools": [
             {
                 "name": "ccstat_quota",
                 "description": "Collect normalized subscription quota windows, remaining percentages, reset countdowns, credits, and tokenmaxx pacing recommendations across codex, antigravity, zai, cliproxy, and claude.",
+                "_meta": mcp_ui_tool_meta(),
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -344,6 +422,7 @@ fn handle_tools_list() -> Value {
             {
                 "name": "ccstat_alerts",
                 "description": "List actionable tokenmaxx pacing alerts (PushHard flagship/fast push, UpgradeTier, Throttle, Exhausted) across configured providers.",
+                "_meta": mcp_ui_tool_meta(),
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -574,16 +653,19 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ccstat_alerts","arguments":{"deduplicate":true}}}"#,
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ccstat_alerts","arguments":{"deduplicate":true}}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ccstat_usage_summary","arguments":{"days":3,"provider":"claude"}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"resources/list"}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"ui://ccstat/quota"}}"#,
         ];
 
-        // Notifications/initialized emits no response, so 8 input lines -> 7 response lines
+        // Notifications/initialized emits no response, so 10 input lines -> 9 response lines
         let replies = roundtrip_messages(&server, &msgs).await;
-        assert_eq!(replies.len(), 7);
+        assert_eq!(replies.len(), 9);
 
         // id=1 initialize
         assert_eq!(replies[0]["id"], 1);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(replies[0]["result"]["serverInfo"]["name"], "ccstat-mcp");
+        assert!(replies[0]["result"]["capabilities"]["resources"].is_object());
 
         // id=2 ping
         assert_eq!(replies[1]["id"], 2);
@@ -594,7 +676,9 @@ mod tests {
         let tools = replies[2]["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 3);
         assert_eq!(tools[0]["name"], "ccstat_quota");
+        assert_eq!(tools[0]["_meta"]["ui"]["resourceUri"], "ui://ccstat/quota");
         assert_eq!(tools[1]["name"], "ccstat_alerts");
+        assert_eq!(tools[1]["_meta"]["ui/resourceUri"], "ui://ccstat/quota");
         assert_eq!(tools[2]["name"], "ccstat_usage_summary");
 
         // id=4 ccstat_quota
@@ -624,6 +708,33 @@ mod tests {
             replies[6]["result"]["structuredContent"]["total_tokens"],
             12_345
         );
+
+        // id=8 resources/list
+        assert_eq!(replies[7]["id"], 8);
+        assert_eq!(
+            replies[7]["result"]["resources"][0]["uri"],
+            "ui://ccstat/quota"
+        );
+        assert_eq!(
+            replies[7]["result"]["resources"][0]["mimeType"],
+            "text/html;profile=mcp-app"
+        );
+
+        // id=9 resources/read
+        assert_eq!(replies[8]["id"], 9);
+        assert_eq!(
+            replies[8]["result"]["contents"][0]["uri"],
+            "ui://ccstat/quota"
+        );
+        assert_eq!(
+            replies[8]["result"]["contents"][0]["mimeType"],
+            "text/html;profile=mcp-app"
+        );
+        let html = replies[8]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(html.contains("ccstat · Tokenmaxx Quota"));
+        assert!(html.contains("t3code://new"));
     }
 
     #[tokio::test]
@@ -639,10 +750,11 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ccstat_usage_summary","arguments":{"days":0}}}"#,
             r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ccstat_usage_summary","arguments":{"days":999}}}"#,
             r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"ccstat_quota","arguments":{"no_cache":"yes"}}}"#,
+            r#"{"jsonrpc":"2.0","id":16,"method":"resources/read","params":{"uri":"ui://unknown/app"}}"#,
         ];
 
         let replies = roundtrip_messages(&server, &msgs).await;
-        assert_eq!(replies.len(), 7);
+        assert_eq!(replies.len(), 8);
         assert_eq!(replies[0]["error"]["code"], -32700);
         assert_eq!(replies[1]["error"]["code"], -32601);
         assert_eq!(replies[2]["error"]["code"], -32602);
@@ -650,5 +762,6 @@ mod tests {
         assert_eq!(replies[4]["error"]["code"], -32602);
         assert_eq!(replies[5]["error"]["code"], -32602);
         assert_eq!(replies[6]["error"]["code"], -32602);
+        assert_eq!(replies[7]["error"]["code"], -32602);
     }
 }

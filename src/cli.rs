@@ -254,6 +254,26 @@ pub struct McpArgs {
     pub config: Option<PathBuf>,
 }
 
+/// Arguments for the loopback HTTP quota server command (`ccstat serve`)
+#[derive(Args, Debug, Clone)]
+pub struct ServeArgs {
+    /// Socket address to bind on (default: 127.0.0.1:8787)
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    pub bind: String,
+
+    /// Optional path to ccstat quota TOML config file
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Environment variable name holding optional Bearer token auth (falls back to CCSTAT_SERVE_TOKEN if set)
+    #[arg(long)]
+    pub token_env: Option<String>,
+
+    /// Optional background interval in seconds to evaluate and dispatch alert webhooks
+    #[arg(long)]
+    pub alert_interval: Option<u64>,
+}
+
 /// Arguments for the watch command (hidden alias)
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {
@@ -355,6 +375,9 @@ pub enum Command {
     /// Start MCP server (stdio JSON-RPC 2.0)
     Mcp(McpArgs),
 
+    /// Start loopback HTTP quota server for T3 Code `usageLimitSources` (`kind = "http"`)
+    Serve(ServeArgs),
+
     /// Live monitor for active billing blocks (alias for blocks --watch --active)
     #[command(hide = true)]
     Watch(WatchArgs),
@@ -388,7 +411,7 @@ pub fn resolve_provider_report(cmd: &Command) -> Option<(Provider, Report)> {
         Command::AllTime => Some((Provider::Claude, Report::AllTime)),
 
         // Special commands
-        Command::Mcp(_) | Command::Watch(_) | Command::Quota(_) => None,
+        Command::Mcp(_) | Command::Serve(_) | Command::Watch(_) | Command::Quota(_) => None,
     }
 }
 
@@ -823,6 +846,42 @@ mod tests {
         match cli.command {
             Some(Command::Mcp(args)) => {
                 assert_eq!(args.config, Some(PathBuf::from("/tmp/quota.toml")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_serve_cli_parsing() {
+        let cli = Cli::parse_from(["ccstat", "serve"]);
+        match cli.command {
+            Some(Command::Serve(args)) => {
+                assert_eq!(args.bind, "127.0.0.1:8787");
+                assert!(args.config.is_none());
+                assert!(args.token_env.is_none());
+                assert!(args.alert_interval.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::parse_from([
+            "ccstat",
+            "serve",
+            "--bind",
+            "127.0.0.1:9999",
+            "--config",
+            "/tmp/quota.toml",
+            "--token-env",
+            "MY_TOKEN",
+            "--alert-interval",
+            "120",
+        ]);
+        match cli.command {
+            Some(Command::Serve(args)) => {
+                assert_eq!(args.bind, "127.0.0.1:9999");
+                assert_eq!(args.config, Some(PathBuf::from("/tmp/quota.toml")));
+                assert_eq!(args.token_env.as_deref(), Some("MY_TOKEN"));
+                assert_eq!(args.alert_interval, Some(120));
             }
             other => panic!("unexpected command: {other:?}"),
         }

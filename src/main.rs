@@ -6,7 +6,7 @@ use ccstat::{
         filter_monthly_data,
     },
     cli::{
-        BlocksArgs, Cli, Command, McpArgs, Provider, QuotaArgs, Report, WeeklyArgs,
+        BlocksArgs, Cli, Command, McpArgs, Provider, QuotaArgs, Report, ServeArgs, WeeklyArgs,
         is_statusline_command, parse_date_filter, parse_weekday, resolve_provider_report,
         validate_provider_report,
     },
@@ -87,7 +87,7 @@ async fn main() -> Result<()> {
 
     // Skip logging for statusline (it writes to stdout and must be fast).
     // For MCP stdio mode, write all logs to stderr so stdout carries pure JSON-RPC 2.0.
-    if matches!(cli.command, Some(Command::Mcp(_))) {
+    if matches!(cli.command, Some(Command::Mcp(_)) | Some(Command::Serve(_))) {
         let default_level = if cli.verbose { "ccstat=info" } else { "warn" };
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
@@ -146,10 +146,15 @@ async fn main() -> Result<()> {
             handle_mcp_command(args).await?;
         }
 
+        // Loopback HTTP quota server for T3 Code `usageLimitSources`
+        Some(Command::Serve(args)) => {
+            handle_serve_command(args).await?;
+        }
+
         // Provider/report commands (includes both explicit provider and shortcuts)
         Some(cmd) => {
-            let (provider, report) =
-                resolve_provider_report(cmd).expect("Watch, Quota, and Mcp are handled above");
+            let (provider, report) = resolve_provider_report(cmd)
+                .expect("Watch, Quota, Mcp, and Serve are handled above");
             validate_provider_report(provider, &report)?;
 
             dispatch_provider_report(&cli, provider, &report).await?;
@@ -167,6 +172,45 @@ async fn handle_mcp_command(args: &McpArgs) -> Result<()> {
     let config = QuotaConfig::load(args.config.as_deref())?;
     ccstat::mcp::McpServer::from_config(config)
         .serve_stdio()
+        .await
+}
+
+async fn handle_serve_command(args: &ServeArgs) -> Result<()> {
+    let config = QuotaConfig::load(args.config.as_deref())?;
+    let engine = QuotaEngine::with_default_providers(config.clone());
+    let token = match args.token_env.as_deref() {
+        Some(var_name) => {
+            let trimmed = var_name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                std::env::var(trimmed).ok().filter(|v| !v.trim().is_empty())
+            }
+        }
+        None => std::env::var("CCSTAT_SERVE_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+    };
+
+    let auth_mode = if token.is_some() {
+        "bearer-protected"
+    } else {
+        "unauthenticated loopback"
+    };
+    let server = ccstat::quota::QuotaHttpServer::bind(
+        &args.bind,
+        engine,
+        config,
+        token,
+        args.alert_interval,
+    )
+    .await?;
+    let bound = server.local_addr()?;
+    eprintln!("ccstat serve listening on http://{bound}/v1/quota-accounts ({auth_mode})");
+    server
+        .serve_until(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
         .await
 }
 

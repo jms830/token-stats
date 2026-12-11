@@ -126,6 +126,17 @@ state_path = "{}"
                 "arguments": { "days": 999 }
             }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "resources/list"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "resources/read",
+            "params": { "uri": "ui://ccstat/quota" }
+        }),
     ];
 
     {
@@ -152,15 +163,17 @@ state_path = "{}"
         .map(|l| serde_json::from_str::<Value>(l).expect("each stdout line must be JSON-RPC"))
         .collect();
 
-    // 7 messages including 1 notification -> 6 responses
-    assert_eq!(lines.len(), 6, "unexpected stdout lines: {stdout}");
+    // 9 messages including 1 notification -> 8 responses
+    assert_eq!(lines.len(), 8, "unexpected stdout lines: {stdout}");
 
     assert_eq!(lines[0]["id"], 1);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "ccstat-mcp");
+    assert!(lines[0]["result"]["capabilities"]["resources"].is_object());
 
     assert_eq!(lines[1]["id"], 2);
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0]["_meta"]["ui"]["resourceUri"], "ui://ccstat/quota");
 
     assert_eq!(lines[2]["id"], 3);
     assert_eq!(
@@ -181,4 +194,19 @@ state_path = "{}"
 
     assert_eq!(lines[5]["id"], 6);
     assert_eq!(lines[5]["error"]["code"], -32602);
+
+    assert_eq!(lines[6]["id"], 7);
+    assert_eq!(
+        lines[6]["result"]["resources"][0]["uri"],
+        "ui://ccstat/quota"
+    );
+
+    assert_eq!(lines[7]["id"], 8);
+    assert_eq!(
+        lines[7]["result"]["contents"][0]["mimeType"],
+        "text/html;profile=mcp-app"
+    );
+    let html = lines[7]["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(html.contains("codex"));
+    assert!(html.contains("t3code://new"));
 }
