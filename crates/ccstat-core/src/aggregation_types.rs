@@ -102,6 +102,22 @@ pub struct MonthlyUsage {
     pub model_breakdown: Vec<ModelCostBreakdown>,
 }
 
+/// Yearly usage summary
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YearlyUsage {
+    /// Year in YYYY format
+    pub year: String,
+    /// Total token counts for the year
+    pub tokens: TokenCounts,
+    /// Total cost for the year in USD
+    pub total_cost: f64,
+    /// Number of months with usage in this year
+    pub active_months: usize,
+    /// Per-model cost and token breakdown
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_breakdown: Vec<ModelCostBreakdown>,
+}
+
 /// Weekly usage summary
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeeklyUsage {
@@ -189,6 +205,15 @@ impl Totals {
         for monthly in monthly_usage {
             totals.tokens += monthly.tokens;
             totals.total_cost += monthly.total_cost;
+        }
+        totals
+    }
+
+    pub fn from_yearly(yearly_usage: &[YearlyUsage]) -> Self {
+        let mut totals = Self::default();
+        for yearly in yearly_usage {
+            totals.tokens += yearly.tokens;
+            totals.total_cost += yearly.total_cost;
         }
         totals
     }

@@ -66,7 +66,7 @@ use std::sync::Arc;
 // Re-export aggregation data types from ccstat-core
 pub use ccstat_core::aggregation_types::{
     DailyInstanceUsage, DailyUsage, ModelCostBreakdown, MonthlyUsage, SessionBlock, SessionUsage,
-    Totals, VerboseEntry, WeeklyUsage,
+    Totals, VerboseEntry, WeeklyUsage, YearlyUsage,
 };
 
 /// Accumulator for daily aggregation
@@ -581,6 +581,115 @@ impl Aggregator {
                 active_days: days,
             })
             .collect()
+    }
+
+    /// Aggregate monthly usage into yearly summaries
+    pub fn aggregate_yearly(monthly_usage: &[MonthlyUsage]) -> Vec<YearlyUsage> {
+        #[allow(clippy::type_complexity)]
+        let mut yearly_map: BTreeMap<
+            String,
+            (
+                TokenCounts,
+                f64,
+                usize,
+                BTreeMap<String, (TokenCounts, f64)>,
+            ),
+        > = BTreeMap::new();
+
+        for monthly in monthly_usage {
+            let year = monthly
+                .month
+                .split('-')
+                .next()
+                .unwrap_or("unknown")
+                .to_string();
+            let entry =
+                yearly_map
+                    .entry(year)
+                    .or_insert((TokenCounts::default(), 0.0, 0, BTreeMap::new()));
+
+            entry.0 += monthly.tokens;
+            entry.1 += monthly.total_cost;
+            entry.2 += 1;
+
+            for mb in &monthly.model_breakdown {
+                let mc = entry
+                    .3
+                    .entry(mb.model.clone())
+                    .or_insert((TokenCounts::default(), 0.0));
+                mc.0 += mb.tokens;
+                mc.1 += mb.cost;
+            }
+        }
+
+        yearly_map
+            .into_iter()
+            .map(|(year, (tokens, cost, active_months, model_costs))| {
+                let mut model_breakdown: Vec<ModelCostBreakdown> = model_costs
+                    .into_iter()
+                    .map(|(model, (tokens, cost))| ModelCostBreakdown {
+                        model,
+                        tokens,
+                        cost,
+                    })
+                    .collect();
+                model_breakdown.sort_by(|a, b| {
+                    b.cost
+                        .partial_cmp(&a.cost)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                YearlyUsage {
+                    year,
+                    tokens,
+                    total_cost: cost,
+                    active_months,
+                    model_breakdown,
+                }
+            })
+            .collect()
+    }
+
+    /// Aggregate all daily usage into a single all-time summary
+    pub fn aggregate_all_time(daily_usage: &[DailyUsage]) -> YearlyUsage {
+        let mut tokens = TokenCounts::default();
+        let mut total_cost = 0.0;
+        let mut model_costs: BTreeMap<String, (TokenCounts, f64)> = BTreeMap::new();
+
+        for daily in daily_usage {
+            tokens += daily.tokens;
+            total_cost += daily.total_cost;
+
+            for mb in &daily.model_breakdown {
+                let mc = model_costs
+                    .entry(mb.model.clone())
+                    .or_insert((TokenCounts::default(), 0.0));
+                mc.0 += mb.tokens;
+                mc.1 += mb.cost;
+            }
+        }
+
+        let mut model_breakdown: Vec<ModelCostBreakdown> = model_costs
+            .into_iter()
+            .map(|(model, (tokens, cost))| ModelCostBreakdown {
+                model,
+                tokens,
+                cost,
+            })
+            .collect();
+        model_breakdown.sort_by(|a, b| {
+            b.cost
+                .partial_cmp(&a.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        YearlyUsage {
+            year: "All Time".to_string(),
+            tokens,
+            total_cost,
+            active_months: 0, // not meaningful for all-time
+            model_breakdown,
+        }
     }
 
     /// Truncate a timestamp to the hour boundary (XX:00:00)

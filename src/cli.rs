@@ -215,6 +215,10 @@ pub enum Report {
     Blocks(BlocksArgs),
     /// Generate statusline output
     Statusline(StatuslineArgs),
+    /// Show yearly usage summary
+    Yearly,
+    /// Show all-time usage summary
+    AllTime,
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +277,10 @@ pub enum Command {
     Blocks(BlocksArgs),
     /// Generate statusline output for Claude Code
     Statusline(StatuslineArgs),
+    /// Show yearly usage summary (provider: claude)
+    Yearly,
+    /// Show all-time usage summary (provider: claude)
+    AllTime,
 
     // -- Special commands ----------------------------------------------------
     /// Start MCP server
@@ -307,6 +315,8 @@ pub fn resolve_provider_report(cmd: &Command) -> Option<(Provider, Report)> {
         Command::Session(args) => Some((Provider::Claude, Report::Session(args))),
         Command::Blocks(args) => Some((Provider::Claude, Report::Blocks(args))),
         Command::Statusline(args) => Some((Provider::Claude, Report::Statusline(args))),
+        Command::Yearly => Some((Provider::Claude, Report::Yearly)),
+        Command::AllTime => Some((Provider::Claude, Report::AllTime)),
 
         // Special commands
         Command::Mcp | Command::Watch(_) => None,
@@ -318,8 +328,15 @@ pub fn resolve_provider_report(cmd: &Command) -> Option<(Provider, Report)> {
 /// Returns an error for unsupported combinations per the provider-report matrix.
 pub fn validate_provider_report(provider: Provider, report: &Report) -> Result<()> {
     let supported = match (&provider, report) {
-        // All providers support daily, monthly, session
-        (_, Report::Daily(_) | Report::Monthly | Report::Session(_)) => true,
+        // All providers support daily, monthly, session, yearly, all-time
+        (
+            _,
+            Report::Daily(_)
+            | Report::Monthly
+            | Report::Session(_)
+            | Report::Yearly
+            | Report::AllTime,
+        ) => true,
 
         // Weekly: only Claude, OpenCode, and All
         (Provider::Claude | Provider::Opencode | Provider::All, Report::Weekly(_)) => true,
@@ -344,6 +361,8 @@ pub fn validate_provider_report(provider: Provider, report: &Report) -> Result<(
             Report::Session(_) => "session",
             Report::Blocks(_) => "blocks",
             Report::Statusline(_) => "statusline",
+            Report::Yearly => "yearly",
+            Report::AllTime => "all-time",
         };
         Err(CcstatError::Config(format!(
             "The '{report_name}' report is not supported for the '{provider}' provider"

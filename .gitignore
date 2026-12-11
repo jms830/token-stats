@@ -33,3 +33,7 @@ test_data/
 tarpaulin-report.html
 cobertura.xml
 coverage/
+
+# Local release builds & OMX workspace state
+releases/
+.omx/

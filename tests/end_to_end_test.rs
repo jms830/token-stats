@@ -12,7 +12,7 @@ use ccstat::{
     data_loader::DataLoader,
     error::CcstatError,
     filters::UsageFilter,
-    output::get_formatter,
+    output::{OutputFormatter, TableFormatter, get_formatter},
     timezone::TimezoneConfig,
     types::{CostMode, UsageEntry},
 };
@@ -311,13 +311,14 @@ async fn test_output_format_workflow() {
     // Test table formatter
     let table_formatter = get_formatter(false, false);
     let table_output = table_formatter.format_daily(&daily_data, &totals);
+    let table_plain = console::strip_ansi_codes(&table_output);
 
     // Verify table output contains expected elements
-    assert!(table_output.contains("Date"));
-    assert!(table_output.contains("Input"));
-    assert!(table_output.contains("Output"));
-    assert!(table_output.contains("Cost"));
-    assert!(table_output.contains("2024-01")); // Should have January dates
+    assert!(table_plain.contains("Date"));
+    assert!(table_plain.contains("Prompt"));
+    assert!(table_plain.contains("Output"));
+    assert!(table_plain.contains("Cost"));
+    assert!(table_plain.contains("2024-01")); // Should have January dates
 
     // Test JSON formatter
     let json_formatter = get_formatter(true, false);
@@ -331,12 +332,13 @@ async fn test_output_format_workflow() {
     assert!(parsed["totals"].is_object());
     assert!(parsed["totals"]["total_cost"].is_number());
 
-    // Test with full model names
-    let full_name_formatter = get_formatter(false, true);
+    // Test with full model names at deterministic 160-col width so Top Models is not collapsed
+    let full_name_formatter = TableFormatter::new(true).with_max_width(160);
     let full_name_output = full_name_formatter.format_daily(&daily_data, &totals);
+    let full_name_plain = console::strip_ansi_codes(&full_name_output);
 
     // Should contain full model names
-    assert!(full_name_output.contains("claude-3") || full_name_output.contains("Models"));
+    assert!(full_name_plain.contains("claude-3") || full_name_plain.contains("Models"));
 }
 
 #[tokio::test]

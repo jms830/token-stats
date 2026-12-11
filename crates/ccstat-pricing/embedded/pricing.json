@@ -5326,7 +5326,9 @@
   },
   "claude-4.5-sonnet": {
     "input_cost_per_token": 3e-06,
-    "output_cost_per_token": 1.5e-05
+    "output_cost_per_token": 1.5e-05,
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_read_input_token_cost": 3e-07
   },
   "claude-haiku-4-5": {
     "input_cost_per_token": 1e-06,
@@ -5514,19 +5516,27 @@
   },
   "claude-sonnet-4-5": {
     "input_cost_per_token": 3e-06,
-    "output_cost_per_token": 1.5e-05
+    "output_cost_per_token": 1.5e-05,
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_read_input_token_cost": 3e-07
   },
   "claude-sonnet-4-5-20250929": {
     "input_cost_per_token": 3e-06,
-    "output_cost_per_token": 1.5e-05
+    "output_cost_per_token": 1.5e-05,
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_read_input_token_cost": 3e-07
   },
   "claude-sonnet-4-5-20250929-thinking": {
     "input_cost_per_token": 3e-06,
-    "output_cost_per_token": 1.5e-05
+    "output_cost_per_token": 1.5e-05,
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_read_input_token_cost": 3e-07
   },
   "claude-sonnet-4-5@20250929": {
     "input_cost_per_token": 3e-06,
-    "output_cost_per_token": 1.5e-05
+    "output_cost_per_token": 1.5e-05,
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_read_input_token_cost": 3e-07
   },
   "claude-sonnet-4-6": {
     "input_cost_per_token": 3e-06,
@@ -5565,8 +5575,10 @@
     "output_cost_per_token": 1.4993999999999999e-05
   },
   "claude-sonnet-4.5": {
-    "input_cost_per_token": 0.0,
-    "output_cost_per_token": 0.0
+    "input_cost_per_token": 3e-06,
+    "output_cost_per_token": 1.5e-05,
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_read_input_token_cost": 3e-07
   },
   "claude-sonnet-4.6": {
     "input_cost_per_token": 0.0,

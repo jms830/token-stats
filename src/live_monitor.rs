@@ -53,6 +53,8 @@ pub enum CommandType {
         start_of_week: chrono::Weekday,
     },
     Session,
+    Yearly,
+    AllTime,
     Blocks {
         active: bool,
         recent: bool,
@@ -96,6 +98,10 @@ pub struct PreparedData {
     pub monthly_data: Option<Vec<crate::aggregation::MonthlyUsage>>,
     /// Weekly aggregation
     pub weekly_data: Option<Vec<crate::aggregation::WeeklyUsage>>,
+    /// Yearly aggregation
+    pub yearly_data: Option<Vec<crate::aggregation::YearlyUsage>>,
+    /// All-time aggregation
+    pub all_time_data: Option<crate::aggregation::YearlyUsage>,
     /// Session aggregation
     pub session_data: Option<Vec<crate::aggregation::SessionUsage>>,
     /// Billing blocks
@@ -330,6 +336,8 @@ impl LiveMonitor {
             daily_data: None,
             monthly_data: None,
             weekly_data: None,
+            yearly_data: None,
+            all_time_data: None,
             session_data: None,
             blocks_data: None,
             totals: Totals::default(),
@@ -411,6 +419,37 @@ impl LiveMonitor {
                 let session_data = self.aggregate_sessions_for_watch(&filtered_entries).await?;
                 prepared_data.totals = Totals::from_sessions(&session_data);
                 prepared_data.session_data = Some(session_data);
+            }
+            CommandType::Yearly => {
+                let daily_data = self
+                    .aggregator
+                    .aggregate_daily(
+                        futures::stream::iter(&filtered_entries).map(|e| Ok(e.clone())),
+                        self.cost_mode,
+                    )
+                    .await?;
+                let mut monthly_data = Aggregator::aggregate_monthly(&daily_data);
+                if let Some(month_filter) = &self.month_filter {
+                    filter_monthly_data(&mut monthly_data, month_filter);
+                }
+                let yearly_data = Aggregator::aggregate_yearly(&monthly_data);
+                prepared_data.totals = Totals::from_yearly(&yearly_data);
+                prepared_data.yearly_data = Some(yearly_data);
+            }
+            CommandType::AllTime => {
+                let daily_data = self
+                    .aggregator
+                    .aggregate_daily(
+                        futures::stream::iter(&filtered_entries).map(|e| Ok(e.clone())),
+                        self.cost_mode,
+                    )
+                    .await?;
+                let all_time = Aggregator::aggregate_all_time(&daily_data);
+                prepared_data.totals = Totals {
+                    tokens: all_time.tokens,
+                    total_cost: all_time.total_cost,
+                };
+                prepared_data.all_time_data = Some(all_time);
             }
             CommandType::Blocks {
                 active,
@@ -513,6 +552,8 @@ impl LiveMonitor {
                 CommandType::Monthly => "Monthly Usage",
                 CommandType::Weekly { .. } => "Weekly Usage",
                 CommandType::Session => "Session Usage",
+                CommandType::Yearly => "Yearly Usage",
+                CommandType::AllTime => "All-Time Usage",
                 CommandType::Blocks { .. } => "Billing Blocks",
             };
 
@@ -594,6 +635,19 @@ impl LiveMonitor {
                     );
                 }
             }
+            CommandType::Yearly => {
+                if let Some(ref yearly_data) = prepared_data.yearly_data {
+                    println!(
+                        "{}",
+                        formatter.format_yearly(yearly_data, &prepared_data.totals)
+                    );
+                }
+            }
+            CommandType::AllTime => {
+                if let Some(ref all_time_data) = prepared_data.all_time_data {
+                    println!("{}", formatter.format_all_time(all_time_data));
+                }
+            }
             CommandType::Blocks { active, .. } => {
                 if let Some(ref blocks_data) = prepared_data.blocks_data {
                     // Use enhanced monitor for active blocks in watch mode
@@ -668,11 +722,36 @@ mod tests {
     /// Attempts to create a real DataLoader for integration testing.
     /// Returns None if Claude directories are not found, allowing tests to be skipped gracefully.
     async fn create_mock_data_loader() -> Option<Arc<DataLoader>> {
-        // Try to create a real DataLoader, but return None if it fails
-        match DataLoader::new().await {
-            Ok(loader) => Some(Arc::new(loader)),
-            Err(_) => None,
-        }
+        use std::sync::OnceLock;
+        static FIXTURE_DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+
+        let dir = FIXTURE_DIR.get_or_init(|| {
+            let temp_dir = tempfile::TempDir::new().expect("create fixture temp dir");
+            let project_dir = temp_dir.path().join("projects/test-project");
+            std::fs::create_dir_all(&project_dir).expect("create fixture project dir");
+
+            let now = chrono::Utc::now();
+            let recent_ts = (now - chrono::Duration::minutes(2)).to_rfc3339();
+            let recent_old_ts = (now - chrono::Duration::minutes(40)).to_rfc3339();
+            let lines = [
+                r#"{"sessionId":"sess-2024-1","timestamp":"2024-07-10T10:00:00Z","type":"assistant","cwd":"/workspace/test-project","message":{"id":"msg_1","model":"claude-3-opus","usage":{"input_tokens":1000,"output_tokens":500,"cache_creation_input_tokens":100,"cache_read_input_tokens":50}},"requestId":"req_1"}"#.to_string(),
+                r#"{"sessionId":"sess-2024-2","timestamp":"2024-07-14T15:00:00Z","type":"assistant","cwd":"/workspace/test-project","message":{"id":"msg_2","model":"claude-3-sonnet","usage":{"input_tokens":2000,"output_tokens":800,"cache_creation_input_tokens":200,"cache_read_input_tokens":100}},"requestId":"req_2"}"#.to_string(),
+                format!(
+                    r#"{{"sessionId":"sess-recent","timestamp":"{recent_ts}","type":"assistant","cwd":"/workspace/other-project","message":{{"id":"msg_3","model":"claude-3-opus","usage":{{"input_tokens":500,"output_tokens":250}}}},"requestId":"req_3"}}"#
+                ),
+                format!(
+                    r#"{{"sessionId":"sess-old","timestamp":"{recent_old_ts}","type":"assistant","cwd":"/workspace/test-project","message":{{"id":"msg_4","model":"claude-3-haiku","usage":{{"input_tokens":400,"output_tokens":100}}}},"requestId":"req_4"}}"#
+                ),
+            ];
+
+            std::fs::write(project_dir.join("session.jsonl"), lines.join("\n"))
+                .expect("write fixture jsonl");
+            temp_dir
+        });
+
+        Some(Arc::new(DataLoader::from_paths(vec![
+            dir.path().to_path_buf(),
+        ])))
     }
 
     /// Helper function to set up test environment with common components

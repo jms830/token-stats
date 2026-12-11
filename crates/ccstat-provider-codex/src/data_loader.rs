@@ -303,9 +303,7 @@ fn compute_delta(info: &TokenInfo, prev: Option<&CumulativeTokens>) -> TokenCoun
             total.output_tokens.saturating_sub(prev_output),
             cache_create_delta,
             cache_read_delta,
-            total
-                .reasoning_output_tokens
-                .saturating_sub(prev_reasoning),
+            total.reasoning_output_tokens.saturating_sub(prev_reasoning),
         )
     } else {
         TokenCounts::new(0, 0, 0, 0)

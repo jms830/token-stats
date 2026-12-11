@@ -86,15 +86,30 @@ impl DataLoader {
         })
     }
 
+    /// Create a DataLoader directly from explicit Claude data paths without scanning `$HOME`.
+    pub fn from_paths(claude_paths: Vec<PathBuf>) -> Self {
+        Self {
+            claude_paths,
+            show_progress: false,
+            use_interning: false,
+            use_arena: false,
+        }
+    }
+
     /// Discover Claude data directories on the system
     async fn discover_claude_paths() -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
 
-        // Check ~/.claude first (common location for Claude Code)
+        // Check ~/.claude and ~/.t3/claude-cliproxyapi (with projects/)
         if let Some(home) = dirs::home_dir() {
             let claude_path = home.join(".claude");
             if claude_path.exists() {
-                paths.push(claude_path);
+                Self::push_unique_path(&mut paths, claude_path);
+            }
+
+            let t3_cliproxy = home.join(".t3/claude-cliproxyapi");
+            if t3_cliproxy.join("projects").is_dir() {
+                Self::push_unique_path(&mut paths, t3_cliproxy);
             }
         }
 
@@ -105,7 +120,7 @@ impl DataLoader {
             if let Some(home) = dirs::home_dir() {
                 let claude_path = home.join("Library/Application Support/Claude");
                 if claude_path.exists() {
-                    paths.push(claude_path);
+                    Self::push_unique_path(&mut paths, claude_path);
                 }
             }
         }
@@ -116,14 +131,14 @@ impl DataLoader {
             if let Some(config_dir) = dirs::config_dir() {
                 let claude_path = config_dir.join("Claude");
                 if claude_path.exists() {
-                    paths.push(claude_path);
+                    Self::push_unique_path(&mut paths, claude_path);
                 }
             }
 
             if let Some(home) = dirs::home_dir() {
                 let claude_path = home.join(".config/Claude");
                 if claude_path.exists() {
-                    paths.push(claude_path);
+                    Self::push_unique_path(&mut paths, claude_path);
                 }
             }
         }
@@ -134,7 +149,7 @@ impl DataLoader {
             if let Some(app_data) = dirs::data_dir() {
                 let claude_path = app_data.join("Claude");
                 if claude_path.exists() {
-                    paths.push(claude_path);
+                    Self::push_unique_path(&mut paths, claude_path);
                 }
             }
         }
@@ -143,11 +158,21 @@ impl DataLoader {
         if let Ok(custom_path) = std::env::var("CLAUDE_DATA_PATH") {
             let path = PathBuf::from(custom_path);
             if path.exists() {
-                paths.push(path);
+                Self::push_unique_path(&mut paths, path);
             }
         }
 
         Ok(paths)
+    }
+
+    fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+        let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        let already_present = paths.iter().any(|existing| {
+            std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == canonical
+        });
+        if !already_present {
+            paths.push(candidate);
+        }
     }
 
     /// Helper to find JSONL files with optional filtering
@@ -1204,5 +1229,29 @@ mod tests {
         assert!(result.is_err());
 
         // Environment variables will be automatically restored when env_guard drops
+    }
+
+    #[tokio::test]
+    async fn test_discover_t3_cliproxyapi_and_deduplicate() {
+        let _lock = ENV_MUTEX.lock().await;
+
+        let temp_home = TempDir::new().unwrap();
+        let t3_claude = temp_home.path().join(".t3/claude-cliproxyapi");
+        tokio::fs::create_dir_all(t3_claude.join("projects"))
+            .await
+            .unwrap();
+
+        let mut env_guard = EnvVarGuard::new();
+        env_guard.set("HOME", temp_home.path().to_str().unwrap());
+        // Also point CLAUDE_DATA_PATH at the same directory to verify deduplication
+        env_guard.set("CLAUDE_DATA_PATH", t3_claude.to_str().unwrap());
+
+        let paths = DataLoader::discover_claude_paths().await.unwrap();
+        let canonical_target = std::fs::canonicalize(&t3_claude).unwrap();
+        let matches = paths
+            .iter()
+            .filter(|p| std::fs::canonicalize(p).ok().as_ref() == Some(&canonical_target))
+            .count();
+        assert_eq!(matches, 1);
     }
 }

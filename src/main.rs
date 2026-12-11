@@ -170,6 +170,8 @@ async fn dispatch_claude_report(cli: &Cli, report: &Report) -> Result<()> {
         Report::Daily(args) => handle_daily_command(cli, args.instances, args.detailed).await,
         Report::Monthly => handle_monthly_command(cli).await,
         Report::Weekly(args) => handle_weekly_command(cli, args).await,
+        Report::Yearly => handle_yearly_command(cli).await,
+        Report::AllTime => handle_all_time_command(cli).await,
         Report::Session(_) => handle_session_command(cli).await,
         Report::Blocks(args) => handle_blocks_command(cli, args).await,
         Report::Statusline(args) => {
@@ -256,6 +258,24 @@ async fn dispatch_provider_with_loader<T: ProviderDataLoader>(
             let totals = Totals::from_weekly(&weekly_data);
             let formatter = get_formatter(cli.json, cli.full_model_names);
             println!("{}", formatter.format_weekly(&weekly_data, &totals));
+        }
+        Report::Yearly => {
+            let daily_data = aggregator
+                .aggregate_daily(filtered_entries, cli.mode)
+                .await?;
+            let monthly_data = Aggregator::aggregate_monthly(&daily_data);
+            let yearly_data = Aggregator::aggregate_yearly(&monthly_data);
+            let totals = Totals::from_yearly(&yearly_data);
+            let formatter = get_formatter(cli.json, cli.full_model_names);
+            println!("{}", formatter.format_yearly(&yearly_data, &totals));
+        }
+        Report::AllTime => {
+            let daily_data = aggregator
+                .aggregate_daily(filtered_entries, cli.mode)
+                .await?;
+            let all_time = Aggregator::aggregate_all_time(&daily_data);
+            let formatter = get_formatter(cli.json, cli.full_model_names);
+            println!("{}", formatter.format_all_time(&all_time));
         }
         Report::Session(_) => {
             let session_data = aggregator
@@ -396,6 +416,18 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
                 "{}",
                 formatter.format_sessions(&all_sessions, &totals, &tz_config.tz)
             );
+        }
+        Report::Yearly => {
+            let monthly_data = Aggregator::aggregate_monthly(&all_daily);
+            let yearly_data = Aggregator::aggregate_yearly(&monthly_data);
+            let totals = Totals::from_yearly(&yearly_data);
+            let formatter = get_formatter(cli.json, cli.full_model_names);
+            println!("{}", formatter.format_yearly(&yearly_data, &totals));
+        }
+        Report::AllTime => {
+            let all_time = Aggregator::aggregate_all_time(&all_daily);
+            let formatter = get_formatter(cli.json, cli.full_model_names);
+            println!("{}", formatter.format_all_time(&all_time));
         }
         _ => {
             return Err(CcstatError::Config(
@@ -578,6 +610,97 @@ async fn handle_weekly_command(cli: &Cli, args: &WeeklyArgs) -> Result<()> {
         let totals = Totals::from_weekly(&weekly_data);
         let formatter = get_formatter(cli.json, cli.full_model_names);
         println!("{}", formatter.format_weekly(&weekly_data, &totals));
+        Ok(())
+    }
+}
+
+async fn handle_yearly_command(cli: &Cli) -> Result<()> {
+    info!("Running yearly usage report");
+
+    let sp = show_progress(cli);
+    let data_loader = Arc::new(init_data_loader(sp, cli.intern, cli.arena).await?);
+    let pricing_fetcher = Arc::new(PricingFetcher::new(false).await);
+    let cost_calculator = Arc::new(CostCalculator::new(pricing_fetcher));
+    let aggregator = Arc::new(create_aggregator_with_timezone(
+        cost_calculator,
+        sp,
+        cli.timezone.as_deref(),
+        cli.utc,
+    )?);
+
+    let mut month_filter = MonthFilter::new();
+    if let Some(since_str) = &cli.since {
+        let since_date = parse_date_filter(since_str)?;
+        month_filter = month_filter.with_since(since_date.year(), since_date.month());
+    }
+    if let Some(until_str) = &cli.until {
+        let until_date = parse_date_filter(until_str)?;
+        month_filter = month_filter.with_until(until_date.year(), until_date.month());
+    }
+
+    if cli.watch {
+        info!("Starting live monitoring mode");
+        let filter = UsageFilter::new();
+        let monitor = LiveMonitor::new(
+            data_loader,
+            aggregator,
+            filter,
+            Some(month_filter),
+            cli.mode,
+            cli.json,
+            CommandType::Yearly,
+            cli.interval,
+            cli.full_model_names,
+        );
+        monitor.run().await
+    } else {
+        let entries = Box::pin(data_loader.load_usage_entries_parallel());
+        let daily_data = aggregator.aggregate_daily(entries, cli.mode).await?;
+        let mut monthly_data = Aggregator::aggregate_monthly(&daily_data);
+        filter_monthly_data(&mut monthly_data, &month_filter);
+        let yearly_data = Aggregator::aggregate_yearly(&monthly_data);
+        let totals = Totals::from_yearly(&yearly_data);
+        let formatter = get_formatter(cli.json, cli.full_model_names);
+        println!("{}", formatter.format_yearly(&yearly_data, &totals));
+        Ok(())
+    }
+}
+
+async fn handle_all_time_command(cli: &Cli) -> Result<()> {
+    info!("Running all-time usage report");
+
+    let sp = show_progress(cli);
+    let data_loader = Arc::new(init_data_loader(sp, cli.intern, cli.arena).await?);
+    let pricing_fetcher = Arc::new(PricingFetcher::new(false).await);
+    let cost_calculator = Arc::new(CostCalculator::new(pricing_fetcher));
+    let aggregator = Arc::new(create_aggregator_with_timezone(
+        cost_calculator,
+        sp,
+        cli.timezone.as_deref(),
+        cli.utc,
+    )?);
+
+    if cli.watch {
+        info!("Starting live monitoring mode");
+        let filter = UsageFilter::new();
+        let monitor = LiveMonitor::new(
+            data_loader,
+            aggregator,
+            filter,
+            None,
+            cli.mode,
+            cli.json,
+            CommandType::AllTime,
+            cli.interval,
+            cli.full_model_names,
+        );
+        monitor.run().await
+    } else {
+        let entries = Box::pin(data_loader.load_usage_entries_parallel());
+        let daily_data = aggregator.aggregate_daily(entries, cli.mode).await?;
+        let all_time = Aggregator::aggregate_all_time(&daily_data);
+        let formatter = get_formatter(cli.json, cli.full_model_names);
+        println!("{}", formatter.format_all_time(&all_time));
         Ok(())
     }
 }
