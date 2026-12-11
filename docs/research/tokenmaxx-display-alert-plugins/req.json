@@ -1,0 +1,245 @@
+{
+  "goal": "Choose source-backed display and alert integration points for tokenmaxx in Herdr and T3 Code",
+  "seeds": [
+    {
+      "repo": "shunia/herdr-pane-index",
+      "origin": "user_supplied",
+      "paths": [
+        "herdr-plugin.toml",
+        "pane-index.py"
+      ]
+    },
+    {
+      "repo": "vjeantet/herdr-palette",
+      "origin": "user_supplied",
+      "paths": [
+        "herdr-plugin.toml",
+        "src/open.rs"
+      ]
+    },
+    {
+      "repo": "herdrdev/herdr",
+      "origin": "user_supplied",
+      "paths": [
+        "src/app/api/plugins/manifest.rs",
+        "src/server/socket_paths.rs",
+        "src/ui/sidebar/tokens.rs",
+        "src/client/shell/notifications.rs"
+      ]
+    },
+    {
+      "repo": "pingdotgg/t3code",
+      "origin": "user_supplied",
+      "paths": [
+        "apps/web/src/components/usage/UsageLimits.tsx",
+        "packages/provider-core/src/server/usageLimits.ts",
+        "apps/web/src/threadNotifications.ts",
+        "apps/web/src/components/settings/mcpServerForm.logic.ts",
+        "packages/client-runtime/src/scheduledTaskWebhook.ts",
+        "apps/server/src/usage/UsageLimitSources.ts",
+        "apps/server/src/mcp/McpToolExposure.ts",
+        "apps/server/src/scheduledTasks/ScheduledTaskService.ts",
+        "packages/shared/src/htmlRender.ts"
+      ]
+    },
+    {
+      "repo": "router-for-me/CLIProxyAPI",
+      "origin": "user_supplied",
+      "paths": [
+        "internal/api/handlers/management/plugin_quota.go"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "statement": "Which manifest events drive pane labels, and which manifest actions open popups or deliver alerts in public Herdr plugins?",
+      "intentHints": [
+        "implementation_behavior"
+      ],
+      "required": true,
+      "answerScope": "Trace the event command, pane label update and popup declaration. Check which surfaces stay visible and whether a notification is emitted.",
+      "obligations": [
+        {
+          "facts": [
+            {
+              "kind": "quotation",
+              "signals": [
+                "pane-index.py"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "derive_label"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "herdr-palette"
+              ],
+              "claimScope": "implemented"
+            }
+          ],
+          "combine": "all",
+          "scope": "across_examples"
+        }
+      ]
+    },
+    {
+      "id": "q2",
+      "statement": "How does upstream Herdr load plugin event hooks, select the IPC socket, resolve sidebar tokens and render notifications?",
+      "intentHints": [
+        "implementation_behavior"
+      ],
+      "required": true,
+      "answerScope": "Identify the manifest parser, socket selection, sidebar token and notification renderer in herdrdev/herdr. Check desktop layout applicability.",
+      "obligations": [
+        {
+          "facts": [
+            {
+              "kind": "quotation",
+              "signals": [
+                "RawPluginManifestEventHook"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "derive_client_socket_from_api_socket"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "SidebarTokenStyle"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "render_visible_notification"
+              ],
+              "claimScope": "implemented"
+            }
+          ],
+          "combine": "all",
+          "scope": "same_repository"
+        }
+      ]
+    },
+    {
+      "id": "q3",
+      "statement": "How does pingdotgg/t3code fetch, configure and render provider usage limits and deliver desktop alerts?",
+      "intentHints": [
+        "implementation_behavior"
+      ],
+      "required": true,
+      "answerScope": "Trace usageLimitSources and its UI together with the notification path. Check for a quota threshold connecting them.",
+      "obligations": [
+        {
+          "facts": [
+            {
+              "kind": "quotation",
+              "signals": [
+                "usageLimitSources"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "UsageLimitsSection"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "setNotificationBadge"
+              ],
+              "claimScope": "implemented"
+            }
+          ],
+          "combine": "all",
+          "scope": "same_repository"
+        }
+      ]
+    },
+    {
+      "id": "q4",
+      "statement": "Which T3 Code surfaces expose MCP servers and tools, HTML previews, scheduled tasks and external alerts?",
+      "intentHints": [
+        "implementation_behavior"
+      ],
+      "required": true,
+      "answerScope": "Locate tool exposure, server config, HTML rendering, scheduled execution and any external alert delivery contract.",
+      "obligations": [
+        {
+          "facts": [
+            {
+              "kind": "quotation",
+              "signals": [
+                "McpServerTransport"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "McpToolExposure"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "HTML_RENDER_TOOL_NAME"
+              ],
+              "claimScope": "implemented"
+            },
+            {
+              "kind": "quotation",
+              "signals": [
+                "ScheduledTaskService"
+              ],
+              "claimScope": "implemented"
+            }
+          ],
+          "combine": "all",
+          "scope": "same_repository"
+        }
+      ]
+    },
+    {
+      "id": "q5",
+      "statement": "How does CLIProxyAPI expose quota readings or threshold alerts to clients?",
+      "intentHints": [
+        "implementation_behavior"
+      ],
+      "required": false,
+      "answerScope": "Identify quota retrieval and check whether that handler pushes threshold alerts.",
+      "obligations": [
+        {
+          "facts": [
+            {
+              "kind": "quotation",
+              "signals": [
+                "FetchCredentialQuota"
+              ],
+              "claimScope": "implemented"
+            }
+          ],
+          "combine": "all",
+          "scope": "same_repository"
+        }
+      ]
+    }
+  ]
+}
