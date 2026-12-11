@@ -240,6 +240,9 @@ fn format_statusline_provider(bucket: &QuotaBucket) -> String {
             return "agy/3p".to_string();
         }
     }
+    if bucket.provider == "zai" && bucket.group.as_deref() == Some("mcp/tools") {
+        return "zai/tools".to_string();
+    }
     format_provider_cell(bucket)
 }
 
@@ -539,6 +542,111 @@ mod tests {
         assert!(table.contains("antigravity (Claude and GPT models)"));
         assert!(table.contains("push flagship"));
         assert!(table.contains("antigravity 7d reset unknown (100% left)"));
+
+        let json_str = format_quota_json(&snap);
+        let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded, snap);
+    }
+
+    #[test]
+    fn test_format_zai_table_json_and_statusline() {
+        let now = Utc::now();
+        let snap = QuotaSnapshot {
+            schema_version: QUOTA_SCHEMA_VERSION,
+            generated_at: now,
+            stale_after_secs: 60,
+            from_cache: false,
+            buckets: vec![
+                QuotaBucket {
+                    id: "zai:tokens:5h".to_string(),
+                    provider: "zai".to_string(),
+                    account: "default".to_string(),
+                    group: None,
+                    window_label: "5h".to_string(),
+                    window_minutes: Some(300),
+                    used_pct: 12.0,
+                    remaining_pct: 88.0,
+                    resets_at: Some(now + Duration::hours(1)),
+                    resets_in_secs: Some(3600),
+                    credits_balance: None,
+                    plan_type: Some("pro".to_string()),
+                    source: "zai_coding_plan_api".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: Some(80.0),
+                        time_remaining_pct: Some(20.0),
+                        surplus_pct: Some(68.0),
+                        burn_multiplier_needed: Some(4.4),
+                        state: PacingState::PushHard,
+                        recommendation: "zai 5h push flagship".to_string(),
+                        suggested_action: SuggestedAction::PushFlagshipFast,
+                    },
+                },
+                QuotaBucket {
+                    id: "zai:tokens:7d".to_string(),
+                    provider: "zai".to_string(),
+                    account: "default".to_string(),
+                    group: None,
+                    window_label: "7d".to_string(),
+                    window_minutes: Some(10_080),
+                    used_pct: 3.0,
+                    remaining_pct: 97.0,
+                    resets_at: Some(now + Duration::days(6)),
+                    resets_in_secs: Some(6 * 86_400),
+                    credits_balance: None,
+                    plan_type: Some("pro".to_string()),
+                    source: "zai_coding_plan_api".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: Some(14.0),
+                        time_remaining_pct: Some(86.0),
+                        surplus_pct: Some(11.0),
+                        burn_multiplier_needed: Some(1.13),
+                        state: PacingState::OnPace,
+                        recommendation: "zai 7d on pace".to_string(),
+                        suggested_action: SuggestedAction::Maintain,
+                    },
+                },
+                QuotaBucket {
+                    id: "zai:tools:30d".to_string(),
+                    provider: "zai".to_string(),
+                    account: "default".to_string(),
+                    group: Some("mcp/tools".to_string()),
+                    window_label: "30d".to_string(),
+                    window_minutes: Some(43_200),
+                    used_pct: 0.0,
+                    remaining_pct: 100.0,
+                    resets_at: Some(now + Duration::days(20)),
+                    resets_in_secs: Some(20 * 86_400),
+                    credits_balance: None,
+                    plan_type: Some("pro".to_string()),
+                    source: "zai_coding_plan_api".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: Some(33.0),
+                        time_remaining_pct: Some(67.0),
+                        surplus_pct: Some(33.0),
+                        burn_multiplier_needed: Some(1.49),
+                        state: PacingState::UpgradeTier,
+                        recommendation: "zai 30d upgrade tier".to_string(),
+                        suggested_action: SuggestedAction::UpgradeTier,
+                    },
+                },
+            ],
+            alerts: vec![],
+            provider_errors: vec![],
+        };
+
+        let status = format_quota_statusline(&snap);
+        assert!(status.contains("zai 5h 88% left (1h 0m) [PUSH!]"));
+        assert!(status.contains("zai/tools 30d 100% left (20d 0h) [UPGRADE]"));
+        assert!(status.contains("zai 7d 97% left (6d 0h) [OK]"));
+
+        let table = console::strip_ansi_codes(&format_quota_table(&snap, Some(160))).to_string();
+        assert!(table.contains("zai (mcp/tools)"));
+        assert!(table.contains("30d (pro)"));
+        assert!(table.contains("5h (pro)"));
+        assert!(table.contains("7d (pro)"));
 
         let json_str = format_quota_json(&snap);
         let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();

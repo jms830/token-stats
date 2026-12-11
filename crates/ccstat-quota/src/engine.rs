@@ -4,7 +4,7 @@ use crate::cache::QuotaCache;
 use crate::config::QuotaConfig;
 use crate::pacing::{build_alerts, compute_pacing};
 use crate::provider::QuotaProvider;
-use crate::providers::{AntigravityQuotaProvider, CodexQuotaProvider};
+use crate::providers::{AntigravityQuotaProvider, CodexQuotaProvider, ZaiQuotaProvider};
 use crate::types::{
     ProviderQuotaError, QUOTA_SCHEMA_VERSION, QuotaBucket, QuotaProviderKind, QuotaSnapshot,
 };
@@ -30,6 +30,9 @@ impl QuotaEngine {
             providers.push(Box::new(AntigravityQuotaProvider::new(
                 config.antigravity.clone(),
             )));
+        }
+        if config.zai.enabled {
+            providers.push(Box::new(ZaiQuotaProvider::new(config.zai.clone())));
         }
         Self::with_providers(config, providers)
     }

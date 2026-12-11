@@ -9,7 +9,7 @@ pub mod providers;
 pub mod types;
 
 pub use cache::QuotaCache;
-pub use config::{AntigravityQuotaConfig, CodexQuotaConfig, QuotaConfig};
+pub use config::{AntigravityQuotaConfig, CodexQuotaConfig, QuotaConfig, ZaiQuotaConfig};
 pub use engine::QuotaEngine;
 pub use pacing::{PacingThresholds, build_alerts, compute_pacing};
 pub use provider::{QuotaProvider, RawQuotaBucket};

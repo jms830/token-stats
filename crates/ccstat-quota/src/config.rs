@@ -43,6 +43,53 @@ impl Default for AntigravityQuotaConfig {
     }
 }
 
+/// Z.ai (Zhipu GLM) Coding Plan quota configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZaiQuotaConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key_env: Option<String>,
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    pub organization: Option<String>,
+    pub project: Option<String>,
+    pub timeout_secs: u64,
+}
+
+impl Default for ZaiQuotaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: "https://api.z.ai".to_string(),
+            api_key_env: None,
+            api_key: None,
+            organization: None,
+            project: None,
+            timeout_secs: 15,
+        }
+    }
+}
+
+impl std::fmt::Debug for ZaiQuotaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked_key = self
+            .api_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|_| "[REDACTED]");
+        f.debug_struct("ZaiQuotaConfig")
+            .field("enabled", &self.enabled)
+            .field("base_url", &self.base_url)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &masked_key)
+            .field("organization", &self.organization)
+            .field("project", &self.project)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
 /// Top-level quota engine configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,6 +99,7 @@ pub struct QuotaConfig {
     pub thresholds: PacingThresholds,
     pub codex: CodexQuotaConfig,
     pub antigravity: AntigravityQuotaConfig,
+    pub zai: ZaiQuotaConfig,
 }
 
 impl Default for QuotaConfig {
@@ -62,6 +110,7 @@ impl Default for QuotaConfig {
             thresholds: PacingThresholds::default(),
             codex: CodexQuotaConfig::default(),
             antigravity: AntigravityQuotaConfig::default(),
+            zai: ZaiQuotaConfig::default(),
         }
     }
 }
@@ -226,5 +275,56 @@ timeout_secs = 7
             Some(PathBuf::from("/custom/bin/agy"))
         );
         assert_eq!(cfg.antigravity.timeout_secs, 7);
+    }
+
+    #[test]
+    fn test_parse_zai_section_toml() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[quota.zai]
+enabled = false
+base_url = "https://open.bigmodel.cn"
+api_key_env = "CUSTOM_ZAI_KEY"
+api_key = "inline-secret-value"
+organization = "org-123"
+project = "proj-456"
+timeout_secs = 9
+"#,
+        )
+        .unwrap();
+
+        let cfg = QuotaConfig::load(Some(&path)).unwrap();
+        assert!(!cfg.zai.enabled);
+        assert_eq!(cfg.zai.base_url, "https://open.bigmodel.cn");
+        assert_eq!(cfg.zai.api_key_env.as_deref(), Some("CUSTOM_ZAI_KEY"));
+        assert_eq!(cfg.zai.api_key.as_deref(), Some("inline-secret-value"));
+        assert_eq!(cfg.zai.organization.as_deref(), Some("org-123"));
+        assert_eq!(cfg.zai.project.as_deref(), Some("proj-456"));
+        assert_eq!(cfg.zai.timeout_secs, 9);
+    }
+
+    #[test]
+    fn test_zai_config_redacts_api_key_in_debug_and_serialization() {
+        let secret = "zai_super_secret_token_987654";
+        let cfg = QuotaConfig {
+            zai: ZaiQuotaConfig {
+                api_key: Some(secret.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(secret));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains(secret));
+
+        let toml_str = toml::to_string(&cfg).unwrap();
+        assert!(!toml_str.contains(secret));
     }
 }

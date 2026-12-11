@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-Slice 2 (`#3`) Complete — Slices 3–8 (`#4`–`#9`) Remaining
+Slice 3 (`#4`) Complete — Slices 4–8 (`#5`–`#9`) Remaining
 
 ## Completed Work
 
@@ -26,9 +26,15 @@ Slice 2 (`#3`) Complete — Slices 3–8 (`#4`–`#9`) Remaining
 - [x] Wired `AntigravityQuotaProvider` into `QuotaEngine::with_default_providers` (`crates/ccstat-quota/src/providers/mod.rs`, `crates/ccstat-quota/src/engine.rs`)
 - [x] Added compact statusline group labels (`agy/gemini`, `agy/3p`) and table/JSON/statusline tests in `crates/ccstat-terminal/src/quota_output.rs`
 
+### Slice 3 (`#4`): Z.ai Coding Plan Quota Adapter
+- [x] Added `reqwest` workspace dependency to `crates/ccstat-quota/Cargo.toml` and `ZaiQuotaConfig` (`enabled`, `base_url`, `api_key_env`, redacted `api_key`, `organization`, `project`, `timeout_secs`) to `crates/ccstat-quota/src/config.rs` + `crates/ccstat-quota/src/lib.rs`
+- [x] Implemented `ZaiQuotaProvider` in `crates/ccstat-quota/src/providers/zai.rs` querying `/api/monitor/usage/quota/limit` (`api.z.ai` default or BigModel CN override), resolving `api_key_env` > inline `api_key` > `ZAI_API_KEY` > `ZAI_GLM47_KEY`, mapping `CREDIT_LIMIT`/`TOKENS_LIMIT`/`TIME_LIMIT` windows and epoch-ms resets, and redacting raw secrets & Bearer tokens in `Debug`, serialization, and error messages
+- [x] Wired `ZaiQuotaProvider` into `QuotaEngine::with_default_providers` (`crates/ccstat-quota/src/providers/mod.rs`, `crates/ccstat-quota/src/engine.rs`)
+- [x] Added `zai/tools` statusline label and Z.ai table/JSON/statusline tests in `crates/ccstat-terminal/src/quota_output.rs`
+
 ## Verification
 - `cargo fmt --check`: passed
 - `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
-- `TERM=dumb cargo test --workspace`: 342/342 passed
-- `TERM=xterm-256color cargo test --workspace`: 342/342 passed
-- Live smoke tests (`ccstat quota --provider antigravity --no-cache`, `--json`, `ccstat quota --no-cache`, `ccstat quota --statusline`): passed against live `agy` (`Gemini Models` + `Claude and GPT models`) and Codex telemetry
+- `TERM=dumb cargo test --workspace`: 351/351 passed
+- `TERM=xterm-256color cargo test --workspace`: 351/351 passed
+- Live smoke tests (`ccstat quota --provider zai --no-cache`, `--json`, `ccstat quota --no-cache`, `ccstat quota --statusline`): passed against live Z.ai Pro (`5h`, `7d` `[PUSH!]`, `mcp/tools` `30d` `[UPGRADE]`), Antigravity (`agy`), and Codex telemetry
