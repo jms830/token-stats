@@ -213,6 +213,48 @@ impl std::fmt::Debug for ClaudeQuotaConfig {
     }
 }
 
+/// Stateful alert deduplication, cooldown, and webhook delivery configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertConfig {
+    pub cooldown_secs: u64,
+    pub state_path: Option<PathBuf>,
+    pub webhook_url: Option<String>,
+    pub webhook_secret_env: Option<String>,
+    #[serde(skip_serializing)]
+    pub webhook_secret: Option<String>,
+    pub webhook_timeout_secs: u64,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self {
+            cooldown_secs: 1_800,
+            state_path: None,
+            webhook_url: None,
+            webhook_secret_env: None,
+            webhook_secret: None,
+            webhook_timeout_secs: 10,
+        }
+    }
+}
+
+impl std::fmt::Debug for AlertConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlertConfig")
+            .field("cooldown_secs", &self.cooldown_secs)
+            .field("state_path", &self.state_path)
+            .field("webhook_url", &self.webhook_url)
+            .field("webhook_secret_env", &self.webhook_secret_env)
+            .field(
+                "webhook_secret",
+                &redact_debug_secret(self.webhook_secret.as_deref()),
+            )
+            .field("webhook_timeout_secs", &self.webhook_timeout_secs)
+            .finish()
+    }
+}
+
 /// Top-level quota engine configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -225,6 +267,7 @@ pub struct QuotaConfig {
     pub zai: ZaiQuotaConfig,
     pub cliproxy: CliproxyQuotaConfig,
     pub claude: ClaudeQuotaConfig,
+    pub alerts: AlertConfig,
 }
 
 impl Default for QuotaConfig {
@@ -238,6 +281,7 @@ impl Default for QuotaConfig {
             zai: ZaiQuotaConfig::default(),
             cliproxy: CliproxyQuotaConfig::default(),
             claude: ClaudeQuotaConfig::default(),
+            alerts: AlertConfig::default(),
         }
     }
 }
@@ -256,15 +300,27 @@ impl QuotaConfig {
         base.join("ccstat").join("config.toml")
     }
 
+    fn default_cache_dir() -> PathBuf {
+        dirs::cache_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ccstat")
+    }
+
     /// Resolve the cache file path (`~/.cache/ccstat/quota-snapshot.json` by default).
     pub fn resolved_cache_path(&self) -> PathBuf {
         if let Some(ref custom) = self.cache_path {
             return custom.clone();
         }
-        let base = dirs::cache_dir()
-            .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("ccstat").join("quota-snapshot.json")
+        Self::default_cache_dir().join("quota-snapshot.json")
+    }
+
+    /// Resolve the alert deduplication state file path (`~/.cache/ccstat/quota-alerts-state.json` by default).
+    pub fn resolved_alert_state_path(&self) -> PathBuf {
+        if let Some(ref custom) = self.alerts.state_path {
+            return custom.clone();
+        }
+        Self::default_cache_dir().join("quota-alerts-state.json")
     }
 
     /// Load configuration from an explicit path or the default location.
@@ -537,5 +593,65 @@ timeout_secs = 8
         let toml_str = toml::to_string(&cfg).unwrap();
         assert!(!toml_str.contains(mgmt_secret));
         assert!(!toml_str.contains(oauth_secret));
+    }
+
+    #[test]
+    fn test_parse_alerts_section_toml() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[quota.alerts]
+cooldown_secs = 900
+state_path = "/tmp/custom-alerts.json"
+webhook_url = "http://127.0.0.1:8080/hook"
+webhook_secret_env = "ALERT_HOOK_SECRET"
+webhook_timeout_secs = 4
+"#,
+        )
+        .unwrap();
+
+        let cfg = QuotaConfig::load(Some(&path)).unwrap();
+        assert_eq!(cfg.alerts.cooldown_secs, 900);
+        assert_eq!(
+            cfg.alerts.state_path,
+            Some(PathBuf::from("/tmp/custom-alerts.json"))
+        );
+        assert_eq!(
+            cfg.resolved_alert_state_path(),
+            PathBuf::from("/tmp/custom-alerts.json")
+        );
+        assert_eq!(
+            cfg.alerts.webhook_url.as_deref(),
+            Some("http://127.0.0.1:8080/hook")
+        );
+        assert_eq!(
+            cfg.alerts.webhook_secret_env.as_deref(),
+            Some("ALERT_HOOK_SECRET")
+        );
+        assert_eq!(cfg.alerts.webhook_timeout_secs, 4);
+    }
+
+    #[test]
+    fn test_alerts_config_redacts_webhook_secret() {
+        let secret = "whsec_super_secret_alert_token_777";
+        let cfg = QuotaConfig {
+            alerts: AlertConfig {
+                webhook_secret: Some(secret.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(secret));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains(secret));
+
+        let toml_str = toml::to_string(&cfg).unwrap();
+        assert!(!toml_str.contains(secret));
     }
 }

@@ -17,15 +17,16 @@ use ccstat::{
     output::get_formatter,
     pricing_fetcher::PricingFetcher,
     provider::ProviderDataLoader,
-    quota::{QuotaConfig, QuotaEngine},
+    quota::{QuotaConfig, QuotaEngine, QuotaSnapshot, dispatch_alert_webhook},
     timezone::TimezoneConfig,
 };
 use ccstat_terminal::quota_output::{
     format_quota_alerts_json, format_quota_alerts_statusline, format_quota_alerts_text,
-    format_quota_json, format_quota_statusline, format_quota_table,
+    format_quota_json, format_quota_statusline, format_quota_table, format_quota_watch_frame,
 };
 use chrono::Datelike;
 use clap::Parser;
+use std::io::Write;
 use std::sync::Arc;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -152,31 +153,147 @@ async fn main() -> Result<()> {
 
 async fn handle_quota_command(cli: &Cli, args: &QuotaArgs) -> Result<()> {
     let config = QuotaConfig::load(args.config.as_deref())?;
-    let engine = QuotaEngine::with_default_providers(config);
-    let snapshot = engine
-        .collect(args.provider.into_kind(), args.no_cache)
-        .await?;
+    let engine = QuotaEngine::with_default_providers(config.clone());
+    let filter = args.provider.into_kind();
 
+    if !cli.watch {
+        let snapshot = collect_quota_snapshot_for_args(&config, &engine, args, filter).await?;
+        render_quota_output(cli, args, &snapshot);
+        return Ok(());
+    }
+
+    let interval_secs = cli.interval.max(1);
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    let interactive_tty = !cli.json
+        && !args.statusline
+        && !args.alerts_only
+        && is_terminal::is_terminal(std::io::stdout());
+
+    if interactive_tty {
+        print!("\x1b[2J\x1b[H");
+        std::io::stdout().flush()?;
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut ctrl_c => {
+                if interactive_tty {
+                    println!();
+                }
+                break;
+            }
+            _ = ticker.tick() => {
+                tokio::select! {
+                    biased;
+                    _ = &mut ctrl_c => {
+                        if interactive_tty {
+                            println!();
+                        }
+                        break;
+                    }
+                    res = run_quota_watch_tick(cli, args, &config, &engine, filter, interval_secs, interactive_tty) => {
+                        res?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn collect_quota_snapshot_for_args(
+    config: &QuotaConfig,
+    engine: &QuotaEngine,
+    args: &QuotaArgs,
+    filter: Option<ccstat::quota::QuotaProviderKind>,
+) -> Result<QuotaSnapshot> {
+    if args.alerts_only && !args.no_cooldown {
+        return engine
+            .collect_alerts(filter, args.no_cache, !args.no_webhook)
+            .await;
+    }
+
+    let mut snapshot = engine.collect(filter, args.no_cache).await?;
+    if args.alerts_only
+        && !args.no_webhook
+        && !snapshot.alerts.is_empty()
+        && let Err(err) =
+            dispatch_alert_webhook(&config.alerts, &snapshot.alerts, snapshot.generated_at).await
+    {
+        snapshot.provider_errors.push(err);
+    }
+    Ok(snapshot)
+}
+
+async fn run_quota_watch_tick(
+    cli: &Cli,
+    args: &QuotaArgs,
+    config: &QuotaConfig,
+    engine: &QuotaEngine,
+    filter: Option<ccstat::quota::QuotaProviderKind>,
+    interval_secs: u64,
+    interactive_tty: bool,
+) -> Result<()> {
+    if args.alerts_only {
+        let snapshot = collect_quota_snapshot_for_args(config, engine, args, filter).await?;
+        if !snapshot.alerts.is_empty() || !snapshot.provider_errors.is_empty() {
+            render_quota_output(cli, args, &snapshot);
+        }
+        return Ok(());
+    }
+
+    let mut snapshot = engine.collect(filter, args.no_cache).await?;
+    if !args.no_webhook
+        && let Ok((_, Some(err))) = engine
+            .dispatch_new_alerts_for_snapshot(&snapshot, true, snapshot.generated_at)
+            .await
+    {
+        snapshot.provider_errors.push(err);
+    }
+
+    if interactive_tty {
+        let frame = format_quota_watch_frame(&snapshot, interval_secs, None);
+        let mut stdout = std::io::stdout().lock();
+        write!(stdout, "\x1b[H{frame}\n\x1b[J")?;
+        stdout.flush()?;
+    } else if cli.json || args.statusline {
+        render_quota_output(cli, args, &snapshot);
+    } else {
+        println!(
+            "{}",
+            format_quota_watch_frame(&snapshot, interval_secs, None)
+        );
+    }
+
+    Ok(())
+}
+
+fn render_quota_output(cli: &Cli, args: &QuotaArgs, snapshot: &QuotaSnapshot) {
     if args.alerts_only {
         if cli.json {
-            println!("{}", format_quota_alerts_json(&snapshot));
+            println!("{}", format_quota_alerts_json(snapshot));
         } else if args.statusline {
-            let line = format_quota_alerts_statusline(&snapshot);
+            let line = format_quota_alerts_statusline(snapshot);
             if !line.is_empty() {
                 println!("{line}");
             }
         } else {
-            println!("{}", format_quota_alerts_text(&snapshot));
+            println!("{}", format_quota_alerts_text(snapshot));
         }
     } else if cli.json {
-        println!("{}", format_quota_json(&snapshot));
+        println!("{}", format_quota_json(snapshot));
     } else if args.statusline {
-        println!("{}", format_quota_statusline(&snapshot));
+        println!("{}", format_quota_statusline(snapshot));
     } else {
-        println!("{}", format_quota_table(&snapshot, None));
+        println!("{}", format_quota_table(snapshot, None));
     }
-
-    Ok(())
 }
 
 /// Route a report to the appropriate provider-specific handler

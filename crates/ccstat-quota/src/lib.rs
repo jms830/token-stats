@@ -1,5 +1,6 @@
 //! Live quota collection, tokenmaxx pacing engine, and snapshot caching.
 
+pub mod alerts;
 pub mod cache;
 pub mod config;
 pub mod engine;
@@ -8,9 +9,13 @@ pub mod provider;
 pub mod providers;
 pub mod types;
 
+pub use alerts::{
+    ALERT_STATE_SCHEMA_VERSION, AlertBucketRecord, AlertStateFile, AlertStore, WebhookAlertPayload,
+    dispatch_alert_webhook, dispatch_alert_webhook_with_env,
+};
 pub use cache::QuotaCache;
 pub use config::{
-    AntigravityQuotaConfig, ClaudeQuotaConfig, CliproxyHubConfig, CliproxyQuotaConfig,
+    AlertConfig, AntigravityQuotaConfig, ClaudeQuotaConfig, CliproxyHubConfig, CliproxyQuotaConfig,
     CodexQuotaConfig, QuotaConfig, ZaiQuotaConfig,
 };
 pub use engine::QuotaEngine;

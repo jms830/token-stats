@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-Slice 4 (`#5`) Complete — Slices 5–8 (`#6`–`#9`) Remaining
+Slice 5 (`#6`) Complete — Slices 6–8 (`#7`–`#9`) Remaining
 
 ## Completed Work
 
@@ -39,9 +39,15 @@ Slice 4 (`#5`) Complete — Slices 5–8 (`#6`–`#9`) Remaining
 - [x] Implemented `CliproxyQuotaProvider` in `crates/ccstat-quota/src/providers/cliproxy.rs` supporting v0/v8 `/management/auth-files` + `/management/api-call`, opt-in read-only T3 `usageLimitSources` discovery with masked placeholder detection, multi-hub/multi-account error isolation, and secret redaction
 - [x] Added `claude/est` and `cpa:<account>` statusline labels and tests in `crates/ccstat-terminal/src/quota_output.rs`
 
+### Slice 5 (`#6`): Tokenmaxx Alert Engine, Cooldown Deduplication, Webhook Dispatch & Live Watch Mode
+- [x] Added `AlertConfig` (`cooldown_secs = 1800`, `state_path`, `webhook_url`, `webhook_secret_env`, redacted `webhook_secret`, `webhook_timeout_secs`) and `resolved_alert_state_path()` (`~/.cache/ccstat/quota-alerts-state.json`) in `crates/ccstat-quota/src/config.rs` + `crates/ccstat-quota/src/lib.rs`
+- [x] Implemented `AlertStore`, `AlertStateFile`, `AlertBucketRecord`, `WebhookAlertPayload`, and `dispatch_alert_webhook` in `crates/ccstat-quota/src/alerts.rs` with atomic state persistence, cooldown deduplication, urgency escalation & window-reset rollover bypass, recovery reset, and redacted webhook POST delivery
+- [x] Added `QuotaEngine::collect_alerts`, `collect_alerts_at`, and `dispatch_new_alerts_for_snapshot` in `crates/ccstat-quota/src/engine.rs`
+- [x] Added `format_quota_watch_frame` in `crates/ccstat-terminal/src/quota_output.rs`, `--no-cooldown`/`--no-webhook` flags in `src/cli.rs`, and `--watch --interval` Ctrl+C loop + `--alerts-only` deduplicated dispatch in `src/main.rs`
+
 ## Verification
 - `cargo fmt --check`: passed
 - `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
-- `TERM=dumb cargo test --workspace`: 361/361 passed
-- `TERM=xterm-256color cargo test --workspace`: 361/361 passed
-- Live smoke tests (`ccstat quota --provider claude --no-cache`, `--provider cliproxy --no-cache`, `ccstat quota --no-cache`, `ccstat quota --statusline`): passed cleanly with 8 live buckets (`antigravity`, `codex`, `zai`) and zero credential leakage
+- `TERM=dumb cargo test --workspace`: 371/371 passed
+- `TERM=xterm-256color cargo test --workspace`: 371/371 passed
+- Live smoke tests against isolated temp config/state: `--alerts-only --json` (emitted 2 initial alerts, suppressed to 0 on repeat within cooldown), `--alerts-only` (`No active quota alerts.`), `--no-cooldown` (2 alerts), and `--watch --interval 1 --statusline` cleanly exiting code `0` on `SIGINT`

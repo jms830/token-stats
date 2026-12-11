@@ -236,6 +236,14 @@ pub struct QuotaArgs {
     /// Optional path to ccstat quota TOML config file
     #[arg(long)]
     pub config: Option<PathBuf>,
+
+    /// Bypass alert cooldown deduplication when showing alerts
+    #[arg(long)]
+    pub no_cooldown: bool,
+
+    /// Skip dispatching configured alert webhooks
+    #[arg(long)]
+    pub no_webhook: bool,
 }
 
 /// Arguments for the watch command (hidden alias)
@@ -746,6 +754,8 @@ mod tests {
                 assert!(!args.alerts_only);
                 assert!(!args.no_cache);
                 assert!(args.config.is_none());
+                assert!(!args.no_cooldown);
+                assert!(!args.no_webhook);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -763,6 +773,27 @@ mod tests {
             Some(Command::Quota(args)) => {
                 assert_eq!(args.provider, QuotaProviderFilter::Codex);
                 assert!(args.no_cache);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::parse_from([
+            "ccstat",
+            "quota",
+            "--watch",
+            "--interval",
+            "15",
+            "--alerts-only",
+            "--no-cooldown",
+            "--no-webhook",
+        ]);
+        assert!(cli.watch);
+        assert_eq!(cli.interval, 15);
+        match cli.command {
+            Some(Command::Quota(args)) => {
+                assert!(args.alerts_only);
+                assert!(args.no_cooldown);
+                assert!(args.no_webhook);
             }
             other => panic!("unexpected command: {other:?}"),
         }

@@ -216,6 +216,24 @@ pub fn format_quota_json(snapshot: &QuotaSnapshot) -> String {
     serde_json::to_string_pretty(snapshot).expect("QuotaSnapshot serialization is infallible")
 }
 
+/// Render a full dashboard frame for `ccstat quota --watch`.
+pub fn format_quota_watch_frame(
+    snapshot: &QuotaSnapshot,
+    interval_secs: u64,
+    max_width: Option<usize>,
+) -> String {
+    let table = format_quota_table(snapshot, max_width);
+    let updated = snapshot.generated_at.format("%H:%M:%S UTC");
+    let footer_text =
+        format!("Watching every {interval_secs}s · updated {updated} · Ctrl+C to exit");
+    let footer = if TableFormatter::supports_fancy_output() {
+        footer_text.dimmed().to_string()
+    } else {
+        footer_text
+    };
+    format!("{table}\n\n{footer}")
+}
+
 /// Serialize only alerts and provider errors as pretty JSON.
 pub fn format_quota_alerts_json(snapshot: &QuotaSnapshot) -> String {
     let payload = json!({
@@ -735,5 +753,15 @@ mod tests {
         let json_str = format_quota_json(&snap);
         let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();
         assert_eq!(decoded, snap);
+    }
+
+    #[test]
+    fn test_format_quota_watch_frame() {
+        let snap = sample_snapshot();
+        let frame = format_quota_watch_frame(&snap, 5, Some(120));
+        let plain = console::strip_ansi_codes(&frame);
+        assert!(plain.contains("ccstat · quota"));
+        assert!(plain.contains("Watching every 5s"));
+        assert!(plain.contains("Ctrl+C to exit"));
     }
 }

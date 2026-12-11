@@ -1,5 +1,6 @@
 //! Quota collection orchestrator combining providers, pacing math, and caching.
 
+use crate::alerts::{AlertStore, dispatch_alert_webhook};
 use crate::cache::QuotaCache;
 use crate::config::QuotaConfig;
 use crate::pacing::{build_alerts, compute_pacing};
@@ -10,6 +11,7 @@ use crate::providers::{
 };
 use crate::types::{
     ProviderQuotaError, QUOTA_SCHEMA_VERSION, QuotaBucket, QuotaProviderKind, QuotaSnapshot,
+    TokenmaxxAlert,
 };
 use ccstat_core::error::Result;
 use chrono::{DateTime, Utc};
@@ -166,6 +168,63 @@ impl QuotaEngine {
 
         Ok(snapshot)
     }
+
+    /// Collect a quota snapshot and keep only newly emitted (deduplicated) alerts.
+    pub async fn collect_alerts(
+        &self,
+        filter: Option<QuotaProviderKind>,
+        no_cache: bool,
+        dispatch_webhook: bool,
+    ) -> Result<QuotaSnapshot> {
+        self.collect_alerts_at(filter, no_cache, dispatch_webhook, Utc::now())
+            .await
+    }
+
+    /// Collect deduplicated alerts at an explicit `now` timestamp and optionally POST webhook.
+    pub async fn collect_alerts_at(
+        &self,
+        filter: Option<QuotaProviderKind>,
+        no_cache: bool,
+        dispatch_webhook: bool,
+        now: DateTime<Utc>,
+    ) -> Result<QuotaSnapshot> {
+        let mut snapshot = self.collect_at(filter, no_cache, now).await?;
+        let (emitted, maybe_err) = self
+            .dispatch_new_alerts_for_snapshot(&snapshot, dispatch_webhook, now)
+            .await?;
+        snapshot.alerts = emitted;
+        if let Some(err) = maybe_err {
+            snapshot.provider_errors.push(err);
+        }
+        Ok(snapshot)
+    }
+
+    /// Evaluate cooldown state for `snapshot.alerts` and optionally dispatch a webhook without
+    /// altering `snapshot.alerts` itself (useful for `--watch` dashboard refreshes).
+    pub async fn dispatch_new_alerts_for_snapshot(
+        &self,
+        snapshot: &QuotaSnapshot,
+        dispatch_webhook: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<TokenmaxxAlert>, Option<ProviderQuotaError>)> {
+        let store = AlertStore::new(self.config.resolved_alert_state_path());
+        let emitted = store.evaluate_and_record(
+            &snapshot.buckets,
+            &snapshot.alerts,
+            self.config.alerts.cooldown_secs,
+            now,
+        )?;
+
+        let webhook_err = if dispatch_webhook && !emitted.is_empty() {
+            dispatch_alert_webhook(&self.config.alerts, &emitted, now)
+                .await
+                .err()
+        } else {
+            None
+        };
+
+        Ok((emitted, webhook_err))
+    }
 }
 
 fn filter_snapshot(mut snapshot: QuotaSnapshot, kind: QuotaProviderKind) -> QuotaSnapshot {
@@ -282,5 +341,96 @@ mod tests {
             .await
             .unwrap();
         assert!(!snap3.from_cache);
+    }
+
+    #[tokio::test]
+    async fn test_engine_collect_alerts_deduplicates_and_dispatches_webhook() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hook_url = format!("http://{addr}/alerts");
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let hdr = String::from_utf8_lossy(&raw[..end]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            String::from_utf8_lossy(&raw).to_string()
+        });
+
+        let dir = TempDir::new().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let resets_at = now + Duration::minutes(60);
+
+        let cfg = QuotaConfig {
+            cache_ttl_secs: 0,
+            cache_path: Some(dir.path().join("cache.json")),
+            alerts: crate::config::AlertConfig {
+                cooldown_secs: 1800,
+                state_path: Some(dir.path().join("alerts-state.json")),
+                webhook_url: Some(hook_url),
+                webhook_timeout_secs: 5,
+                ..Default::default()
+            },
+            ..QuotaConfig::default()
+        };
+
+        let engine = QuotaEngine::with_providers(
+            cfg,
+            vec![Box::new(OkProvider {
+                kind: QuotaProviderKind::Codex,
+                used_pct: 50.0,
+                resets_at,
+            })],
+        );
+
+        let first = engine
+            .collect_alerts_at(None, true, true, now)
+            .await
+            .unwrap();
+        assert_eq!(first.alerts.len(), 1);
+        assert!(first.provider_errors.is_empty());
+
+        // Second check within cooldown returns 0 newly emitted alerts and sends no second webhook
+        let second = engine
+            .collect_alerts_at(None, true, true, now + Duration::minutes(5))
+            .await
+            .unwrap();
+        assert!(second.alerts.is_empty());
+
+        let req = handle.await.unwrap();
+        assert!(req.starts_with("POST /alerts "));
+        assert!(req.contains("ccstat.quota.alerts"));
     }
 }
