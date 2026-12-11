@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import { existsSync as fsExistsSync } from "node:fs";
+import { homedir as osHomedir } from "node:os";
+import { delimiter as pathDelimiter, join as pathJoin } from "node:path";
 
 export type QuotaProviderFilter =
   | "all"
@@ -169,12 +172,68 @@ export interface PiExtensionAPI {
 export const CCSTAT_MISSING_HINT =
   "Install `ccstat` on PATH (`cargo install --path .` in token-stats) or set CCSTAT_BIN.";
 
-/** Resolve `ccstat` binary path from `CCSTAT_BIN` or PATH default. */
+/** Resolve `ccstat` binary path from `CCSTAT_BIN`, PATH, or OS Cargo/local bin fallbacks. */
 export function resolveCcstatBin(
   env: Record<string, string | undefined> = process.env,
+  opts: {
+    existsSync?: (p: string) => boolean;
+    platform?: string;
+    homeDir?: string;
+    delimiter?: string;
+  } = {},
 ): string {
   const override = env.CCSTAT_BIN?.trim();
-  return override || "ccstat";
+  if (override) {
+    return override;
+  }
+
+  const checkExists = opts.existsSync ?? fsExistsSync;
+  const platform = opts.platform ?? process.platform;
+  const isWin = platform === "win32";
+  const binName = isWin ? "ccstat.exe" : "ccstat";
+  const sep = opts.delimiter ?? (isWin ? ";" : pathDelimiter);
+  const rawPath = env.PATH ?? env.Path ?? "";
+
+  for (const dir of rawPath.split(sep)) {
+    const trimmed = dir.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const candidate = pathJoin(trimmed, binName);
+    try {
+      if (checkExists(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // ignore inaccessible PATH entries
+    }
+  }
+
+  const home = (
+    opts.homeDir ??
+    env.HOME ??
+    env.USERPROFILE ??
+    osHomedir()
+  ).trim();
+  if (home) {
+    const fallbacks = isWin
+      ? [pathJoin(home, ".cargo", "bin", "ccstat.exe")]
+      : [
+          pathJoin(home, ".cargo", "bin", "ccstat"),
+          pathJoin(home, ".local", "bin", "ccstat"),
+        ];
+    for (const candidate of fallbacks) {
+      try {
+        if (checkExists(candidate)) {
+          return candidate;
+        }
+      } catch {
+        // ignore missing candidate
+      }
+    }
+  }
+
+  return "ccstat";
 }
 
 /** Run `ccstat` with a bounded timeout, buffer cap, and optional AbortSignal. */

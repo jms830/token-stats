@@ -17,6 +17,9 @@ This project is inspired by [ccusage](https://github.com/ryoppippi/ccusage) and 
 
 ## What's New in v0.6
 
+- **Live Quota & Tokenmaxx Engine (`ccstat quota`)** — Track remaining percentages, reset countdowns, surplus capacity, and pacing recommendations (`PUSH!`, `UPGRADE`, `OK`, `THROTTLE`, `EMPTY`) across Codex, Antigravity (Gemini + 3P), Z.ai Coding Plan, CLIProxyAPI, and Claude
+- **Loopback HTTP & MCP Servers (`ccstat serve`, `ccstat mcp`)** — Feed native T3 Code Nightly `usageLimitSources` (`kind: "http"`), expose `ccstat_quota` / `ccstat_alerts` / `ccstat_usage_summary` over stdio JSON-RPC 2.0, and render interactive `ui://ccstat/quota` MCP Apps
+- **Cross-Platform Integrations** — Plugins and extensions for Pi Coding Agent, Herdr TUI, Herdr Desktop, and T3 Code across macOS, Linux, and Windows
 - **Multi-Provider Support** — Analyze usage from Claude, Codex, OpenCode, Amp, and Pi Agent in a single tool
 - **`ccstat all`** — Combine data across all providers in one report
 - **Per-Model Cost Breakdown** — See costs broken down by model within each report
@@ -31,6 +34,9 @@ This project is inspired by [ccusage](https://github.com/ryoppippi/ccusage) and 
 | Command | Description |
 |---------|-------------|
 | `ccstat` | Today's usage (default: daily report) |
+| `ccstat quota` | Live multi-provider quota headroom, reset timers, and tokenmaxx pacing |
+| `ccstat serve` | Loopback HTTP quota server (`/v1/quota-accounts`) for T3 Code Nightly |
+| `ccstat mcp` | Stdio MCP JSON-RPC 2.0 + `ui://ccstat/quota` MCP App server |
 | `ccstat daily` | Daily token usage and costs |
 | `ccstat weekly` | Weekly aggregated totals |
 | `ccstat monthly` | Monthly aggregated totals |
@@ -556,35 +562,186 @@ This provides:
 }
 ```
 
+### Quota Tracking & Tokenmaxx Pacing (`ccstat quota`, `ccstat serve`, `ccstat mcp`)
+
+Inspect remaining subscription quotas, reset countdowns, and pacing urgency so you can push flagship/fast models before unused reset capacity expires or throttle before hitting limits:
+
+```bash
+# Full table of remaining windows, reset countdowns, and recommendations
+ccstat quota
+
+# Single-line bar readout (<= 78 chars for status bars / Herdr / Pi)
+ccstat quota --statusline
+
+# Machine-readable JSON & deduplicated actionable alerts
+ccstat quota --json
+ccstat quota --alerts-only --json
+
+# Live watcher loop (evaluations + optional webhook dispatch)
+ccstat quota --watch --interval 300
+
+# Loopback HTTP source for T3 Code Nightly (`usageLimitSources` kind = "http")
+ccstat serve --bind 127.0.0.1:8787
+
+# Stdio MCP JSON-RPC 2.0 server (`ccstat_quota`, `ccstat_alerts`, `ccstat_usage_summary` + `ui://ccstat/quota`)
+ccstat mcp
+```
+
+Optional quota configuration lives in `config.toml` (see [Platform Paths](#platform-setup--usage-macos-linux-windows) below) or `--config <path>`:
+
+```toml
+[quota]
+cache_ttl_secs = 60
+
+[quota.codex]
+enabled = true
+
+[quota.antigravity]
+enabled = true
+
+[quota.zai]
+enabled = true
+api_key_env = "ZAI_API_KEY"
+
+[quota.cliproxy]
+enabled = true
+# import_t3_settings = true   # opt-in read-only import of CLIProxyAPI hubs from T3 settings
+
+[quota.claude]
+enabled = true
+use_oauth_api = false
+fallback_local_blocks = true
+
+[quota.alerts]
+cooldown_secs = 1800
+# webhook_url = "http://127.0.0.1:3773/api/hooks/<taskId>/<token>"
+# webhook_secret_env = "T3_TOKENMAXX_WEBHOOK_SECRET"
+```
+
+### Integrations & Plugins
+
+| Integration | Surface | README |
+|---|---|---|
+| **Pi Coding Agent (`pi-tokenmaxx`)** | `/quota`, `get_quota_status` tool, status bar | [`integrations/pi-tokenmaxx`](./integrations/pi-tokenmaxx/README.md) |
+| **Herdr TUI (`ccstat.tokenmaxx`)** | `tab_bar_right`, `$quota` sidebar token, popup, toasts | [`integrations/herdr-tokenmaxx`](./integrations/herdr-tokenmaxx/README.md) |
+| **Herdr Desktop (`tokenmaxx`)** | Native GPUI sidebar widget, overlay modal, toasts, Dock badge | [`integrations/herdr-desktop-tokenmaxx`](./integrations/herdr-desktop-tokenmaxx/README.md) |
+| **T3 Code** | `ccstat serve` HTTP usage UI, MCP App `ui://ccstat/quota`, webhooks | [`integrations/t3-code`](./integrations/t3-code/README.md) |
+
+## Platform Setup & Usage (macOS, Linux, Windows)
+
+### 1. Build & Install Binary
+
+**macOS (zsh / bash):**
+```bash
+git clone https://github.com/tayiorbeii/token-stats.git
+cd token-stats
+cargo install --path .
+# Ensure ~/.cargo/bin is on PATH (optional convenience symlink into ~/.local/bin):
+mkdir -p ~/.local/bin && ln -sf "$HOME/.cargo/bin/ccstat" "$HOME/.local/bin/ccstat"
+ccstat --version
+```
+
+**Linux (bash / zsh):**
+```bash
+git clone https://github.com/tayiorbeii/token-stats.git
+cd token-stats
+cargo install --path .
+# Ensure $HOME/.cargo/bin is exported in ~/.bashrc or ~/.zshrc:
+export PATH="$HOME/.cargo/bin:$PATH"
+ccstat --version
+```
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/tayiorbeii/token-stats.git
+Set-Location token-stats
+cargo install --path .
+# Cargo installs to $env:USERPROFILE\.cargo\bin\ccstat.exe (added to User PATH by rustup)
+ccstat --version
+
+# Pipe statusline JSON in PowerShell using single quotes:
+'{"session_id":"test","model":{"id":"claude-3-opus","display_name":"Claude 3 Opus"}}' | ccstat statusline
+```
+
+### 2. Platform Paths (Config, Cache, & Logs)
+
+`ccstat` follows OS-standard directories (via Rust `dirs`):
+
+| Item | macOS | Linux | Windows |
+|---|---|---|---|
+| **Quota config** | `~/Library/Application Support/ccstat/config.toml` | `~/.config/ccstat/config.toml` (`$XDG_CONFIG_HOME/ccstat/`) | `%APPDATA%\ccstat\config.toml` |
+| **Quota cache & alert state** | `~/Library/Caches/ccstat/` | `~/.cache/ccstat/` (`$XDG_CACHE_HOME/ccstat/`) | `%LOCALAPPDATA%\ccstat\` |
+| **Claude Code logs** | `~/.claude/` | `~/.claude/` | `%APPDATA%\Claude\` (or `%USERPROFILE%\.claude\`) |
+| **Codex sessions** | `~/.codex/sessions/` | `~/.codex/sessions/` | `%USERPROFILE%\.codex\sessions\` |
+| **OpenCode storage** | `~/.local/share/opencode/storage/` | `~/.local/share/opencode/storage/` | `%LOCALAPPDATA%\opencode\storage\` |
+| **Amp threads** | `~/.local/share/amp/threads/` | `~/.local/share/amp/threads/` | `%LOCALAPPDATA%\amp\threads\` |
+| **Pi Agent sessions** | `~/.pi/agent/sessions/` | `~/.pi/agent/sessions/` | `%USERPROFILE%\.pi\agent\sessions\` |
+
+Use `--config <PATH>` on any `ccstat quota`, `ccstat serve`, or `ccstat mcp` invocation to override the default config path.
+
+### 3. Provider Credentials & Background Daemons per OS
+
+**macOS (`~/.zshrc` + optional `launchd`):**
+```bash
+export ZAI_API_KEY="..."                 # Optional: Z.ai Coding Plan quota
+export CCSTAT_SERVE_TOKEN="..."          # Optional: Bearer token for `ccstat serve`
+# `agy` (Antigravity) and `~/.codex/sessions/` are auto-discovered when installed.
+```
+For background T3 Code HTTP serving on macOS, see [`integrations/t3-code/ccstat-serve.launchd.plist.example`](./integrations/t3-code/ccstat-serve.launchd.plist.example).
+
+**Linux (`~/.bashrc` / `~/.zshrc` + optional `systemd --user`):**
+```bash
+export ZAI_API_KEY="..."
+export CCSTAT_SERVE_TOKEN="..."
+```
+```ini
+# ~/.config/systemd/user/ccstat-serve.service
+[Unit]
+Description=ccstat HTTP quota server
+
+[Service]
+ExecStart=%h/.cargo/bin/ccstat serve --bind 127.0.0.1:8787 --alert-interval 300
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+**Windows (PowerShell + Task Scheduler / background process):**
+```powershell
+# Persist environment variables for new shells & GUI apps:
+setx ZAI_API_KEY "your-key-here"
+setx CCSTAT_SERVE_TOKEN "your-loopback-token"
+
+# Run the HTTP quota server in the current PowerShell session:
+ccstat serve --bind 127.0.0.1:8787
+
+# Or launch detached in the background:
+Start-Process -WindowStyle Hidden ccstat -ArgumentList "serve","--bind","127.0.0.1:8787","--alert-interval","300"
+```
+
 ## Configuration
 
 ### Environment Variables
 
-Provider data directory overrides:
+Provider & quota overrides:
 - `CLAUDE_DATA_PATH`: Override default Claude data directory location
 - `CODEX_HOME`: Override Codex home directory (default: `~/.codex`)
 - `OPENCODE_DATA_DIR`: Override OpenCode data directory (default: `~/.local/share/opencode`)
 - `AMP_DATA_DIR`: Override Amp data directory (default: `~/.local/share/amp`)
 - `PI_AGENT_DIR`: Override Pi Agent directory (default: `~/.pi/agent`)
+- `ZAI_API_KEY`: Z.ai Coding Plan API key (used by `ccstat quota`)
+- `CCSTAT_SERVE_TOKEN`: Optional Bearer token protecting `/v1/*` routes in `ccstat serve`
+- `CCSTAT_BIN`: Override `ccstat` executable path used by Pi, Herdr, and T3 helper scripts
 
 Other:
 - `RUST_LOG`: Control logging level (e.g., `RUST_LOG=ccstat=debug`)
 
 ### Logging Behavior
 
-ccstat runs in quiet mode by default (only warnings and errors are shown):
+ccstat runs in quiet mode by default (only warnings and errors are shown; `ccstat mcp` and `ccstat serve` write all logs to `stderr`):
 - Use `--verbose` or `-v` flag to show informational messages
 - `RUST_LOG` environment variable can override these defaults
-
-### Data Locations
-
-ccstat automatically discovers provider data in standard locations:
-
-- **Claude**: `~/.claude/` (macOS/Linux), `%APPDATA%\Claude\` (Windows)
-- **Codex**: `~/.codex/sessions/`
-- **OpenCode**: `~/.local/share/opencode/storage/`
-- **Amp**: `~/.local/share/amp/threads/`
-- **Pi Agent**: `~/.pi/agent/sessions/`
 
 ## Using as a Library
 
@@ -650,18 +807,20 @@ cargo bench
 
 ### Architecture
 
-The project is a Cargo workspace with the main binary crate and 9 library crates:
+The project is a Cargo workspace with the main binary crate, library crates, and editor/terminal integrations:
 
-- **`src/`** - Main binary crate (CLI entry point, aggregation, live monitor, statusline)
+- **`src/`** - Main binary crate (CLI entry point, aggregation, live monitor, quota/serve/mcp commands, statusline)
 - **`crates/ccstat-core`** - Core types, error handling, filters, timezone, model formatting, memory optimization
 - **`crates/ccstat-pricing`** - LiteLLM API client with caching and token-based cost calculations
-- **`crates/ccstat-terminal`** - Table/JSON formatters and billing block monitor UI
+- **`crates/ccstat-terminal`** - Table/JSON/quota formatters and billing block monitor UI
+- **`crates/ccstat-quota`** - Live multi-provider quota collector, pacing engine, alert store, and `QuotaHttpServer` (`ccstat serve`)
+- **`crates/ccstat-mcp`** - Stdio MCP JSON-RPC 2.0 server and `ui://ccstat/quota` MCP App HTML renderer
 - **`crates/ccstat-provider-claude`** - Claude Code data loader
 - **`crates/ccstat-provider-codex`** - Codex data loader
 - **`crates/ccstat-provider-opencode`** - OpenCode data loader
 - **`crates/ccstat-provider-amp`** - Amp data loader
 - **`crates/ccstat-provider-pi`** - Pi Agent data loader
-- **`crates/ccstat-mcp`** - MCP server (stub)
+- **`integrations/`** - Native plugins & helpers for `pi-tokenmaxx`, `herdr-tokenmaxx`, `herdr-desktop-tokenmaxx`, and `t3-code`
 
 ### Contributing
 

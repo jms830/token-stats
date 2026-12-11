@@ -1,8 +1,8 @@
 # `pi-tokenmaxx`
 
-Pi Coding Agent TypeScript extension for `ccstat quota` — giving Pi interactive users, subagents, and routing extensions zero-token visibility into live subscription headroom, reset timers, and tokenmaxx recommendations.
+Pi Coding Agent TypeScript extension for `ccstat quota` — giving Pi interactive users, subagents, and routing extensions zero-token visibility into live subscription headroom, reset timers, and tokenmaxx recommendations across **macOS**, **Linux**, and **Windows**.
 
-All quota collection, pacing math, caching, and alert state stay inside the `ccstat` CLI. This extension is a thin TypeScript client consuming `ccstat quota --json`, `ccstat quota --alerts-only --json`, and `ccstat quota --statusline`.
+All quota collection, pacing math, caching, and alert state stay inside the `ccstat` CLI. This extension discovers `ccstat` automatically (`$CCSTAT_BIN`, `PATH`, `~/.cargo/bin`, `~/.local/bin`, or `%USERPROFILE%\.cargo\bin\ccstat.exe` on Windows) and consumes `ccstat quota --json`, `ccstat quota --alerts-only --json`, and `ccstat quota --statusline`.
 
 ## Features
 
@@ -15,22 +15,49 @@ All quota collection, pacing math, caching, and alert state stay inside the `ccs
 3. **Throttled Status Bar Readout (`tokenmaxx-quota`)**
    - Refreshes asynchronously in the background on `session_start` and `turn_end` with a minimum cooldown (`45s` default) and bounded timeout (`3.5s`) so Pi turns never block even if upstream providers are slow or offline.
 
-## Installation / Linking in Pi
+## Installation per Platform (macOS, Linux, Windows)
 
-Ensure `ccstat` is installed on your `PATH` (or set `CCSTAT_BIN=/path/to/ccstat`):
+First install the `ccstat` CLI binary from the repository root (`cargo install --path .`), then add `pi-tokenmaxx` to Pi:
+
+### Option 1 — Recommended (`pi install`, all OSes)
+
+Works identically in **macOS**, **Linux**, and **Windows PowerShell**:
 
 ```bash
-cd /Users/taylor/Documents/Projects/03-tools/token-stats
-cargo install --path .
-ln -s /Users/taylor/Documents/Projects/03-tools/token-stats/integrations/pi-tokenmaxx ~/.pi/agent/extensions/pi-tokenmaxx
+pi install /path/to/token-stats/integrations/pi-tokenmaxx
+pi list
 ```
 
-(Alternatively, point your Pi settings/profile at `/Users/taylor/Documents/Projects/03-tools/token-stats/integrations/pi-tokenmaxx/index.ts`, or copy the directory into `~/.pi/agent/extensions/pi-tokenmaxx`.)
+### Option 2 — Manual Extension Link / Copy
 
-## Verification
+- **macOS & Linux (`bash` / `zsh`):**
+  ```bash
+  ln -s /path/to/token-stats/integrations/pi-tokenmaxx "$HOME/.pi/agent/extensions/pi-tokenmaxx"
+  # Optional custom binary override if `ccstat` is not in PATH / ~/.cargo/bin / ~/.local/bin:
+  export CCSTAT_BIN="$HOME/.cargo/bin/ccstat"
+  ```
+- **Windows (`PowerShell`):**
+  ```powershell
+  # Copy into Pi's user extensions directory (or pass New-Item -ItemType SymbolicLink with Developer Mode):
+  Copy-Item -Recurse C:\path\to\token-stats\integrations\pi-tokenmaxx "$env:USERPROFILE\.pi\agent\extensions\pi-tokenmaxx"
+  # Optional custom binary override:
+  setx CCSTAT_BIN "$env:USERPROFILE\.cargo\bin\ccstat.exe"
+  ```
+
+### Verify Live Load in Pi
+
+```bash
+# Quick temporary load test:
+pi --no-session -e /path/to/token-stats/integrations/pi-tokenmaxx/index.ts
+
+# Or verify registered user package without -e:
+pi list
+```
+
+## Development Checks
 
 ```bash
 cd integrations/pi-tokenmaxx
-npm run typecheck   # runs tsc --noEmit -p tsconfig.json
-npm test            # runs bun test ./test/pi-tokenmaxx.test.ts
+tsc --noEmit -p tsconfig.json
+bun test ./test/pi-tokenmaxx.test.ts
 ```

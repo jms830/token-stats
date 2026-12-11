@@ -40,14 +40,29 @@ export function resolveHerdrAppBin(env = process.env) {
   return override || "herdr-app";
 }
 
-/** Resolve cached snapshot path written by `ccstat quota`. */
-export function resolveQuotaCachePath(env = process.env) {
+/** Resolve cached snapshot path written by `ccstat quota` (matching Rust `dirs::cache_dir()`). */
+export function resolveQuotaCachePath(
+  env = process.env,
+  platform = process.platform,
+) {
   const override = env.CCSTAT_QUOTA_CACHE_PATH?.trim();
   if (override) {
     return override;
   }
-  const cacheBase = env.XDG_CACHE_HOME?.trim() || path.join(os.homedir(), ".cache");
-  return path.join(cacheBase, "ccstat", "quota-snapshot.json");
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  if (xdg) {
+    return path.join(xdg, "ccstat", "quota-snapshot.json");
+  }
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  if (platform === "darwin") {
+    return path.join(home, "Library", "Caches", "ccstat", "quota-snapshot.json");
+  }
+  if (platform === "win32") {
+    const localAppData =
+      env.LOCALAPPDATA?.trim() || path.join(home, "AppData", "Local");
+    return path.join(localAppData, "ccstat", "quota-snapshot.json");
+  }
+  return path.join(home, ".cache", "ccstat", "quota-snapshot.json");
 }
 
 /** Resolve independent Herdr-TUI alert deduplication state path. */

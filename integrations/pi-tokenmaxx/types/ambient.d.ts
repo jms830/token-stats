@@ -12,6 +12,7 @@ declare function setTimeout(
 
 declare const process: {
   env: Record<string, string | undefined>;
+  platform: string;
   cwd(): string;
 };
 
@@ -45,6 +46,7 @@ declare module "node:child_process" {
 }
 
 declare module "node:fs" {
+  export function existsSync(path: string): boolean;
   export function mkdtempSync(prefix: string): string;
   export function writeFileSync(path: string, data: string, encoding?: string): void;
   export function chmodSync(path: string, mode: number): void;
@@ -55,10 +57,12 @@ declare module "node:fs" {
 }
 
 declare module "node:os" {
+  export function homedir(): string;
   export function tmpdir(): string;
 }
 
 declare module "node:path" {
+  export const delimiter: string;
   export function join(...paths: string[]): string;
 }
 

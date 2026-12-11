@@ -11,6 +11,7 @@ import piTokenmaxx, {
 import {
   fetchQuotaJson,
   parseQuotaCommandArgs,
+  resolveCcstatBin,
   type CommandResult,
   type CommandRunner,
   type PiCommandDefinition,
@@ -391,6 +392,43 @@ describe("pi-tokenmaxx extension", () => {
       key: STATUS_KEY,
       text: undefined,
     });
+  });
+
+  test("resolveCcstatBin honors CCSTAT_BIN and checks PATH + Cargo/local fallbacks across OSes", () => {
+    expect(resolveCcstatBin({ CCSTAT_BIN: "/custom/ccstat", PATH: "" })).toBe(
+      "/custom/ccstat",
+    );
+
+    const darwinBin = "/Users/tester/.cargo/bin/ccstat";
+    expect(
+      resolveCcstatBin(
+        { PATH: "/usr/bin:/bin", HOME: "/Users/tester" },
+        {
+          platform: "darwin",
+          homeDir: "/Users/tester",
+          existsSync: (p) => p === darwinBin,
+        },
+      ),
+    ).toBe(darwinBin);
+
+    const winBin = join("C:\\Users\\tester", ".cargo", "bin", "ccstat.exe");
+    expect(
+      resolveCcstatBin(
+        { Path: "C:\\Windows\\System32", USERPROFILE: "C:\\Users\\tester" },
+        {
+          platform: "win32",
+          homeDir: "C:\\Users\\tester",
+          existsSync: (p) => p === winBin,
+        },
+      ),
+    ).toBe(winBin);
+
+    expect(
+      resolveCcstatBin(
+        { PATH: "" },
+        { platform: "linux", homeDir: "/home/tester", existsSync: () => false },
+      ),
+    ).toBe("ccstat");
   });
 
   test("runBoundedCommand executes real fake ccstat script cleanly", async () => {

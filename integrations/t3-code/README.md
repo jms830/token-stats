@@ -8,24 +8,50 @@ Connect `ccstat` to **T3 Code** (`0.1.15-nightly+` for native HTTP quota sources
 
 ---
 
-## 1. Install `ccstat`
+## 1. Install `ccstat` (macOS, Linux, Windows)
 
+### macOS & Linux (`zsh` / `bash`)
 ```bash
-cd /Users/taylor/Documents/Projects/03-tools/token-stats
+cd /path/to/token-stats
 cargo install --path .
 ccstat serve --help
 ```
+
+### Windows (`PowerShell`)
+```powershell
+Set-Location C:\path\to\token-stats
+cargo install --path .
+ccstat serve --help
+```
+
+> `ccstat mcp` and `ccstat serve` write all tracing output to `stderr`, keeping MCP `stdout` clean across all operating systems.
 
 ---
 
 ## 2. Native Usage UI in T3 Code Nightly (`ccstat serve`)
 
-Start the loopback HTTP quota server (optionally via the LaunchAgent template [`ccstat-serve.launchd.plist.example`](./ccstat-serve.launchd.plist.example)):
+Start the loopback HTTP quota server:
 
-```bash
-# Unauthenticated loopback (or set CCSTAT_SERVE_TOKEN for Bearer auth):
-ccstat serve --bind 127.0.0.1:8787
-```
+- **macOS (`zsh` / optional `launchd`):**
+  ```bash
+  # Foreground:
+  ccstat serve --bind 127.0.0.1:8787
+  # Background LaunchAgent template:
+  # cp integrations/t3-code/ccstat-serve.launchd.plist.example ~/Library/LaunchAgents/dev.ccstat.serve.plist
+  # launchctl load -w ~/Library/LaunchAgents/dev.ccstat.serve.plist
+  ```
+- **Linux (`bash` / `systemd --user`):**
+  ```bash
+  ccstat serve --bind 127.0.0.1:8787 --alert-interval 300
+  ```
+- **Windows (`PowerShell`):**
+  ```powershell
+  # Optional Bearer auth:
+  $env:CCSTAT_SERVE_TOKEN = "your-loopback-token"
+  ccstat serve --bind 127.0.0.1:8787 --alert-interval 300
+  # Or start detached:
+  Start-Process -WindowStyle Hidden ccstat -ArgumentList "serve","--bind","127.0.0.1:8787"
+  ```
 
 Endpoints exposed:
 - `GET /health` → `{"status":"ok","schema_version":1}` (unauthenticated)
@@ -90,13 +116,19 @@ Create a periodic task (`{ "type": "interval", "everyMs": 1800000 }`) using [`ki
      - T3 Connect relay: `${relayUrl}/v1/hooks/<tunnel>/<taskId>/<token>`
 2. Trigger directly from `t3-tokenmaxx-alert.mjs` (uses independent cooldown state `~/.cache/ccstat/t3-tokenmaxx-alerts.json`, signs `X-Tokenmaxx-Signature` if `T3_TOKENMAXX_WEBHOOK_SECRET` is set, and optionally fires a click-to-open macOS notification):
 
+- **macOS / Linux:**
 ```bash
-./integrations/t3-code/bin/t3-tokenmaxx-alert.mjs \
+node ./integrations/t3-code/bin/t3-tokenmaxx-alert.mjs \
   --webhook-url "http://127.0.0.1:3773/api/hooks/<taskId>/<token>" \
   --notify-os
 ```
+- **Windows (PowerShell):**
+```powershell
+$env:T3_TOKENMAXX_WEBHOOK_SECRET = "optional-hmac-secret"
+node .\integrations\t3-code\bin\t3-tokenmaxx-alert.mjs --webhook-url "http://127.0.0.1:3773/api/hooks/<taskId>/<token>"
+```
 
-Or run `ccstat serve --bind 127.0.0.1:8787 --alert-interval 300` with `[quota.alerts] webhook_url = "..."` in `~/.config/ccstat/config.toml` to evaluate and dispatch webhooks automatically alongside the HTTP usage source.
+Or run `ccstat serve --bind 127.0.0.1:8787 --alert-interval 300` with `[quota.alerts] webhook_url = "..."` in your OS `ccstat` config file (`~/Library/Application Support/ccstat/config.toml` on macOS, `~/.config/ccstat/config.toml` on Linux, `%APPDATA%\ccstat\config.toml` on Windows) to evaluate and dispatch webhooks automatically alongside the HTTP usage source.
 
 ## Safety Guardrails
 - **Explicit opt-in targets only**: Never allow autonomous kickoff prompts to push branches, merge PRs, or edit unapproved repositories.

@@ -120,12 +120,28 @@ export default class TokenmaxxMod extends View {
 
       try {
         if (!live) {
-          const cachePath = `${home().replace(/\/$/, "")}/.cache/ccstat/quota-snapshot.json`;
-          const cachedRaw = await readTextFile(cachePath);
-          if (cachedRaw) {
-            const candidate = parseQuotaSnapshot(cachedRaw, nowMs);
-            if (candidate.is_fresh) {
-              parsed = candidate;
+          const userHome = home().replace(/\\/g, "/").replace(/\/$/, "");
+          const platform = window()?.platform;
+          const candidates =
+            platform === "macos"
+              ? [
+                  `${userHome}/Library/Caches/ccstat/quota-snapshot.json`,
+                  `${userHome}/.cache/ccstat/quota-snapshot.json`,
+                ]
+              : platform === "windows"
+                ? [
+                    `${userHome}/AppData/Local/ccstat/quota-snapshot.json`,
+                    `${userHome}/.cache/ccstat/quota-snapshot.json`,
+                  ]
+                : [`${userHome}/.cache/ccstat/quota-snapshot.json`];
+          for (const cachePath of candidates) {
+            const cachedRaw = await readTextFile(cachePath);
+            if (cachedRaw) {
+              const candidate = parseQuotaSnapshot(cachedRaw, nowMs);
+              if (candidate.is_fresh) {
+                parsed = candidate;
+                break;
+              }
             }
           }
         }
