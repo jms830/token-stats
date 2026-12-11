@@ -24,6 +24,25 @@ impl Default for CodexQuotaConfig {
     }
 }
 
+/// Antigravity (`agy usage --json`) quota configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AntigravityQuotaConfig {
+    pub enabled: bool,
+    pub binary_path: Option<PathBuf>,
+    pub timeout_secs: u64,
+}
+
+impl Default for AntigravityQuotaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            binary_path: None,
+            timeout_secs: 15,
+        }
+    }
+}
+
 /// Top-level quota engine configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +51,7 @@ pub struct QuotaConfig {
     pub cache_path: Option<PathBuf>,
     pub thresholds: PacingThresholds,
     pub codex: CodexQuotaConfig,
+    pub antigravity: AntigravityQuotaConfig,
 }
 
 impl Default for QuotaConfig {
@@ -41,6 +61,7 @@ impl Default for QuotaConfig {
             cache_path: None,
             thresholds: PacingThresholds::default(),
             codex: CodexQuotaConfig::default(),
+            antigravity: AntigravityQuotaConfig::default(),
         }
     }
 }
@@ -181,5 +202,29 @@ enabled = false
         let cfg = QuotaConfig::load(Some(&path)).unwrap();
         assert_eq!(cfg.cache_ttl_secs, 45);
         assert!(!cfg.codex.enabled);
+    }
+
+    #[test]
+    fn test_parse_antigravity_section_toml() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[quota.antigravity]
+enabled = false
+binary_path = "/custom/bin/agy"
+timeout_secs = 7
+"#,
+        )
+        .unwrap();
+
+        let cfg = QuotaConfig::load(Some(&path)).unwrap();
+        assert!(!cfg.antigravity.enabled);
+        assert_eq!(
+            cfg.antigravity.binary_path,
+            Some(PathBuf::from("/custom/bin/agy"))
+        );
+        assert_eq!(cfg.antigravity.timeout_secs, 7);
     }
 }

@@ -177,7 +177,7 @@ pub fn format_quota_statusline(snapshot: &QuotaSnapshot) -> String {
                 .unwrap_or_else(|| "?".to_string());
             format!(
                 "{} {} {:.0}% left ({reset}) [{}]",
-                format_provider_cell(b),
+                format_statusline_provider(b),
                 b.window_label,
                 b.remaining_pct,
                 b.pacing.state.short_tag()
@@ -226,6 +226,21 @@ pub fn format_quota_alerts_json(snapshot: &QuotaSnapshot) -> String {
         "provider_errors": snapshot.provider_errors,
     });
     serde_json::to_string_pretty(&payload).expect("alerts JSON serialization is infallible")
+}
+
+fn format_statusline_provider(bucket: &QuotaBucket) -> String {
+    if bucket.provider == "antigravity"
+        && let Some(ref grp) = bucket.group
+    {
+        let lower = grp.to_ascii_lowercase();
+        if lower.contains("gemini") {
+            return "agy/gemini".to_string();
+        }
+        if lower.contains("claude") || lower.contains("3p") {
+            return "agy/3p".to_string();
+        }
+    }
+    format_provider_cell(bucket)
 }
 
 fn format_provider_cell(bucket: &QuotaBucket) -> String {
@@ -449,5 +464,84 @@ mod tests {
         let alerts_str = format_quota_alerts_json(&snap);
         let parsed: serde_json::Value = serde_json::from_str(&alerts_str).unwrap();
         assert_eq!(parsed["alerts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_format_antigravity_table_json_and_statusline() {
+        let now = Utc::now();
+        let snap = QuotaSnapshot {
+            schema_version: QUOTA_SCHEMA_VERSION,
+            generated_at: now,
+            stale_after_secs: 60,
+            from_cache: false,
+            buckets: vec![
+                QuotaBucket {
+                    id: "antigravity:gemini-5h".to_string(),
+                    provider: "antigravity".to_string(),
+                    account: "default".to_string(),
+                    group: Some("Gemini Models".to_string()),
+                    window_label: "5h".to_string(),
+                    window_minutes: Some(300),
+                    used_pct: 10.0,
+                    remaining_pct: 90.0,
+                    resets_at: Some(now + Duration::hours(1)),
+                    resets_in_secs: Some(3600),
+                    credits_balance: None,
+                    plan_type: None,
+                    source: "antigravity_agy_cli".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: Some(80.0),
+                        time_remaining_pct: Some(20.0),
+                        surplus_pct: Some(70.0),
+                        burn_multiplier_needed: Some(4.5),
+                        state: PacingState::PushHard,
+                        recommendation: "push flagship".to_string(),
+                        suggested_action: SuggestedAction::PushFlagshipFast,
+                    },
+                },
+                QuotaBucket {
+                    id: "antigravity:3p-weekly".to_string(),
+                    provider: "antigravity".to_string(),
+                    account: "default".to_string(),
+                    group: Some("Claude and GPT models".to_string()),
+                    window_label: "7d".to_string(),
+                    window_minutes: Some(10_080),
+                    used_pct: 0.0,
+                    remaining_pct: 100.0,
+                    resets_at: None,
+                    resets_in_secs: None,
+                    credits_balance: None,
+                    plan_type: None,
+                    source: "antigravity_agy_cli".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: None,
+                        time_remaining_pct: None,
+                        surplus_pct: None,
+                        burn_multiplier_needed: None,
+                        state: PacingState::Unknown,
+                        recommendation: "antigravity 7d reset unknown (100% left)".to_string(),
+                        suggested_action: SuggestedAction::Maintain,
+                    },
+                },
+            ],
+            alerts: vec![],
+            provider_errors: vec![],
+        };
+
+        let status = format_quota_statusline(&snap);
+        assert!(status.contains("agy/gemini 5h 90% left (1h 0m) [PUSH!]"));
+        assert!(status.contains("agy/3p 7d 100% left (?) [?]"));
+
+        let table = console::strip_ansi_codes(&format_quota_table(&snap, Some(160))).to_string();
+        assert!(table.contains("antigravity (Gemini Models)"));
+        assert!(table.contains("antigravity (Claude and GPT models)"));
+        assert!(table.contains("push flagship"));
+        assert!(table.contains("antigravity 7d reset unknown (100% left)"));
+
+        let json_str = format_quota_json(&snap);
+        let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded, snap);
     }
 }

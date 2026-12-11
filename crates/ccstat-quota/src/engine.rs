@@ -4,7 +4,7 @@ use crate::cache::QuotaCache;
 use crate::config::QuotaConfig;
 use crate::pacing::{build_alerts, compute_pacing};
 use crate::provider::QuotaProvider;
-use crate::providers::CodexQuotaProvider;
+use crate::providers::{AntigravityQuotaProvider, CodexQuotaProvider};
 use crate::types::{
     ProviderQuotaError, QUOTA_SCHEMA_VERSION, QuotaBucket, QuotaProviderKind, QuotaSnapshot,
 };
@@ -25,6 +25,11 @@ impl QuotaEngine {
         let mut providers: Vec<Box<dyn QuotaProvider>> = Vec::new();
         if config.codex.enabled {
             providers.push(Box::new(CodexQuotaProvider::new(config.codex.clone())));
+        }
+        if config.antigravity.enabled {
+            providers.push(Box::new(AntigravityQuotaProvider::new(
+                config.antigravity.clone(),
+            )));
         }
         Self::with_providers(config, providers)
     }
