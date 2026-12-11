@@ -1,0 +1,453 @@
+//! Terminal, statusline, and JSON formatters for quota and tokenmaxx snapshots.
+
+use crate::output::{Align, RenderRow, TableFormatter};
+use ccstat_quota::{PacingState, QuotaBucket, QuotaSnapshot, format_duration_short};
+use colored::Colorize;
+use serde_json::json;
+use std::collections::BTreeSet;
+
+/// Render a full quota snapshot table with banner, pacing states, credits, and warnings.
+pub fn format_quota_table(snapshot: &QuotaSnapshot, max_width: Option<usize>) -> String {
+    let use_colors = TableFormatter::supports_fancy_output();
+    let charset = TableFormatter::table_charset();
+    let mut out = String::new();
+
+    let source_tag = if snapshot.from_cache {
+        "cached"
+    } else {
+        "live"
+    };
+    let bucket_count = snapshot.buckets.len();
+    let alert_count = snapshot.alerts.len();
+
+    let headline = format!(
+        "{} · quota · {} {} · {} · {} {}",
+        if use_colors {
+            "ccstat".bold().cyan().to_string()
+        } else {
+            "ccstat".to_string()
+        },
+        bucket_count,
+        if bucket_count == 1 {
+            "bucket"
+        } else {
+            "buckets"
+        },
+        source_tag,
+        alert_count,
+        if alert_count == 1 { "alert" } else { "alerts" }
+    );
+
+    let insight_text = if let Some(top_alert) = snapshot.alerts.first() {
+        top_alert.detail.clone()
+    } else if snapshot.buckets.is_empty() {
+        "no quota buckets discovered; check configured providers".to_string()
+    } else {
+        "all active quota windows are on pace".to_string()
+    };
+
+    let line2 = if use_colors {
+        format!("Insight: {}", insight_text.dimmed())
+    } else {
+        format!("Insight: {insight_text}")
+    };
+
+    out.push_str(&TableFormatter::render_banner_box(
+        charset, &headline, &line2,
+    ));
+
+    if !snapshot.buckets.is_empty() {
+        let rows: Vec<RenderRow> = snapshot
+            .buckets
+            .iter()
+            .map(|b| RenderRow {
+                cells: vec![
+                    format_provider_cell(b),
+                    format_window_cell(b),
+                    format!("{:.0}%", b.used_pct),
+                    format!("{:.0}%", b.remaining_pct),
+                    b.resets_in_secs
+                        .map(format_duration_short)
+                        .unwrap_or_else(|| "-".to_string()),
+                    format_pace_cell(b),
+                    format_state_cell(b.pacing.state, use_colors),
+                    b.pacing.recommendation.clone(),
+                ],
+                cost: None,
+                is_total: false,
+            })
+            .collect();
+
+        let mut formatter = TableFormatter::new(false);
+        if let Some(w) = max_width {
+            formatter = formatter.with_max_width(w);
+        }
+
+        out.push('\n');
+        out.push_str(&formatter.render_styled_table(
+            vec![
+                "Provider",
+                "Window",
+                "Used",
+                "Left",
+                "Resets In",
+                "Pace",
+                "State",
+                "Recommendation",
+            ],
+            rows,
+            vec![
+                Align::Left,
+                Align::Left,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Left,
+                Align::Left,
+            ],
+            &[7, 5],
+            0,
+        ));
+    } else {
+        out.push_str("\nNo quota buckets found.");
+    }
+
+    let mut credits_lines = BTreeSet::new();
+    for b in &snapshot.buckets {
+        if let Some(bal) = b.credits_balance {
+            let plan = b.plan_type.as_deref().unwrap_or("plan");
+            credits_lines.insert(format!(
+                "Credits: {} ({plan}) · {:.2} remaining",
+                format_provider_cell(b),
+                bal
+            ));
+        }
+    }
+    if !credits_lines.is_empty() {
+        out.push('\n');
+        for line in credits_lines {
+            out.push('\n');
+            out.push_str(&line);
+        }
+    }
+
+    if !snapshot.provider_errors.is_empty() {
+        out.push_str("\n\nWarnings:");
+        for err in &snapshot.provider_errors {
+            out.push_str(&format!("\n  - {}: {}", err.provider, err.message));
+        }
+    }
+
+    out
+}
+
+/// Render a compact single-line statusline suitable for terminal bars and Herdr `tab_bar_right`.
+pub fn format_quota_statusline(snapshot: &QuotaSnapshot) -> String {
+    if snapshot.buckets.is_empty() {
+        return if snapshot.provider_errors.is_empty() {
+            "quota: none".to_string()
+        } else {
+            "quota: unavailable".to_string()
+        };
+    }
+
+    let mut ranked: Vec<&QuotaBucket> = snapshot.buckets.iter().collect();
+    ranked.sort_by(|a, b| {
+        b.pacing
+            .state
+            .urgency_rank()
+            .cmp(&a.pacing.state.urgency_rank())
+            .then_with(|| {
+                a.resets_in_secs
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.resets_in_secs.unwrap_or(i64::MAX))
+            })
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.window_label.cmp(&b.window_label))
+    });
+
+    ranked
+        .into_iter()
+        .take(3)
+        .map(|b| {
+            let reset = b
+                .resets_in_secs
+                .map(format_duration_short)
+                .unwrap_or_else(|| "?".to_string());
+            format!(
+                "{} {} {:.0}% left ({reset}) [{}]",
+                format_provider_cell(b),
+                b.window_label,
+                b.remaining_pct,
+                b.pacing.state.short_tag()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Format active tokenmaxx alerts as human-readable lines.
+pub fn format_quota_alerts_text(snapshot: &QuotaSnapshot) -> String {
+    if snapshot.alerts.is_empty() {
+        return "No active quota alerts.".to_string();
+    }
+    snapshot
+        .alerts
+        .iter()
+        .map(|a| format!("{} — {}", a.headline, a.detail))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Format active tokenmaxx alerts as a single compact line (empty if quiet).
+pub fn format_quota_alerts_statusline(snapshot: &QuotaSnapshot) -> String {
+    snapshot
+        .alerts
+        .iter()
+        .take(3)
+        .map(|a| a.headline.clone())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Serialize a full [`QuotaSnapshot`] as pretty JSON.
+pub fn format_quota_json(snapshot: &QuotaSnapshot) -> String {
+    serde_json::to_string_pretty(snapshot).expect("QuotaSnapshot serialization is infallible")
+}
+
+/// Serialize only alerts and provider errors as pretty JSON.
+pub fn format_quota_alerts_json(snapshot: &QuotaSnapshot) -> String {
+    let payload = json!({
+        "schema_version": snapshot.schema_version,
+        "generated_at": snapshot.generated_at,
+        "from_cache": snapshot.from_cache,
+        "alerts": snapshot.alerts,
+        "provider_errors": snapshot.provider_errors,
+    });
+    serde_json::to_string_pretty(&payload).expect("alerts JSON serialization is infallible")
+}
+
+fn format_provider_cell(bucket: &QuotaBucket) -> String {
+    let base = if bucket.account.is_empty()
+        || bucket.account == bucket.provider
+        || bucket.account == "default"
+    {
+        bucket.provider.clone()
+    } else {
+        format!("{}:{}", bucket.provider, bucket.account)
+    };
+    if let Some(ref grp) = bucket.group
+        && !grp.trim().is_empty()
+        && grp != &bucket.account
+        && grp != &bucket.provider
+    {
+        format!("{base} ({grp})")
+    } else {
+        base
+    }
+}
+
+fn format_window_cell(bucket: &QuotaBucket) -> String {
+    if let Some(ref plan) = bucket.plan_type
+        && !plan.trim().is_empty()
+    {
+        format!("{} ({plan})", bucket.window_label)
+    } else {
+        bucket.window_label.clone()
+    }
+}
+
+fn format_pace_cell(bucket: &QuotaBucket) -> String {
+    match (
+        bucket.pacing.surplus_pct,
+        bucket.pacing.burn_multiplier_needed,
+    ) {
+        (Some(surplus), Some(burn)) => format!("{surplus:+.0}% ({burn:.1}x)"),
+        _ => "-".to_string(),
+    }
+}
+
+fn format_state_cell(state: PacingState, use_colors: bool) -> String {
+    let tag = state.short_tag();
+    if !use_colors {
+        return tag.to_string();
+    }
+    match state {
+        PacingState::PushHard => tag.bright_magenta().bold().to_string(),
+        PacingState::UpgradeTier => tag.cyan().bold().to_string(),
+        PacingState::OnPace => tag.green().to_string(),
+        PacingState::Throttle => tag.yellow().bold().to_string(),
+        PacingState::Exhausted => tag.red().bold().to_string(),
+        PacingState::Stale | PacingState::Unknown => tag.dimmed().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ccstat_quota::{
+        PacingMetrics, ProviderQuotaError, QUOTA_SCHEMA_VERSION, SuggestedAction, TokenmaxxAlert,
+    };
+    use chrono::{Duration, TimeZone, Utc};
+
+    fn sample_snapshot() -> QuotaSnapshot {
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let resets_at = now + Duration::hours(10);
+        QuotaSnapshot {
+            schema_version: QUOTA_SCHEMA_VERSION,
+            generated_at: now,
+            stale_after_secs: 60,
+            from_cache: false,
+            buckets: vec![
+                QuotaBucket {
+                    id: "codex:codex:7d".to_string(),
+                    provider: "codex".to_string(),
+                    account: "codex".to_string(),
+                    group: None,
+                    window_label: "7d".to_string(),
+                    window_minutes: Some(10080),
+                    used_pct: 5.0,
+                    remaining_pct: 95.0,
+                    resets_at: Some(resets_at),
+                    resets_in_secs: Some(10 * 3600),
+                    credits_balance: Some(12307.8),
+                    plan_type: Some("pro".to_string()),
+                    source: "local_codex_jsonl".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: Some(94.0),
+                        time_remaining_pct: Some(6.0),
+                        surplus_pct: Some(89.0),
+                        burn_multiplier_needed: Some(15.8),
+                        state: PacingState::PushHard,
+                        recommendation:
+                            "codex 7d resets in 10h 0m with 95% left; push flagship / fast mode"
+                                .to_string(),
+                        suggested_action: SuggestedAction::PushFlagshipFast,
+                    },
+                },
+                QuotaBucket {
+                    id: "zai:main:5h".to_string(),
+                    provider: "zai".to_string(),
+                    account: "main".to_string(),
+                    group: None,
+                    window_label: "5h".to_string(),
+                    window_minutes: Some(300),
+                    used_pct: 40.0,
+                    remaining_pct: 60.0,
+                    resets_at: Some(now + Duration::hours(3)),
+                    resets_in_secs: Some(3 * 3600),
+                    credits_balance: None,
+                    plan_type: None,
+                    source: "zai_api".to_string(),
+                    fetched_at: now,
+                    pacing: PacingMetrics {
+                        time_elapsed_pct: Some(40.0),
+                        time_remaining_pct: Some(60.0),
+                        surplus_pct: Some(0.0),
+                        burn_multiplier_needed: Some(1.0),
+                        state: PacingState::OnPace,
+                        recommendation: "zai 5h on pace (60% left, resets in 3h 0m)".to_string(),
+                        suggested_action: SuggestedAction::Maintain,
+                    },
+                },
+            ],
+            alerts: vec![TokenmaxxAlert {
+                alert_id: "codex:codex:7d:push_hard".to_string(),
+                bucket_id: "codex:codex:7d".to_string(),
+                provider: "codex".to_string(),
+                account: "codex".to_string(),
+                window_label: "7d".to_string(),
+                state: PacingState::PushHard,
+                suggested_action: SuggestedAction::PushFlagshipFast,
+                headline: "[PUSH!] codex 7d (95% left, resets in 10h 0m)".to_string(),
+                detail: "codex 7d resets in 10h 0m with 95% left; push flagship / fast mode"
+                    .to_string(),
+                remaining_pct: 95.0,
+                resets_at: Some(resets_at),
+                emitted_at: now,
+            }],
+            provider_errors: vec![ProviderQuotaError {
+                provider: "antigravity".to_string(),
+                message: "agy timed out".to_string(),
+                retryable: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn test_format_quota_table_full_and_narrow() {
+        let snap = sample_snapshot();
+
+        let full = format_quota_table(&snap, Some(160));
+        let plain_full = console::strip_ansi_codes(&full);
+        assert!(plain_full.contains("ccstat · quota"));
+        assert!(plain_full.contains("Provider"));
+        assert!(plain_full.contains("Recommendation"));
+        assert!(plain_full.contains("codex"));
+        assert!(plain_full.contains("PUSH!"));
+        assert!(plain_full.contains("Credits: codex (pro) · 12307.80 remaining"));
+        assert!(plain_full.contains("Warnings:"));
+        assert!(plain_full.contains("antigravity: agy timed out"));
+
+        // Narrow 80-col terminal drops Recommendation cleanly without exceeding 80 cols
+        let narrow = format_quota_table(&snap, Some(80));
+        let plain_narrow = console::strip_ansi_codes(&narrow);
+        assert!(plain_narrow.contains("State"));
+        assert!(!plain_narrow.contains("Recommendation"));
+        for line in plain_narrow.lines().skip(4) {
+            if line.starts_with('╭')
+                || line.starts_with('│')
+                || line.starts_with('├')
+                || line.starts_with('╰')
+                || line.starts_with('+')
+                || line.starts_with('|')
+            {
+                assert!(
+                    console::measure_text_width(line) <= 80,
+                    "table line exceeded 80 cols ({}): {}",
+                    console::measure_text_width(line),
+                    line
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_quota_table_empty() {
+        let snap = QuotaSnapshot {
+            schema_version: QUOTA_SCHEMA_VERSION,
+            generated_at: Utc::now(),
+            stale_after_secs: 60,
+            from_cache: false,
+            buckets: vec![],
+            alerts: vec![],
+            provider_errors: vec![],
+        };
+        let raw = format_quota_table(&snap, Some(120));
+        let output = console::strip_ansi_codes(&raw);
+        assert!(output.contains("No quota buckets found."));
+    }
+
+    #[test]
+    fn test_format_quota_statusline_prioritizes_urgent() {
+        let snap = sample_snapshot();
+        let line = format_quota_statusline(&snap);
+        assert!(!line.contains('\x1b'));
+        assert!(line.starts_with("codex 7d 95% left (10h 0m) [PUSH!]"));
+        assert!(line.contains("zai:main 5h 60% left (3h 0m) [OK]"));
+    }
+
+    #[test]
+    fn test_format_quota_json_roundtrip() {
+        let snap = sample_snapshot();
+        let json_str = format_quota_json(&snap);
+        let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded, snap);
+
+        let alerts_str = format_quota_alerts_json(&snap);
+        let parsed: serde_json::Value = serde_json::from_str(&alerts_str).unwrap();
+        assert_eq!(parsed["alerts"].as_array().unwrap().len(), 1);
+    }
+}

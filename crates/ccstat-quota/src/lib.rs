@@ -1,0 +1,20 @@
+//! Live quota collection, tokenmaxx pacing engine, and snapshot caching.
+
+pub mod cache;
+pub mod config;
+pub mod engine;
+pub mod pacing;
+pub mod provider;
+pub mod providers;
+pub mod types;
+
+pub use cache::QuotaCache;
+pub use config::{CodexQuotaConfig, QuotaConfig};
+pub use engine::QuotaEngine;
+pub use pacing::{PacingThresholds, build_alerts, compute_pacing};
+pub use provider::{QuotaProvider, RawQuotaBucket};
+pub use types::{
+    PacingMetrics, PacingState, ProviderQuotaError, QUOTA_SCHEMA_VERSION, QuotaBucket,
+    QuotaProviderKind, QuotaSnapshot, SuggestedAction, TokenmaxxAlert, format_duration_short,
+    format_window_label,
+};

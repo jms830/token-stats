@@ -47,40 +47,40 @@ use serde_json::json;
 use std::io::{IsTerminal, stdout};
 
 #[derive(Clone, Copy)]
-enum Align {
+pub(crate) enum Align {
     Left,
     Right,
 }
 
 #[derive(Clone)]
-struct RenderRow {
-    cells: Vec<String>,
-    cost: Option<f64>,
-    is_total: bool,
+pub(crate) struct RenderRow {
+    pub(crate) cells: Vec<String>,
+    pub(crate) cost: Option<f64>,
+    pub(crate) is_total: bool,
 }
 
 #[derive(Clone, Copy)]
-struct TableCharset {
-    top_left: char,
-    top_right: char,
-    bottom_left: char,
-    bottom_right: char,
-    vertical: char,
-    horizontal: char,
-    header_left: char,
-    header_mid: char,
-    header_right: char,
-    header_horiz: char,
-    total_left: char,
-    total_mid: char,
-    total_right: char,
-    total_horiz: char,
-    top_mid: char,
-    bottom_mid: char,
+pub(crate) struct TableCharset {
+    pub(crate) top_left: char,
+    pub(crate) top_right: char,
+    pub(crate) bottom_left: char,
+    pub(crate) bottom_right: char,
+    pub(crate) vertical: char,
+    pub(crate) horizontal: char,
+    pub(crate) header_left: char,
+    pub(crate) header_mid: char,
+    pub(crate) header_right: char,
+    pub(crate) header_horiz: char,
+    pub(crate) total_left: char,
+    pub(crate) total_mid: char,
+    pub(crate) total_right: char,
+    pub(crate) total_horiz: char,
+    pub(crate) top_mid: char,
+    pub(crate) bottom_mid: char,
 }
 
 impl TableCharset {
-    fn unicode() -> Self {
+    pub(crate) fn unicode() -> Self {
         Self {
             top_left: '╭',
             top_right: '╮',
@@ -101,7 +101,7 @@ impl TableCharset {
         }
     }
 
-    fn ascii() -> Self {
+    pub(crate) fn ascii() -> Self {
         Self {
             top_left: '+',
             top_right: '+',
@@ -244,7 +244,7 @@ impl TableFormatter {
         self
     }
 
-    fn supports_fancy_output() -> bool {
+    pub(crate) fn supports_fancy_output() -> bool {
         if !Self::supports_unicode_output() || std::env::var_os("NO_COLOR").is_some() {
             return false;
         }
@@ -255,7 +255,7 @@ impl TableFormatter {
         Term::stdout().is_term()
     }
 
-    fn supports_unicode_output() -> bool {
+    pub(crate) fn supports_unicode_output() -> bool {
         std::env::var("TERM")
             .map(|value| !value.eq_ignore_ascii_case("dumb"))
             .unwrap_or(true)
@@ -279,7 +279,7 @@ impl TableFormatter {
             .unwrap_or(160)
     }
 
-    fn table_charset() -> TableCharset {
+    pub(crate) fn table_charset() -> TableCharset {
         if Self::supports_unicode_output() {
             TableCharset::unicode()
         } else {
@@ -322,7 +322,7 @@ impl TableFormatter {
         is_total: bool,
         is_odd: bool,
     ) -> String {
-        if !Self::supports_fancy_output() {
+        if !Self::supports_fancy_output() || text.contains('\x1b') {
             return text.to_string();
         }
 
@@ -581,7 +581,7 @@ impl TableFormatter {
         content_width + (visible.len() * 3) + 1
     }
 
-    fn render_styled_table(
+    pub(crate) fn render_styled_table(
         &self,
         headers: Vec<&str>,
         mut rows: Vec<RenderRow>,
@@ -875,8 +875,12 @@ impl TableFormatter {
             format!("Insight: {}", insight)
         };
 
-        let h_width = console::measure_text_width(&headline);
-        let l2_width = console::measure_text_width(&line2);
+        Self::render_banner_box(charset, &headline, &line2)
+    }
+
+    pub(crate) fn render_banner_box(charset: TableCharset, headline: &str, line2: &str) -> String {
+        let h_width = console::measure_text_width(headline);
+        let l2_width = console::measure_text_width(line2);
         let inner_width = h_width.max(l2_width).max(72);
         let box_width = inner_width + 2;
 

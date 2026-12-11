@@ -6,7 +6,7 @@ use ccstat::{
         filter_monthly_data,
     },
     cli::{
-        BlocksArgs, Cli, Command, Provider, Report, WeeklyArgs, is_statusline_command,
+        BlocksArgs, Cli, Command, Provider, QuotaArgs, Report, WeeklyArgs, is_statusline_command,
         parse_date_filter, parse_weekday, resolve_provider_report, validate_provider_report,
     },
     cost_calculator::CostCalculator,
@@ -17,7 +17,12 @@ use ccstat::{
     output::get_formatter,
     pricing_fetcher::PricingFetcher,
     provider::ProviderDataLoader,
+    quota::{QuotaConfig, QuotaEngine},
     timezone::TimezoneConfig,
+};
+use ccstat_terminal::quota_output::{
+    format_quota_alerts_json, format_quota_alerts_statusline, format_quota_alerts_text,
+    format_quota_json, format_quota_statusline, format_quota_table,
 };
 use chrono::Datelike;
 use clap::Parser;
@@ -116,6 +121,11 @@ async fn main() -> Result<()> {
             .await?;
         }
 
+        // Quota & tokenmaxx pacing
+        Some(Command::Quota(args)) => {
+            handle_quota_command(&cli, args).await?;
+        }
+
         // Stub: MCP server
         Some(Command::Mcp) => {
             return Err(CcstatError::Config(
@@ -126,7 +136,7 @@ async fn main() -> Result<()> {
         // Provider/report commands (includes both explicit provider and shortcuts)
         Some(cmd) => {
             let (provider, report) =
-                resolve_provider_report(cmd).expect("Watch and Mcp are handled above");
+                resolve_provider_report(cmd).expect("Watch, Quota, and Mcp are handled above");
             validate_provider_report(provider, &report)?;
 
             dispatch_provider_report(&cli, provider, &report).await?;
@@ -139,6 +149,35 @@ async fn main() -> Result<()> {
 // ---------------------------------------------------------------------------
 // Report dispatch
 // ---------------------------------------------------------------------------
+
+async fn handle_quota_command(cli: &Cli, args: &QuotaArgs) -> Result<()> {
+    let config = QuotaConfig::load(args.config.as_deref())?;
+    let engine = QuotaEngine::with_default_providers(config);
+    let snapshot = engine
+        .collect(args.provider.into_kind(), args.no_cache)
+        .await?;
+
+    if args.alerts_only {
+        if cli.json {
+            println!("{}", format_quota_alerts_json(&snapshot));
+        } else if args.statusline {
+            let line = format_quota_alerts_statusline(&snapshot);
+            if !line.is_empty() {
+                println!("{line}");
+            }
+        } else {
+            println!("{}", format_quota_alerts_text(&snapshot));
+        }
+    } else if cli.json {
+        println!("{}", format_quota_json(&snapshot));
+    } else if args.statusline {
+        println!("{}", format_quota_statusline(&snapshot));
+    } else {
+        println!("{}", format_quota_table(&snapshot, None));
+    }
+
+    Ok(())
+}
 
 /// Route a report to the appropriate provider-specific handler
 async fn dispatch_provider_report(cli: &Cli, provider: Provider, report: &Report) -> Result<()> {

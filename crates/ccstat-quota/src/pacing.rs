@@ -1,0 +1,383 @@
+//! Deterministic tokenmaxx pacing and alert generation engine.
+
+use crate::types::{
+    PacingMetrics, PacingState, QuotaBucket, SuggestedAction, TokenmaxxAlert, format_duration_short,
+};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Configurable threshold constants for tokenmaxx pacing classification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PacingThresholds {
+    pub exhausted_remaining_pct: f64,
+    pub throttle_used_pct: f64,
+    pub throttle_min_time_remaining_pct: f64,
+    pub push_hard_max_time_remaining_pct: f64,
+    pub push_hard_min_remaining_pct: f64,
+    pub push_hard_min_elapsed_pct: f64,
+    pub push_hard_min_burn_multiplier: f64,
+    pub push_hard_burn_min_remaining_pct: f64,
+    pub upgrade_min_surplus_pct: f64,
+    pub upgrade_min_elapsed_pct: f64,
+    pub upgrade_min_remaining_pct: f64,
+}
+
+impl Default for PacingThresholds {
+    fn default() -> Self {
+        Self {
+            exhausted_remaining_pct: 2.0,
+            throttle_used_pct: 85.0,
+            throttle_min_time_remaining_pct: 25.0,
+            push_hard_max_time_remaining_pct: 25.0,
+            push_hard_min_remaining_pct: 40.0,
+            push_hard_min_elapsed_pct: 50.0,
+            push_hard_min_burn_multiplier: 2.0,
+            push_hard_burn_min_remaining_pct: 30.0,
+            upgrade_min_surplus_pct: 20.0,
+            upgrade_min_elapsed_pct: 30.0,
+            upgrade_min_remaining_pct: 35.0,
+        }
+    }
+}
+
+/// Compute tokenmaxx pacing metrics for a single quota window at `now`.
+pub fn compute_pacing(
+    used_pct: f64,
+    window_minutes: Option<u64>,
+    resets_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    provider: &str,
+    window_label: &str,
+    thresholds: &PacingThresholds,
+) -> PacingMetrics {
+    let used_pct = used_pct.clamp(0.0, 100.0);
+    let remaining_pct = (100.0 - used_pct).clamp(0.0, 100.0);
+
+    if let Some(reset) = resets_at
+        && now >= reset
+    {
+        return PacingMetrics {
+            time_elapsed_pct: Some(100.0),
+            time_remaining_pct: Some(0.0),
+            surplus_pct: None,
+            burn_multiplier_needed: None,
+            state: PacingState::Stale,
+            suggested_action: SuggestedAction::Maintain,
+            recommendation: format!(
+                "{provider} {window_label} reset timestamp has passed; waiting for fresh telemetry"
+            ),
+        };
+    }
+
+    let (Some(win_mins), Some(reset)) = (window_minutes.filter(|&m| m > 0), resets_at) else {
+        return if remaining_pct <= thresholds.exhausted_remaining_pct {
+            PacingMetrics {
+                time_elapsed_pct: None,
+                time_remaining_pct: None,
+                surplus_pct: None,
+                burn_multiplier_needed: None,
+                state: PacingState::Exhausted,
+                suggested_action: SuggestedAction::SwitchProvider,
+                recommendation: format!(
+                    "{provider} {window_label} exhausted ({remaining_pct:.0}% left); switch providers"
+                ),
+            }
+        } else {
+            PacingMetrics {
+                time_elapsed_pct: None,
+                time_remaining_pct: None,
+                surplus_pct: None,
+                burn_multiplier_needed: None,
+                state: PacingState::Unknown,
+                suggested_action: SuggestedAction::Maintain,
+                recommendation: format!(
+                    "{provider} {window_label} has {remaining_pct:.0}% left (window reset unknown)"
+                ),
+            }
+        };
+    };
+
+    let win_duration = Duration::minutes(win_mins as i64);
+    let total_secs = win_duration.num_seconds().max(1) as f64;
+    let window_start = reset - win_duration;
+    let elapsed_secs = (now - window_start).num_seconds() as f64;
+    let time_elapsed_pct = (elapsed_secs / total_secs * 100.0).clamp(0.0, 100.0);
+    let time_remaining_pct = (100.0 - time_elapsed_pct).clamp(0.0, 100.0);
+    let surplus_pct = time_elapsed_pct - used_pct;
+    let burn_multiplier_needed = remaining_pct / time_remaining_pct.max(1.0);
+    let resets_in = format_duration_short((reset - now).num_seconds());
+
+    let (state, suggested_action, recommendation) = if remaining_pct
+        <= thresholds.exhausted_remaining_pct
+    {
+        (
+            PacingState::Exhausted,
+            SuggestedAction::SwitchProvider,
+            format!(
+                "{provider} {window_label} exhausted ({remaining_pct:.0}% left, resets in {resets_in}); switch provider"
+            ),
+        )
+    } else if used_pct >= thresholds.throttle_used_pct
+        && time_remaining_pct >= thresholds.throttle_min_time_remaining_pct
+    {
+        (
+            PacingState::Throttle,
+            SuggestedAction::DowngradeTier,
+            format!(
+                "{provider} {window_label} {used_pct:.0}% used with {resets_in} left; step down to mid/big tier"
+            ),
+        )
+    } else if (time_remaining_pct <= thresholds.push_hard_max_time_remaining_pct
+        && remaining_pct >= thresholds.push_hard_min_remaining_pct)
+        || (time_elapsed_pct >= thresholds.push_hard_min_elapsed_pct
+            && burn_multiplier_needed >= thresholds.push_hard_min_burn_multiplier
+            && remaining_pct >= thresholds.push_hard_burn_min_remaining_pct)
+    {
+        (
+            PacingState::PushHard,
+            SuggestedAction::PushFlagshipFast,
+            format!(
+                "{provider} {window_label} resets in {resets_in} with {remaining_pct:.0}% left ({burn_multiplier_needed:.1}x pace needed); push flagship / fast mode"
+            ),
+        )
+    } else if surplus_pct >= thresholds.upgrade_min_surplus_pct
+        && time_elapsed_pct >= thresholds.upgrade_min_elapsed_pct
+        && remaining_pct >= thresholds.upgrade_min_remaining_pct
+    {
+        (
+            PacingState::UpgradeTier,
+            SuggestedAction::UpgradeTier,
+            format!(
+                "{provider} {window_label} has +{surplus_pct:.0}% surplus ({remaining_pct:.0}% left, resets in {resets_in}); upgrade to higher-tier model"
+            ),
+        )
+    } else {
+        (
+            PacingState::OnPace,
+            SuggestedAction::Maintain,
+            format!(
+                "{provider} {window_label} on pace ({remaining_pct:.0}% left, resets in {resets_in})"
+            ),
+        )
+    };
+
+    PacingMetrics {
+        time_elapsed_pct: Some(time_elapsed_pct),
+        time_remaining_pct: Some(time_remaining_pct),
+        surplus_pct: Some(surplus_pct),
+        burn_multiplier_needed: Some(burn_multiplier_needed),
+        state,
+        recommendation,
+        suggested_action,
+    }
+}
+
+/// Build prioritized tokenmaxx alerts from buckets in actionable states.
+pub fn build_alerts(buckets: &[QuotaBucket], now: DateTime<Utc>) -> Vec<TokenmaxxAlert> {
+    let mut alerts: Vec<TokenmaxxAlert> = buckets
+        .iter()
+        .filter(|b| b.pacing.state.is_actionable())
+        .map(|b| {
+            let resets_str = b
+                .resets_in_secs
+                .map(format_duration_short)
+                .unwrap_or_else(|| "unknown".to_string());
+            let headline = format!(
+                "[{}] {} {} ({:.0}% left, resets in {})",
+                b.pacing.state.short_tag(),
+                b.provider,
+                b.window_label,
+                b.remaining_pct,
+                resets_str
+            );
+            TokenmaxxAlert {
+                alert_id: format!("{}:{}", b.id, b.pacing.state.label()),
+                bucket_id: b.id.clone(),
+                provider: b.provider.clone(),
+                account: b.account.clone(),
+                window_label: b.window_label.clone(),
+                state: b.pacing.state,
+                suggested_action: b.pacing.suggested_action,
+                headline,
+                detail: b.pacing.recommendation.clone(),
+                remaining_pct: b.remaining_pct,
+                resets_at: b.resets_at,
+                emitted_at: now,
+            }
+        })
+        .collect();
+
+    alerts.sort_by(|a, b| {
+        b.state
+            .urgency_rank()
+            .cmp(&a.state.urgency_rank())
+            .then_with(|| a.resets_at.cmp(&b.resets_at))
+            .then_with(|| a.bucket_id.cmp(&b.bucket_id))
+    });
+
+    alerts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn make_bucket(
+        id: &str,
+        provider: &str,
+        used_pct: f64,
+        resets_in_mins: i64,
+        win_mins: u64,
+        now: DateTime<Utc>,
+    ) -> QuotaBucket {
+        let resets_at = Some(now + Duration::minutes(resets_in_mins));
+        let pacing = compute_pacing(
+            used_pct,
+            Some(win_mins),
+            resets_at,
+            now,
+            provider,
+            &crate::types::format_window_label(win_mins),
+            &PacingThresholds::default(),
+        );
+        QuotaBucket {
+            id: id.to_string(),
+            provider: provider.to_string(),
+            account: "default".to_string(),
+            group: None,
+            window_label: crate::types::format_window_label(win_mins),
+            window_minutes: Some(win_mins),
+            used_pct,
+            remaining_pct: 100.0 - used_pct,
+            resets_at,
+            resets_in_secs: Some(resets_in_mins * 60),
+            credits_balance: None,
+            plan_type: None,
+            source: "test".to_string(),
+            fetched_at: now,
+            pacing,
+        }
+    }
+
+    #[test]
+    fn test_compute_pacing_all_states() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let t = PacingThresholds::default();
+
+        // 1. Exhausted (remaining <= 2%) even when plenty of time left
+        let exhausted = compute_pacing(
+            99.0,
+            Some(300),
+            Some(now + Duration::minutes(200)),
+            now,
+            "claude",
+            "5h",
+            &t,
+        );
+        assert_eq!(exhausted.state, PacingState::Exhausted);
+        assert_eq!(exhausted.suggested_action, SuggestedAction::SwitchProvider);
+
+        // 2. Throttle (used >= 85% and time_remaining >= 25%)
+        let throttle = compute_pacing(
+            86.0,
+            Some(300),
+            Some(now + Duration::minutes(150)),
+            now,
+            "claude",
+            "5h",
+            &t,
+        );
+        assert_eq!(throttle.state, PacingState::Throttle);
+        assert_eq!(throttle.suggested_action, SuggestedAction::DowngradeTier);
+
+        // 3. PushHard via time_remaining <= 25% & remaining >= 40%
+        let push_time = compute_pacing(
+            50.0,
+            Some(300),
+            Some(now + Duration::minutes(60)), // 20% time left
+            now,
+            "codex",
+            "5h",
+            &t,
+        );
+        assert_eq!(push_time.state, PacingState::PushHard);
+        assert_eq!(
+            push_time.suggested_action,
+            SuggestedAction::PushFlagshipFast
+        );
+
+        // 4. PushHard via burn_multiplier >= 2.0 past midpoint (elapsed 70%, used 30% -> 70/30 = 2.33x)
+        let push_burn = compute_pacing(
+            30.0,
+            Some(10080),
+            Some(now + Duration::minutes(3024)), // 30% time left -> 70% elapsed
+            now,
+            "codex",
+            "7d",
+            &t,
+        );
+        assert_eq!(push_burn.state, PacingState::PushHard);
+        assert!(push_burn.burn_multiplier_needed.unwrap() >= 2.0);
+
+        // 5. UpgradeTier (surplus >= 20%, elapsed >= 30%, remaining >= 35%, burn < 2.0)
+        let upgrade = compute_pacing(
+            25.0,
+            Some(10080),
+            Some(now + Duration::minutes(5040)), // 50% elapsed, surplus=+25%, burn=75/50=1.5x
+            now,
+            "antigravity",
+            "7d",
+            &t,
+        );
+        assert_eq!(upgrade.state, PacingState::UpgradeTier);
+        assert_eq!(upgrade.suggested_action, SuggestedAction::UpgradeTier);
+
+        // 6. OnPace (elapsed 50%, used 45% -> surplus +5%)
+        let on_pace = compute_pacing(
+            45.0,
+            Some(300),
+            Some(now + Duration::minutes(150)),
+            now,
+            "codex",
+            "5h",
+            &t,
+        );
+        assert_eq!(on_pace.state, PacingState::OnPace);
+        assert_eq!(on_pace.suggested_action, SuggestedAction::Maintain);
+
+        // 7. Stale (now >= resets_at)
+        let stale = compute_pacing(
+            10.0,
+            Some(300),
+            Some(now - Duration::minutes(1)),
+            now,
+            "codex",
+            "5h",
+            &t,
+        );
+        assert_eq!(stale.state, PacingState::Stale);
+
+        // 8. Unknown (missing reset_at)
+        let unknown = compute_pacing(0.0, Some(300), None, now, "antigravity", "5h", &t);
+        assert_eq!(unknown.state, PacingState::Unknown);
+    }
+
+    #[test]
+    fn test_build_alerts_sorted_by_urgency_and_reset() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let buckets = vec![
+            make_bucket("b-onpace", "codex", 45.0, 150, 300, now),
+            make_bucket("b-upgrade", "antigravity", 20.0, 5040, 10080, now),
+            make_bucket("b-push", "codex", 20.0, 60, 300, now),
+            make_bucket("b-throttle", "zai", 90.0, 150, 300, now),
+        ];
+
+        let alerts = build_alerts(&buckets, now);
+        assert_eq!(alerts.len(), 3);
+        assert_eq!(alerts[0].bucket_id, "b-push");
+        assert_eq!(alerts[1].bucket_id, "b-throttle");
+        assert_eq!(alerts[2].bucket_id, "b-upgrade");
+    }
+}

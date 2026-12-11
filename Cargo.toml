@@ -8,6 +8,7 @@ members = [
     "crates/ccstat-provider-opencode",
     "crates/ccstat-provider-amp",
     "crates/ccstat-provider-pi",
+    "crates/ccstat-quota",
     "crates/ccstat-mcp",
 ]
 resolver = "3"
@@ -29,12 +30,14 @@ ccstat-provider-codex = { version = "0.6.2", path = "crates/ccstat-provider-code
 ccstat-provider-opencode = { version = "0.6.2", path = "crates/ccstat-provider-opencode" }
 ccstat-provider-amp = { version = "0.6.2", path = "crates/ccstat-provider-amp" }
 ccstat-provider-pi = { version = "0.6.2", path = "crates/ccstat-provider-pi" }
+ccstat-quota = { version = "0.6.2", path = "crates/ccstat-quota" }
 ccstat-mcp = { version = "0.6.2", path = "crates/ccstat-mcp" }
 
 # Core
 tokio = { version = "1.40", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 iana-time-zone = "0.1"
@@ -107,6 +110,7 @@ ccstat-provider-codex = { workspace = true }
 ccstat-provider-opencode = { workspace = true }
 ccstat-provider-amp = { workspace = true }
 ccstat-provider-pi = { workspace = true }
+ccstat-quota = { workspace = true }
 
 # Core
 tokio = { workspace = true }

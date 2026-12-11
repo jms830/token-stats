@@ -9,6 +9,7 @@ description = "Terminal output formatting for ccstat"
 
 [dependencies]
 ccstat-core = { workspace = true }
+ccstat-quota = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 serde = { workspace = true }

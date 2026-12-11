@@ -5,5 +5,6 @@
 
 pub mod blocks_monitor;
 pub mod output;
+pub mod quota_output;
 
 pub use output::{JsonFormatter, OutputFormatter, TableFormatter, get_formatter};

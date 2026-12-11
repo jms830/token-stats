@@ -1,29 +1,28 @@
 # Progress
 
 ## Status
-WIP Stabilized & Quota/Tokenmaxx Plan Ready
+Slice 1 (`#2`) Complete — Slices 2–8 (`#3`–`#9`) Remaining
 
 ## Completed Work
 
-### WIP Stabilization (Fixed & Verified)
-- [x] Consolidated `ModelTier` into `crates/ccstat-core/src/tier.rs` (added `PartialOrd`/`Ord`, fixed `has_mini_token()` boundary checks, added `gpt-5*-codex`, `o4`, `gpt-4.5`, `gemini-2.5-pro`, `gemini-3`/`4`, `orchestrator` (`neon`/`carbon`/`argon`), `claude-4` non-sonnet/haiku, `glm-5`/`glm-4.7`, `deepseek`, `hydrogen`, and shared `render_tier_blocks()`)
-- [x] Removed duplicate local `ModelTier` fallback in `crates/ccstat-terminal/src/output.rs` and wired it directly to `ccstat_core::tier`
-- [x] Fixed Unicode and ANSI cell width, truncation, and banner alignment bugs in `crates/ccstat-terminal/src/output.rs` using `console::measure_text_width` / `console::truncate_str`
-- [x] Fixed `collapse_priority` drop order (dropping `Top Models` before `Tier Mix`), widest-first `shrink_columns_to_fit`, `CCSTAT_WIDTH` / non-TTY width guard, `TERM=dumb` + `NO_COLOR` fancy-output suppression, and deterministic `with_max_width` test coverage
-- [x] Fixed `claude-4.5-sonnet`, `claude-sonnet-4-5*`, and `claude-sonnet-4.5` rates in `crates/ccstat-pricing/embedded/pricing.json` (`test_sonnet_45_model_pricing` now passes)
-- [x] Applied `month_filter` inside `CommandType::Yearly` watch handling in `src/live_monitor.rs`
-- [x] Added `~/.t3/claude-cliproxyapi` (when `projects/` exists) auto-discovery with path canonicalization deduplication in `crates/ccstat-provider-claude/src/data_loader.rs`
-- [x] Isolated `live_monitor::tests::create_mock_data_loader` to an in-memory/tempdir fixture via `DataLoader::from_paths`
-- [x] Added `releases/` and `.omx/` to `.gitignore`
+### Phase 0: WIP Stabilization
+- [x] Consolidated `ModelTier` into `crates/ccstat-core/src/tier.rs`
+- [x] Removed duplicate `ModelTier` fallback and fixed Unicode/ANSI/width/collapse bugs in `crates/ccstat-terminal/src/output.rs`
+- [x] Fixed `claude-4.5-sonnet`, `claude-sonnet-4-5*`, and `claude-sonnet-4.5` rates in `crates/ccstat-pricing/embedded/pricing.json`
+- [x] Wired `month_filter` into `CommandType::Yearly` watch mode and isolated `live_monitor::tests` fixture
+- [x] Added `~/.t3/claude-cliproxyapi` auto-discovery in `crates/ccstat-provider-claude/src/data_loader.rs`
 
-### PRD, Vertical Slices, GitHub Issues & Automation
-- [x] Authored vertical-slice implementation plan in `plans/quota-tokenmaxx-plan.md`
-- [x] Enabled Issues on `tayiorbeii/token-stats` and created Parent PRD issue `#1`
-- [x] Created and natively linked 8 vertical-slice sub-issues `#2`–`#9` covering Codex, Antigravity (Gemini + 3P), Z.ai Coding Plan, CLIProxyAPI + Claude fallback, Tokenmaxx alerts/cooldown/watch, Herdr / Herdr Desktop plugin, Pi extension, and T3 Code MCP + scheduled/webhook kickoff
-- [x] Scheduled 15-minute T3 Code completion check (`scheduled-task:6b108544-dc82-4344-aebf-d18395d121c6`)
+### Slice 1 (`#2`): Quota Core Model, Tokenmaxx Pacing Engine, Cache & Codex Local Quota CLI
+- [x] Created `crates/ccstat-quota` crate with normalized `QuotaSnapshot`, `QuotaBucket`, `PacingMetrics`, `PacingState`, `SuggestedAction`, `TokenmaxxAlert`, and `ProviderQuotaError` schemas (`QUOTA_SCHEMA_VERSION = 1`)
+- [x] Implemented deterministic tokenmaxx pacing engine (`compute_pacing`, `build_alerts`) with configurable `PacingThresholds`
+- [x] Implemented TOML `QuotaConfig` loader (`~/.config/ccstat/config.toml`) and atomic `QuotaCache` (`~/.cache/ccstat/quota-snapshot.json`)
+- [x] Implemented offline `CodexQuotaProvider` extracting latest `rate_limits` (`primary`, `secondary`, `credits.balance`, `plan_type`) from Codex session rollouts
+- [x] Added `crates/ccstat-terminal/src/quota_output.rs` (`format_quota_table`, `format_quota_statusline`, `format_quota_alerts_*`, `format_quota_json`)
+- [x] Wired `ccstat quota` (`--provider`, `--statusline`, `--alerts-only`, `--no-cache`, `--config`, `--json`) into `src/cli.rs` and `src/main.rs`
 
 ## Verification
 - `cargo fmt --check`: passed
 - `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
-- `TERM=dumb cargo test --workspace`: passed (0 failures across all unit, integration, and doc tests)
-- `TERM=xterm-256color cargo test --workspace`: passed (0 failures across all unit, integration, and doc tests)
+- `TERM=dumb cargo test --workspace`: 334/334 passed (310 unit/integration + 24 doc-tests)
+- `TERM=xterm-256color cargo test --workspace`: 334/334 passed (310 unit/integration + 24 doc-tests)
+- Live smoke tests (`ccstat quota`, `--statusline`, `--provider codex --no-cache --json`, `--alerts-only`): passed against local Codex session telemetry

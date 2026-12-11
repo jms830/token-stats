@@ -22,7 +22,8 @@
 
 use crate::error::{CcstatError, Result};
 use crate::types::CostMode;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 
 /// Analyze AI coding tool usage data
 #[derive(Parser, Debug, Clone)]
@@ -188,6 +189,55 @@ pub struct StatuslineArgs {
     pub show_git: bool,
 }
 
+/// Provider filter for `ccstat quota`
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaProviderFilter {
+    All,
+    Codex,
+    Antigravity,
+    Zai,
+    Cliproxy,
+    Claude,
+}
+
+impl QuotaProviderFilter {
+    /// Convert CLI filter to an optional [`ccstat_quota::QuotaProviderKind`].
+    pub fn into_kind(self) -> Option<ccstat_quota::QuotaProviderKind> {
+        match self {
+            Self::All => None,
+            Self::Codex => Some(ccstat_quota::QuotaProviderKind::Codex),
+            Self::Antigravity => Some(ccstat_quota::QuotaProviderKind::Antigravity),
+            Self::Zai => Some(ccstat_quota::QuotaProviderKind::Zai),
+            Self::Cliproxy => Some(ccstat_quota::QuotaProviderKind::Cliproxy),
+            Self::Claude => Some(ccstat_quota::QuotaProviderKind::Claude),
+        }
+    }
+}
+
+/// Arguments for the `quota` command
+#[derive(Args, Debug, Clone)]
+pub struct QuotaArgs {
+    /// Filter quota check to a single provider
+    #[arg(long, value_enum, default_value = "all")]
+    pub provider: QuotaProviderFilter,
+
+    /// Render compact single-line statusline output
+    #[arg(long)]
+    pub statusline: bool,
+
+    /// Show only actionable tokenmaxx alerts
+    #[arg(long)]
+    pub alerts_only: bool,
+
+    /// Bypass snapshot cache and force fresh reads
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Optional path to ccstat quota TOML config file
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
 /// Arguments for the watch command (hidden alias)
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {
@@ -283,6 +333,9 @@ pub enum Command {
     AllTime,
 
     // -- Special commands ----------------------------------------------------
+    /// Inspect live provider quotas and tokenmaxx pacing
+    Quota(QuotaArgs),
+
     /// Start MCP server
     Mcp,
 
@@ -319,7 +372,7 @@ pub fn resolve_provider_report(cmd: &Command) -> Option<(Provider, Report)> {
         Command::AllTime => Some((Provider::Claude, Report::AllTime)),
 
         // Special commands
-        Command::Mcp | Command::Watch(_) => None,
+        Command::Mcp | Command::Watch(_) | Command::Quota(_) => None,
     }
 }
 
@@ -372,16 +425,17 @@ pub fn validate_provider_report(provider: Provider, report: &Report) -> Result<(
 
 /// Check whether a command targets the statusline (used to skip logging init).
 pub fn is_statusline_command(cmd: &Option<Command>) -> bool {
-    matches!(
-        cmd,
+    match cmd {
         Some(
             Command::Statusline(_)
-                | Command::Claude {
-                    report: Report::Statusline(_),
-                    ..
-                }
-        )
-    )
+            | Command::Claude {
+                report: Report::Statusline(_),
+                ..
+            },
+        ) => true,
+        Some(Command::Quota(args)) => args.statusline,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -680,5 +734,41 @@ mod tests {
         assert!(parse_date_filter("invalid").is_err());
         assert!(parse_date_filter("2024-13").is_err());
         assert!(parse_date_filter("2024").is_err());
+    }
+
+    #[test]
+    fn test_quota_cli_parsing() {
+        let cli = Cli::parse_from(["ccstat", "quota"]);
+        match cli.command {
+            Some(Command::Quota(args)) => {
+                assert_eq!(args.provider, QuotaProviderFilter::All);
+                assert!(!args.statusline);
+                assert!(!args.alerts_only);
+                assert!(!args.no_cache);
+                assert!(args.config.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::parse_from([
+            "ccstat",
+            "quota",
+            "--provider",
+            "codex",
+            "--json",
+            "--no-cache",
+        ]);
+        assert!(cli.json);
+        match cli.command {
+            Some(Command::Quota(args)) => {
+                assert_eq!(args.provider, QuotaProviderFilter::Codex);
+                assert!(args.no_cache);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::parse_from(["ccstat", "quota", "--statusline", "--alerts-only"]);
+        assert!(is_statusline_command(&cli.command));
+        assert!(resolve_provider_report(&cli.command.unwrap()).is_none());
     }
 }
