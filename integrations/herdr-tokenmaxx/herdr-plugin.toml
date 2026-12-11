@@ -1,0 +1,32 @@
+id = "ccstat.tokenmaxx"
+name = "Tokenmaxx Quota"
+version = "0.1.0"
+min_herdr_version = "0.8.0"
+description = "Live AI subscription quota meter, popup dashboard, and tokenmaxx kickoff alerts"
+platforms = ["macos", "linux"]
+
+[[panes]]
+id = "dashboard"
+title = "Tokenmaxx Quota"
+placement = "popup"
+width = 104
+height = 28
+command = ["bash", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/herdr-tokenmaxx.mjs\" dashboard"]
+
+[[actions]]
+id = "dashboard"
+title = "Tokenmaxx: open quota dashboard"
+contexts = ["workspace", "pane"]
+command = ["/bin/sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin \"$HERDR_PLUGIN_ID\" --entrypoint dashboard --focus"]
+
+[[actions]]
+id = "check-alerts"
+title = "Tokenmaxx: check & notify quota alerts"
+contexts = ["workspace", "pane"]
+command = ["bash", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/herdr-tokenmaxx.mjs\" notify"]
+
+[[actions]]
+id = "notify-summary"
+title = "Tokenmaxx: show quota summary toast"
+contexts = ["workspace", "pane"]
+command = ["bash", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/herdr-tokenmaxx.mjs\" summary"]

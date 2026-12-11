@@ -1,0 +1,28 @@
+# Snippet for ~/.config/herdr/config.toml (reload live with `herdr server reload-config`)
+
+# Compact right-side tab bar meter powered by ccstat's sub-second snapshot cache:
+[ui]
+tab_bar_right = "ccstat quota --statusline"
+# Alternatively, bound length & timeout explicitly via the linked plugin binary:
+# tab_bar_right = "~/.config/herdr/plugins/local/ccstat.tokenmaxx/bin/herdr-tokenmaxx.mjs statusline --max-len 92"
+
+# Open interactive Tokenmaxx Quota popup dashboard (prefix + Q)
+[[keys.command]]
+key = "prefix+shift+q"
+type = "plugin_action"
+command = "ccstat.tokenmaxx.dashboard"
+description = "open Tokenmaxx quota dashboard"
+
+# Poll newly triggered alerts & fire `herdr notification show` (prefix + Alt+Q)
+[[keys.command]]
+key = "prefix+alt+q"
+type = "plugin_action"
+command = "ccstat.tokenmaxx.check-alerts"
+description = "check and notify Tokenmaxx quota alerts"
+
+# Show a silent one-off toast summary of top remaining windows
+[[keys.command]]
+key = "prefix+ctrl+q"
+type = "plugin_action"
+command = "ccstat.tokenmaxx.notify-summary"
+description = "show Tokenmaxx quota summary toast"

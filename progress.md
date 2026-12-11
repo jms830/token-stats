@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-Slice 5 (`#6`) Complete — Slices 6–8 (`#7`–`#9`) Remaining
+Slice 6 (`#7`) Complete — Slices 7–8 (`#8`–`#9`) Remaining
 
 ## Completed Work
 
@@ -45,9 +45,16 @@ Slice 5 (`#6`) Complete — Slices 6–8 (`#7`–`#9`) Remaining
 - [x] Added `QuotaEngine::collect_alerts`, `collect_alerts_at`, and `dispatch_new_alerts_for_snapshot` in `crates/ccstat-quota/src/engine.rs`
 - [x] Added `format_quota_watch_frame` in `crates/ccstat-terminal/src/quota_output.rs`, `--no-cooldown`/`--no-webhook` flags in `src/cli.rs`, and `--watch --interval` Ctrl+C loop + `--alerts-only` deduplicated dispatch in `src/main.rs`
 
+### Slice 6 (`#7`): Herdr & Herdr Desktop Plugin (`herdr-tokenmaxx`)
+- [x] Created linkable Herdr plugin manifest at `integrations/herdr-tokenmaxx/herdr-plugin.toml` (`id = "ccstat.tokenmaxx"`, popup `dashboard` pane, `dashboard` / `check-alerts` / `notify-summary` actions)
+- [x] Implemented zero-dependency ESM helper & CLI at `integrations/herdr-tokenmaxx/lib/tokenmaxx.mjs` and `integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs` consuming `ccstat quota --statusline`, `--json`, and `--alerts-only --json` and dispatching `herdr notification show` alerts for Herdr & Herdr Desktop
+- [x] Added `tab_bar_right` & keybinding example config (`config.example.toml`), link/install `README.md`, and `node --test` unit + mocked-subprocess suite (`test/tokenmaxx.test.mjs`)
+
 ## Verification
+- `node --check integrations/herdr-tokenmaxx/lib/tokenmaxx.mjs && node --check integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs`: passed
+- `node --test integrations/herdr-tokenmaxx/test/tokenmaxx.test.mjs`: 8/8 passed
+- Live dry-run smoke checks (`statusline`, `dashboard --once`, `notify --no-cooldown --dry-run`): passed against `./target/debug/ccstat`
+- TOML validation (`herdr-plugin.toml`, `config.example.toml`): passed
 - `cargo fmt --check`: passed
 - `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
-- `TERM=dumb cargo test --workspace`: 371/371 passed
-- `TERM=xterm-256color cargo test --workspace`: 371/371 passed
-- Live smoke tests against isolated temp config/state: `--alerts-only --json` (emitted 2 initial alerts, suppressed to 0 on repeat within cooldown), `--alerts-only` (`No active quota alerts.`), `--no-cooldown` (2 alerts), and `--watch --interval 1 --statusline` cleanly exiting code `0` on `SIGINT`
+- `cargo test --workspace`: 371/371 passed
