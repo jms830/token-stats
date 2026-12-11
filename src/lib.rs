@@ -45,6 +45,7 @@ pub use ccstat_core::string_pool;
 pub use ccstat_core::tier;
 pub use ccstat_core::timezone;
 pub use ccstat_core::types;
+pub use ccstat_mcp as mcp;
 pub use ccstat_quota as quota;
 
 // Re-export modules from ccstat-pricing

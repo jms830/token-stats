@@ -229,6 +229,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "ccstat-core",
+ "ccstat-mcp",
  "ccstat-pricing",
  "ccstat-provider-amp",
  "ccstat-provider-claude",
@@ -303,9 +304,17 @@ dependencies = [
 name = "ccstat-mcp"
 version = "0.6.2"
 dependencies = [
+ "async-trait",
  "ccstat-core",
+ "ccstat-pricing",
+ "ccstat-provider-claude",
+ "ccstat-provider-codex",
+ "ccstat-quota",
+ "chrono",
+ "futures",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

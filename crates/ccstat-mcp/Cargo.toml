@@ -9,7 +9,17 @@ description = "MCP server for ccstat"
 
 [dependencies]
 ccstat-core = { workspace = true }
+ccstat-pricing = { workspace = true }
+ccstat-provider-claude = { workspace = true }
+ccstat-provider-codex = { workspace = true }
+ccstat-quota = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

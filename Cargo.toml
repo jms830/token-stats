@@ -111,6 +111,7 @@ ccstat-provider-opencode = { workspace = true }
 ccstat-provider-amp = { workspace = true }
 ccstat-provider-pi = { workspace = true }
 ccstat-quota = { workspace = true }
+ccstat-mcp = { workspace = true }
 
 # Core
 tokio = { workspace = true }

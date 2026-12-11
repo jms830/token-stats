@@ -1,7 +1,7 @@
 # Progress
 
 ## Status
-Slice 7 (`#8`) Complete — Slice 8 (`#9`) Remaining
+All 8 Slices (`#2`–`#9`) Complete — Quota & Tokenmaxx PRD (`#1`) Finished
 
 ## Completed Work
 
@@ -55,10 +55,17 @@ Slice 7 (`#8`) Complete — Slice 8 (`#9`) Remaining
 - [x] Implemented `/quota` command (provider filter, `--fresh`, `--alerts`, argument completions), `get_quota_status` agent tool (structured JSON snapshot + `recommended_action` for model selection without LLM token spend), and non-blocking throttled status readout (`tokenmaxx-quota` on `session_start`/`turn_end`) with missing-binary fallback
 - [x] Added unit + real fake-CLI subprocess tests in `integrations/pi-tokenmaxx/test/pi-tokenmaxx.test.ts` verified with `tsc --noEmit` and `bun test`
 
-## Verification
-- `tsc --noEmit -p integrations/pi-tokenmaxx/tsconfig.json`: passed (0 errors)
-- `bun test integrations/pi-tokenmaxx/test/pi-tokenmaxx.test.ts`: 7/7 passed
-- Live Pi extension smoke test against `./target/debug/ccstat`: `get_quota_status` (`8` buckets, `2` alerts, `recommended_action = "push_flagship_fast"`) and `/quota` command succeeded
+### Slice 8 (`#9`): T3 Code MCP Server Tools & Scheduled/Webhook Project Kickoff Integration
+- [x] Promoted `crates/ccstat-mcp` (`src/server.rs`, `src/usage.rs`, `src/lib.rs`) into a working stdio JSON-RPC 2.0 MCP server (`initialize`, `ping`, `tools/list`, `tools/call`) exposing `ccstat_quota`, `ccstat_alerts`, and `ccstat_usage_summary` with strict schema validation and `-32700`/`-32601`/`-32602` error handling
+- [x] Wired `ccstat mcp [--config <path>]` in `src/cli.rs` and `src/main.rs` routing all tracing logs to `stderr` so `stdout` carries pure JSON-RPC frames
+- [x] Added end-to-end piped binary stdio test in `tests/mcp_stdio_test.rs` plus T3 Code setup docs, MCP config snippet, and scheduled/webhook kickoff recipes in `integrations/t3-code/`
+
+## Final Verification
 - `cargo fmt --check`: passed
 - `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
-- `cargo test --workspace`: 371/371 passed
+- `TERM=dumb cargo test --workspace`: 377/377 passed
+- `TERM=xterm-256color cargo test --workspace`: 377/377 passed
+- `node --test integrations/herdr-tokenmaxx/test/tokenmaxx.test.mjs`: 8/8 passed
+- `tsc --noEmit -p integrations/pi-tokenmaxx/tsconfig.json`: passed (0 errors)
+- `bun test integrations/pi-tokenmaxx/test/pi-tokenmaxx.test.ts`: 7/7 passed
+- `integrations/t3-code/mcp-config.example.json`: valid JSON

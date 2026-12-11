@@ -1,6 +1,10 @@
-//! MCP server for ccstat
-//!
-//! This crate provides MCP (Model Context Protocol) server functionality
-//! with stdio and HTTP transports.
+//! Stdio MCP JSON-RPC 2.0 server for `ccstat` quota, alerts, and usage summaries.
 
-// Stub: will be implemented in a later phase
+pub mod server;
+pub mod usage;
+
+pub use server::McpServer;
+pub use usage::{
+    ActiveBlockSummary, DailyUsageSummaryRow, DefaultUsageSummaryProvider, ModelUsageSummaryRow,
+    USAGE_SUMMARY_SCHEMA_VERSION, UsageSummaryPayload, UsageSummaryProvider, summarize_entries,
+};

@@ -6,8 +6,9 @@ use ccstat::{
         filter_monthly_data,
     },
     cli::{
-        BlocksArgs, Cli, Command, Provider, QuotaArgs, Report, WeeklyArgs, is_statusline_command,
-        parse_date_filter, parse_weekday, resolve_provider_report, validate_provider_report,
+        BlocksArgs, Cli, Command, McpArgs, Provider, QuotaArgs, Report, WeeklyArgs,
+        is_statusline_command, parse_date_filter, parse_weekday, resolve_provider_report,
+        validate_provider_report,
     },
     cost_calculator::CostCalculator,
     data_loader::DataLoader,
@@ -84,8 +85,21 @@ fn show_progress(cli: &Cli) -> bool {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Skip logging for statusline (it writes to stdout and must be fast)
-    if !is_statusline_command(&cli.command) {
+    // Skip logging for statusline (it writes to stdout and must be fast).
+    // For MCP stdio mode, write all logs to stderr so stdout carries pure JSON-RPC 2.0.
+    if matches!(cli.command, Some(Command::Mcp(_))) {
+        let default_level = if cli.verbose { "ccstat=info" } else { "warn" };
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_ansi(false),
+            )
+            .init();
+    } else if !is_statusline_command(&cli.command) {
         let default_level = if cli.verbose { "ccstat=info" } else { "warn" };
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
@@ -127,11 +141,9 @@ async fn main() -> Result<()> {
             handle_quota_command(&cli, args).await?;
         }
 
-        // Stub: MCP server
-        Some(Command::Mcp) => {
-            return Err(CcstatError::Config(
-                "MCP server is not yet implemented. Track progress at https://github.com/hydai/ccstat/issues".into(),
-            ));
+        // Stdio MCP server
+        Some(Command::Mcp(args)) => {
+            handle_mcp_command(args).await?;
         }
 
         // Provider/report commands (includes both explicit provider and shortcuts)
@@ -150,6 +162,13 @@ async fn main() -> Result<()> {
 // ---------------------------------------------------------------------------
 // Report dispatch
 // ---------------------------------------------------------------------------
+
+async fn handle_mcp_command(args: &McpArgs) -> Result<()> {
+    let config = QuotaConfig::load(args.config.as_deref())?;
+    ccstat::mcp::McpServer::from_config(config)
+        .serve_stdio()
+        .await
+}
 
 async fn handle_quota_command(cli: &Cli, args: &QuotaArgs) -> Result<()> {
     let config = QuotaConfig::load(args.config.as_deref())?;

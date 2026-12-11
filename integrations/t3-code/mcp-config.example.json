@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ccstat": {
+      "command": "ccstat",
+      "args": ["mcp"],
+      "env": {
+        "RUST_LOG": "warn"
+      }
+    }
+  }
+}

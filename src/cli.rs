@@ -246,6 +246,14 @@ pub struct QuotaArgs {
     pub no_webhook: bool,
 }
 
+/// Arguments for the `mcp` stdio JSON-RPC server command
+#[derive(Args, Debug, Clone, Default)]
+pub struct McpArgs {
+    /// Optional path to ccstat quota TOML config file
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
 /// Arguments for the watch command (hidden alias)
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {
@@ -344,8 +352,8 @@ pub enum Command {
     /// Inspect live provider quotas and tokenmaxx pacing
     Quota(QuotaArgs),
 
-    /// Start MCP server
-    Mcp,
+    /// Start MCP server (stdio JSON-RPC 2.0)
+    Mcp(McpArgs),
 
     /// Live monitor for active billing blocks (alias for blocks --watch --active)
     #[command(hide = true)]
@@ -380,7 +388,7 @@ pub fn resolve_provider_report(cmd: &Command) -> Option<(Provider, Report)> {
         Command::AllTime => Some((Provider::Claude, Report::AllTime)),
 
         // Special commands
-        Command::Mcp | Command::Watch(_) | Command::Quota(_) => None,
+        Command::Mcp(_) | Command::Watch(_) | Command::Quota(_) => None,
     }
 }
 
@@ -601,7 +609,7 @@ mod tests {
         assert!(matches!(report, Report::Daily(_)));
 
         // Special commands return None
-        assert!(resolve_provider_report(&Command::Mcp).is_none());
+        assert!(resolve_provider_report(&Command::Mcp(McpArgs::default())).is_none());
     }
 
     #[test]
@@ -801,5 +809,22 @@ mod tests {
         let cli = Cli::parse_from(["ccstat", "quota", "--statusline", "--alerts-only"]);
         assert!(is_statusline_command(&cli.command));
         assert!(resolve_provider_report(&cli.command.unwrap()).is_none());
+    }
+
+    #[test]
+    fn test_mcp_cli_parsing() {
+        let cli = Cli::parse_from(["ccstat", "mcp"]);
+        match cli.command {
+            Some(Command::Mcp(args)) => assert!(args.config.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::parse_from(["ccstat", "mcp", "--config", "/tmp/quota.toml"]);
+        match cli.command {
+            Some(Command::Mcp(args)) => {
+                assert_eq!(args.config, Some(PathBuf::from("/tmp/quota.toml")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
