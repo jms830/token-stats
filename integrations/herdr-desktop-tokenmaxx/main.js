@@ -27,7 +27,9 @@ import {
   classifySummary,
   evaluateDesktopAlerts,
   formatCountdown,
+  formatPctText,
   formatSidebarPills,
+  isEstimateBucket,
   parseQuotaSnapshot,
   stateColorKey,
   stateShortTag,
@@ -223,7 +225,8 @@ export default class TokenmaxxMod extends View {
       : top
         ? (t[stateColorKey(top.pacing?.state)] ?? t.muted)
         : t.dim;
-    const fillPct = top ? Math.round(top.remaining_pct) : 0;
+    // Unknown (n/a) percentages draw an empty bar but are never labelled 0%.
+    const fillPct = top && typeof top.remaining_pct === "number" ? Math.round(top.remaining_pct) : 0;
     const fillPx = Math.max(0, Math.min(220, Math.round((fillPct / 100) * 220)));
 
     return v_flex()
@@ -311,15 +314,18 @@ export default class TokenmaxxMod extends View {
   renderBucketRow(t, bucket, idx, nowMs) {
     const state = bucket?.pacing?.state || "unknown";
     const color = t[stateColorKey(state)] ?? t.muted;
-    const pct = Math.round(bucket.remaining_pct);
+    const pctKnown = typeof bucket.remaining_pct === "number";
+    const pct = pctKnown ? Math.round(bucket.remaining_pct) : 0;
+    const pctText = formatPctText(bucket.remaining_pct);
     const trackW = 132;
     const fillW = Math.max(0, Math.min(trackW, Math.round((pct / 100) * trackW)));
     const reset = formatCountdown(bucket.resets_in_secs, bucket.resets_at ?? null, nowMs);
+    const estimate = isEstimateBucket(bucket);
     const providerLabel =
-      !bucket.account || bucket.account === "default" || bucket.account === bucket.provider
+      (!bucket.account || bucket.account === "default" || bucket.account === bucket.provider
         ? bucket.provider
-        : `${bucket.provider}:${bucket.account}`;
-    const groupText = bucket.group ? ` · ${bucket.group}` : "";
+        : `${bucket.provider}:${bucket.account}`) + (estimate ? "/est" : "");
+    const groupText = bucket.group && bucket.group !== "local-est" ? ` · ${bucket.group}` : "";
 
     return h_flex()
       .id(`tm-row-${idx}`)
@@ -359,7 +365,13 @@ export default class TokenmaxxMod extends View {
                   .bg(t.raised)
                   .text_size(11)
                   .text_color(t.muted)
-                  .child(bucket.plan_type ? `${bucket.window_label} · ${bucket.plan_type}` : bucket.window_label),
+                  .child(
+                    estimate
+                      ? `${bucket.window_label} · local estimate`
+                      : bucket.plan_type
+                        ? `${bucket.window_label} · ${bucket.plan_type}`
+                        : bucket.window_label,
+                  ),
               ),
           )
           .child(
@@ -379,7 +391,7 @@ export default class TokenmaxxMod extends View {
             h_flex()
               .justify_between()
               .text_size(11.5)
-              .child(div().font_semibold().text_color(t.foreground).child(`${pct}% left`))
+              .child(div().font_semibold().text_color(t.foreground).child(`${pctText} left`))
               .child(div().text_color(t.dim).child(reset === "-" ? "no reset" : `in ${reset}`)),
           )
           .child(

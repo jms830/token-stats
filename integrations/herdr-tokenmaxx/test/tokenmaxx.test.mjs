@@ -15,7 +15,9 @@ import {
   formatCompactSnapshotStatusline,
   formatResetCountdown,
   formatSidebarQuotaToken,
+  formatPctText,
   formatStatusline,
+  isEstimateBucket,
   mapAlertToNotification,
   mapSnapshotToSummaryNotification,
   parseHerdrNotificationResult,
@@ -583,4 +585,71 @@ process.stdout.write(JSON.stringify({ id: "1", result: { type: "notification_sho
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("estimate buckets are labelled /est and unknown percentages render n/a, never 0%", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const snap = {
+    schema_version: 1,
+    generated_at: "2026-12-11T08:00:00Z",
+    stale_after_secs: 60,
+    from_cache: false,
+    buckets: [
+      {
+        id: "claude:local:5h",
+        provider: "claude",
+        account: "default",
+        group: "local-est",
+        window_label: "5h",
+        used_pct: 20,
+        remaining_pct: 80,
+        resets_at: "2026-12-11T10:00:00Z",
+        plan_type: "est",
+        source: "claude_local_5h_block_estimate",
+        pacing: { state: "on_track", suggested_action: "none" },
+      },
+      {
+        id: "zai:default:7d",
+        provider: "zai",
+        account: "default",
+        window_label: "7d",
+        used_pct: null,
+        remaining_pct: null,
+        pacing: { state: "on_track", suggested_action: "none" },
+      },
+    ],
+    alerts: [],
+    provider_errors: [],
+  };
+
+  assert.equal(isEstimateBucket(snap.buckets[0]), true);
+  assert.equal(isEstimateBucket({ bucket_id: "claude:local:5h" }), true);
+  assert.equal(formatPctText(null), "n/a");
+  assert.equal(formatPctText(0), "0%");
+
+  const compact = formatCompactSnapshotStatusline(snap, { nowMs });
+  assert.match(compact, /^claude\/est 5h 80% /);
+  assert.match(compact, /zai 7d n\/a/);
+  assert.doesNotMatch(compact, /zai 7d 0%/);
+
+  const frame = renderPopupDashboard(snap, { width: 96, nowMs });
+  assert.ok(frame.includes("claude/est"), frame);
+  assert.ok(frame.includes("n/a"), frame);
+
+  const alertNote = mapAlertToNotification(
+    {
+      alert_id: "a1",
+      bucket_id: "claude:local:5h",
+      provider: "claude",
+      account: "default",
+      window_label: "5h",
+      state: "exhausted",
+      suggested_action: "switch_provider",
+      headline: "claude 5h exhausted",
+      detail: "estimate",
+      remaining_pct: 0,
+    },
+    { nowMs },
+  );
+  assert.match(alertNote.title, /claude\/est 5h \(0% left\)/);
 });

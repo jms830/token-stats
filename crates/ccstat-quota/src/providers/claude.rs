@@ -30,6 +30,7 @@ pub struct ClaudeQuotaProvider {
     client: reqwest::Client,
     env_lookup: EnvLookup,
     clock: Clock,
+    home_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ClaudeQuotaProvider {
@@ -57,7 +58,14 @@ impl ClaudeQuotaProvider {
             client: reqwest::Client::new(),
             env_lookup: Arc::new(env_lookup),
             clock: Arc::new(clock),
+            home_dir: dirs::home_dir(),
         }
+    }
+
+    /// Override the home directory used for auto-discovery (ideal for tests).
+    pub fn with_home_dir(mut self, home: Option<PathBuf>) -> Self {
+        self.home_dir = home;
+        self
     }
 
     fn lookup_non_empty_env(&self, name: &str) -> Option<String> {
@@ -212,48 +220,11 @@ impl ClaudeQuotaProvider {
             );
         }
 
-        let mut dirs_found = Vec::new();
-        if let Some(custom) = self.lookup_non_empty_env("CLAUDE_DATA_PATH") {
-            let path = PathBuf::from(custom);
-            if path.exists() {
-                push_unique_dir(&mut dirs_found, path);
-            }
-        }
-
-        if let Some(home) = dirs::home_dir() {
-            let claude_dir = home.join(".claude");
-            if claude_dir.exists() {
-                push_unique_dir(&mut dirs_found, claude_dir);
-            }
-            let t3_cpa = home.join(".t3").join("claude-cliproxyapi");
-            if t3_cpa.join("projects").is_dir() {
-                push_unique_dir(&mut dirs_found, t3_cpa);
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let app_support = home.join("Library/Application Support/Claude");
-                if app_support.exists() {
-                    push_unique_dir(&mut dirs_found, app_support);
-                }
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let cfg_claude = home.join(".config/Claude");
-                if cfg_claude.exists() {
-                    push_unique_dir(&mut dirs_found, cfg_claude);
-                }
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        if let Some(cfg_dir) = dirs::config_dir() {
-            let claude_cfg = cfg_dir.join("Claude");
-            if claude_cfg.exists() {
-                push_unique_dir(&mut dirs_found, claude_cfg);
-            }
-        }
-
-        (dirs_found, false)
+        let env_data_path = self.lookup_non_empty_env("CLAUDE_DATA_PATH");
+        (
+            discover_direct_claude_dirs(self.home_dir.as_deref(), env_data_path.as_deref()),
+            false,
+        )
     }
 
     async fn fetch_local_5h_fallback(
@@ -261,6 +232,11 @@ impl ClaudeQuotaProvider {
         now: DateTime<Utc>,
     ) -> Result<Vec<RawQuotaBucket>, ProviderQuotaError> {
         let (dirs_found, explicit_dirs) = self.resolve_claude_dirs();
+        tracing::debug!(
+            dirs = ?dirs_found,
+            explicit = explicit_dirs,
+            "Claude direct-plan 5h estimate log roots"
+        );
         if dirs_found.is_empty() {
             return Ok(Vec::new());
         }
@@ -319,6 +295,59 @@ impl QuotaProvider for ClaudeQuotaProvider {
 
         outcome
     }
+}
+
+/// Whether a Claude data root holds sessions routed through a CLIProxyAPI hub
+/// (for example T3 Code's `~/.t3/claude-cliproxyapi` provider instance).
+///
+/// Those requests are billed to the hub's accounts (reported by the `cliproxy`
+/// provider as `cpa:<account>` buckets), not to the local direct Claude plan, so
+/// they must never count toward the direct-plan 5h block estimate.
+pub fn is_proxied_claude_root(path: &Path) -> bool {
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|segment| segment.to_ascii_lowercase().contains("cliproxy"))
+    })
+}
+
+/// Discover Claude data roots that reflect usage of the *direct* Claude login.
+///
+/// Spend reports (`ccstat-provider-claude`) intentionally include proxied roots;
+/// the direct-plan quota estimate intentionally excludes them.
+pub fn discover_direct_claude_dirs(
+    home: Option<&Path>,
+    env_data_path: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut dirs_found = Vec::new();
+    let push_direct = |dirs: &mut Vec<PathBuf>, path: PathBuf| {
+        if path.exists() && !is_proxied_claude_root(&path) {
+            push_unique_dir(dirs, path);
+        }
+    };
+
+    if let Some(custom) = env_data_path.map(str::trim).filter(|s| !s.is_empty()) {
+        push_direct(&mut dirs_found, PathBuf::from(custom));
+    }
+
+    if let Some(home) = home {
+        push_direct(&mut dirs_found, home.join(".claude"));
+        #[cfg(target_os = "macos")]
+        push_direct(
+            &mut dirs_found,
+            home.join("Library/Application Support/Claude"),
+        );
+        #[cfg(target_os = "linux")]
+        push_direct(&mut dirs_found, home.join(".config/Claude"));
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(cfg_dir) = dirs::config_dir() {
+        push_direct(&mut dirs_found, cfg_dir.join("Claude"));
+    }
+
+    dirs_found
 }
 
 fn push_unique_dir(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -881,6 +910,162 @@ mod tests {
         assert!(!outcome.errors[0].message.contains(token));
 
         let _ = handle.await.unwrap();
+    }
+
+    /// Write one assistant usage line (deduplicated by message/request id) into `<root>/projects/demo/<file>`.
+    fn write_usage_log(root: &Path, file: &str, msg_id: &str, ts: &str, input: u64, output: u64) {
+        let proj_dir = root.join("projects").join("demo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let line = format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","requestId":"req_{msg_id}","message":{{"id":"{msg_id}","role":"assistant","usage":{{"input_tokens":{input},"output_tokens":{output},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}}}"#
+        );
+        let path = proj_dir.join(file);
+        let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+        existing.push_str(&line);
+        existing.push('\n');
+        std::fs::write(path, existing).unwrap();
+    }
+
+    fn auto_discovery_cfg() -> ClaudeQuotaConfig {
+        ClaudeQuotaConfig {
+            enabled: true,
+            use_oauth_api: false,
+            fallback_local_blocks: true,
+            claude_data_dirs: Vec::new(),
+            estimated_block_token_limit: 5_000_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_is_proxied_claude_root_detects_cliproxyapi_paths() {
+        assert!(is_proxied_claude_root(Path::new(
+            "/Users/x/.t3/claude-cliproxyapi"
+        )));
+        assert!(is_proxied_claude_root(Path::new(
+            "/home/x/.t3/Claude-CLIProxyAPI/projects"
+        )));
+        assert!(!is_proxied_claude_root(Path::new("/Users/x/.claude")));
+        assert!(!is_proxied_claude_root(Path::new(
+            "/Users/x/Library/Application Support/Claude"
+        )));
+    }
+
+    #[test]
+    fn test_discover_direct_claude_dirs_excludes_cliproxyapi_root_and_env() {
+        let home = TempDir::new().unwrap();
+        let direct = home.path().join(".claude");
+        let proxied = home.path().join(".t3").join("claude-cliproxyapi");
+        std::fs::create_dir_all(direct.join("projects")).unwrap();
+        std::fs::create_dir_all(proxied.join("projects")).unwrap();
+
+        let found = discover_direct_claude_dirs(Some(home.path()), proxied.to_str());
+        assert_eq!(found, vec![direct]);
+    }
+
+    #[tokio::test]
+    async fn test_cliproxyapi_only_logs_produce_no_direct_estimate_bucket() {
+        // Regression: heavy CLIProxyAPI usage pinned `claude/est` at 100% used / 0% left.
+        let home = TempDir::new().unwrap();
+        let proxied = home.path().join(".t3").join("claude-cliproxyapi");
+        write_usage_log(
+            &proxied,
+            "s.jsonl",
+            "m1",
+            "2026-12-11T10:10:00Z",
+            40_000_000,
+            0,
+        );
+        write_usage_log(
+            &proxied,
+            "s.jsonl",
+            "m2",
+            "2026-12-11T10:40:00Z",
+            40_000_000,
+            0,
+        );
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 11, 0, 0).unwrap();
+        let provider =
+            ClaudeQuotaProvider::with_env_and_clock(auto_discovery_cfg(), |_| None, move || now)
+                .with_home_dir(Some(home.path().to_path_buf()));
+
+        let outcome = provider.fetch_with_errors().await;
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            outcome.buckets.iter().all(|b| b.id != "claude:local:5h"),
+            "proxied usage must not produce a direct-plan estimate: {:?}",
+            outcome.buckets
+        );
+    }
+
+    #[tokio::test]
+    async fn test_direct_estimate_ignores_cliproxyapi_tokens() {
+        let home = TempDir::new().unwrap();
+        let direct = home.path().join(".claude");
+        let proxied = home.path().join(".t3").join("claude-cliproxyapi");
+        write_usage_log(
+            &direct,
+            "d.jsonl",
+            "d1",
+            "2026-12-11T10:10:00Z",
+            600_000,
+            400_000,
+        );
+        write_usage_log(
+            &proxied,
+            "p.jsonl",
+            "p1",
+            "2026-12-11T10:20:00Z",
+            90_000_000,
+            0,
+        );
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 11, 0, 0).unwrap();
+        let provider =
+            ClaudeQuotaProvider::with_env_and_clock(auto_discovery_cfg(), |_| None, move || now)
+                .with_home_dir(Some(home.path().to_path_buf()));
+
+        let buckets = provider.fetch().await.unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].id, "claude:local:5h");
+        // 1M direct tokens / 5M limit = 20%; the 90M proxied tokens are excluded.
+        assert!(
+            (buckets[0].used_pct - 20.0).abs() < 1e-6,
+            "{}",
+            buckets[0].used_pct
+        );
+        assert_eq!(
+            buckets[0].resets_at,
+            Some(Utc.with_ymd_and_hms(2026, 12, 11, 15, 0, 0).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_claude_data_path_env_pointing_at_cliproxyapi_is_ignored() {
+        let home = TempDir::new().unwrap();
+        let proxied = home.path().join(".t3").join("claude-cliproxyapi");
+        write_usage_log(
+            &proxied,
+            "s.jsonl",
+            "m1",
+            "2026-12-11T10:10:00Z",
+            9_000_000,
+            0,
+        );
+        let proxied_str = proxied.to_string_lossy().to_string();
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 11, 0, 0).unwrap();
+        let provider = ClaudeQuotaProvider::with_env_and_clock(
+            auto_discovery_cfg(),
+            move |k| (k == "CLAUDE_DATA_PATH").then(|| proxied_str.clone()),
+            move || now,
+        )
+        .with_home_dir(Some(home.path().to_path_buf()));
+
+        let outcome = provider.fetch_with_errors().await;
+        assert!(outcome.buckets.is_empty(), "{:?}", outcome.buckets);
+        assert!(outcome.errors.is_empty());
     }
 
     #[tokio::test]

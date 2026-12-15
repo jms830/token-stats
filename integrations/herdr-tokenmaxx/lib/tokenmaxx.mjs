@@ -263,7 +263,40 @@ export function renderProgressBar(remainingPct, width = 10) {
   return `[${"█".repeat(filled)}${"░".repeat(Math.max(0, width - filled))}]`;
 }
 
-function shortProviderLabel(bucket) {
+/**
+ * Whether a bucket (or alert) is a local heuristic estimate rather than a real
+ * provider quota read, e.g. ccstat's `claude:local:5h` direct-plan block estimate.
+ */
+export function isEstimateBucket(bucket) {
+  if (!bucket) return false;
+  return (
+    bucket.group === "local-est" ||
+    bucket.plan_type === "est" ||
+    String(bucket.source || "").endsWith("_estimate") ||
+    /:local:/.test(String(bucket.bucket_id || bucket.id || ""))
+  );
+}
+
+/** Finite 0–100 percentage, or `null` when missing/unknown (never coerced to 0). */
+export function clampPctOrNull(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, n));
+}
+
+/** Rounded `NN%` text, or `n/a` when the percentage is unknown. */
+export function formatPctText(value) {
+  const pct = clampPctOrNull(value);
+  return pct === null ? "n/a" : `${Math.round(pct)}%`;
+}
+
+/** Sort key where unknown (n/a) percentages rank below every known value. */
+function pctSortKey(value) {
+  return clampPctOrNull(value) ?? -1;
+}
+
+export function shortProviderLabel(bucket) {
   const prov = String(bucket?.provider || "quota");
   const shortProv =
     prov === "antigravity"
@@ -277,7 +310,7 @@ function shortProviderLabel(bucket) {
     bucket.account !== bucket.provider
       ? `:${bucket.account}`
       : "";
-  return `${shortProv}${acct}`;
+  return `${shortProv}${acct}${isEstimateBucket(bucket) ? "/est" : ""}`;
 }
 
 function formatProviderDisplay(bucket) {
@@ -287,6 +320,9 @@ function formatProviderDisplay(bucket) {
     bucket.account === bucket.provider
       ? bucket.provider
       : `${bucket.provider}:${bucket.account}`;
+  if (isEstimateBucket(bucket)) {
+    return `${base}/est`;
+  }
   if (
     bucket.group &&
     bucket.group.trim() &&
@@ -337,7 +373,7 @@ export function formatCompactSnapshotStatusline(
     .sort((a, b) => {
       const rankDiff = stateUrgencyRank(b?.pacing?.state) - stateUrgencyRank(a?.pacing?.state);
       if (rankDiff !== 0) return rankDiff;
-      const pctDiff = (Number(b?.remaining_pct) || 0) - (Number(a?.remaining_pct) || 0);
+      const pctDiff = pctSortKey(b?.remaining_pct) - pctSortKey(a?.remaining_pct);
       if (pctDiff !== 0) return pctDiff;
       return String(a?.id || "").localeCompare(String(b?.id || ""));
     });
@@ -352,11 +388,11 @@ export function formatCompactSnapshotStatusline(
 
   const segments = buckets.map((b) => {
     const label = shortProviderLabel(b);
-    const pct = Math.round(Math.max(0, Math.min(100, Number(b.remaining_pct) || 0)));
+    const pct = formatPctText(b.remaining_pct);
     const reset = formatResetCountdown(b.resets_in_secs, b.resets_at ?? null, nowMs);
     const tag = stateShortTag(b.pacing?.state);
     const resetPart = reset !== "-" ? ` (${reset})` : "";
-    return `${label} ${b.window_label} ${pct}%${resetPart} [${tag}]`;
+    return `${label} ${b.window_label} ${pct}${resetPart} [${tag}]`;
   });
 
   let joined = segments[0];
@@ -389,13 +425,13 @@ export function formatSidebarQuotaToken(
   }
   const top = buckets[0];
   const tag = stateShortTag(top.pacing?.state);
-  const pct = Math.round(Math.max(0, Math.min(100, Number(top.remaining_pct) || 0)));
+  const pct = formatPctText(top.remaining_pct);
   const reset = formatResetCountdown(top.resets_in_secs, top.resets_at ?? null, nowMs);
   const suffix = reset !== "-" ? ` (${reset})` : "";
   const { stale } = evaluateSnapshotFreshness(snapshot, nowMs);
   const staleMark = stale ? "!" : "";
   return truncateText(
-    `${tag}${staleMark} ${shortProviderLabel(top)} ${top.window_label} ${pct}%${suffix}`,
+    `${tag}${staleMark} ${shortProviderLabel(top)} ${top.window_label} ${pct}${suffix}`,
     bound,
   );
 }
@@ -491,8 +527,8 @@ export function renderPopupDashboard(
     for (const b of buckets) {
       const prov = formatProviderDisplay(b);
       const win = b.plan_type ? `${b.window_label} (${b.plan_type})` : b.window_label;
-      const pct = Math.round(Math.max(0, Math.min(100, Number(b.remaining_pct) || 0)));
-      const bar = `${renderProgressBar(pct, 10)} ${padLeft(`${pct}%`, 4)}`;
+      const known = clampPctOrNull(b.remaining_pct);
+      const bar = `${renderProgressBar(known ?? 0, 10)} ${padLeft(formatPctText(known), 4)}`;
       const reset = formatResetCountdown(b.resets_in_secs, b.resets_at ?? null, nowMs);
       const state = stateShortTag(b.pacing?.state);
       lines.push(
@@ -598,10 +634,11 @@ export function mapAlertToNotification(
     alert.account !== alert.provider
       ? `:${alert.account}`
       : "";
-  const pct = Math.round(Number(alert?.remaining_pct) || 0);
+  const pct = formatPctText(alert?.remaining_pct);
+  const estSuffix = isEstimateBucket(alert) ? "/est" : "";
   const title = truncateText(
     sanitizeSingleLine(
-      `Tokenmaxx ${tag}: ${alert?.provider || "quota"}${accountSuffix} ${alert?.window_label || ""} (${pct}% left)`,
+      `Tokenmaxx ${tag}: ${alert?.provider || "quota"}${accountSuffix}${estSuffix} ${alert?.window_label || ""} (${pct} left)`,
     ),
     MAX_HERDR_TITLE_LEN,
   );
@@ -649,7 +686,7 @@ export function coalesceAlertsToNotification(
     .sort((a, b) => {
       const rankDiff = stateUrgencyRank(b?.state) - stateUrgencyRank(a?.state);
       if (rankDiff !== 0) return rankDiff;
-      return (Number(b?.remaining_pct) || 0) - (Number(a?.remaining_pct) || 0);
+      return pctSortKey(b?.remaining_pct) - pctSortKey(a?.remaining_pct);
     });
 
   if (sorted.length === 0) {
@@ -677,16 +714,16 @@ export function coalesceAlertsToNotification(
   const topTag = stateShortTag(top?.state);
   const title = truncateText(
     sanitizeSingleLine(
-      `Tokenmaxx ${topTag}: ${sorted.length} alerts — ${shortProviderLabel(top)} ${top?.window_label || ""} (${Math.round(Number(top?.remaining_pct) || 0)}% left)`,
+      `Tokenmaxx ${topTag}: ${sorted.length} alerts — ${shortProviderLabel(top)} ${top?.window_label || ""} (${formatPctText(top?.remaining_pct)} left)`,
     ),
     MAX_HERDR_TITLE_LEN,
   );
 
   const segments = sorted.slice(0, 4).map((a) => {
-    const pct = Math.round(Number(a?.remaining_pct) || 0);
+    const pct = formatPctText(a?.remaining_pct);
     const reset = formatResetCountdown(null, a?.resets_at ?? null, nowMs);
     const resetClause = reset !== "-" ? ` ${reset}` : "";
-    return `${stateShortTag(a?.state)} ${shortProviderLabel(a)} ${a?.window_label || ""} ${pct}%${resetClause}`;
+    return `${stateShortTag(a?.state)} ${shortProviderLabel(a)} ${a?.window_label || ""} ${pct}${resetClause}`;
   });
   const extra = sorted.length > 4 ? ` +${sorted.length - 4} more` : "";
   const body = truncateText(
@@ -761,9 +798,9 @@ export function mapSnapshotToSummaryNotification(
   const topLines = buckets
     .slice(0, 4)
     .map((b) => {
-      const pct = Math.round(Number(b.remaining_pct) || 0);
+      const pct = formatPctText(b.remaining_pct);
       const reset = formatResetCountdown(b.resets_in_secs, b.resets_at ?? null, nowMs);
-      return `${shortProviderLabel(b)} ${b.window_label}: ${pct}% (${reset}) [${stateShortTag(b.pacing?.state)}]`;
+      return `${shortProviderLabel(b)} ${b.window_label}: ${pct} (${reset}) [${stateShortTag(b.pacing?.state)}]`;
     })
     .join(" · ");
 
