@@ -55,6 +55,22 @@ herdr-app do layout.switch '{"name":"main-tokenmaxx"}'
 
 > Note: On macOS/Linux/Windows, if `ccstat` is installed outside the default GUI `PATH`, pass `"ccstatBin": "/abs/path/to/ccstat"` in `layout-snippet.json` `props`.
 
+### Provider credentials for a GUI-launched app (CLIProxyAPI and others)
+
+Herdr Desktop's `exec` gets `HOME` and the **login shell's `PATH`**. On macOS, a Finder or Dock launch does **not** inherit other variables exported in `~/.zshrc` or `~/.bashrc`. So a key that lives only in a shell export (for example a CLIProxyAPI management key referenced through `management_key_env`) is invisible to the mod, even though `ccstat quota` works in your terminal.
+
+Keep provider credentials in **ccstat's config file**, which reads the same way from GUI apps and terminals:
+
+| OS | Path |
+|---|---|
+| macOS | `~/Library/Application Support/ccstat/config.toml` |
+| Linux | `~/.config/ccstat/config.toml` |
+| Windows | `%APPDATA%\ccstat\config.toml` |
+
+[`ccstat-cliproxy.example.toml`](./ccstat-cliproxy.example.toml) shows the `[quota.cliproxy]` and `[[quota.cliproxy.hubs]]` keys. If you put `management_key` inline, `chmod 600` the file. Then run `ccstat quota --no-cache` once. The mod reads the refreshed cache (`quota-snapshot.json`) within one refresh tick and shows `cpa:<account>` rows.
+
+The `claude/est` row is a **local estimate** of the direct Claude plan's 5-hour block, built from `~/.claude` logs. Sessions sent through CLIProxyAPI (`~/.t3/claude-cliproxyapi`) are excluded because the hub bills them, and they appear as `cpa:<account>` rows instead. Estimate rows never raise alerts. A percentage ccstat cannot determine is shown as `n/a`, never as 0%.
+
 ## Trigger Refresh / Alert Externally
 
 ```bash

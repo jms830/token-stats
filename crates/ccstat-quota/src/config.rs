@@ -535,6 +535,21 @@ timeout_secs = 9
     }
 
     #[test]
+    fn test_shipped_cliproxy_example_config_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../integrations/herdr-desktop-tokenmaxx/ccstat-cliproxy.example.toml");
+        let cfg = QuotaConfig::load(Some(&path)).unwrap();
+        assert!(cfg.cliproxy.enabled);
+        assert!(!cfg.cliproxy.import_t3_settings);
+        assert_eq!(cfg.cliproxy.hubs.len(), 1);
+        let hub = &cfg.cliproxy.hubs[0];
+        assert_eq!(hub.api_version, "auto");
+        assert!(hub.enabled);
+        assert_eq!(hub.management_key.as_deref(), Some(""));
+        assert!(hub.management_key_env.is_none());
+    }
+
+    #[test]
     fn test_parse_cliproxy_and_claude_toml() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");

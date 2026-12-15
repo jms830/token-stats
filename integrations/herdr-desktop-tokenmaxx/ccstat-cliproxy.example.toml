@@ -1,0 +1,30 @@
+# ccstat quota config for CLIProxyAPI hubs.
+#
+# Works for GUI-launched apps (Herdr Desktop) as well as terminals, because it
+# is read from a file instead of from shell environment variables.
+#
+# Install:
+#   macOS:   ~/Library/Application Support/ccstat/config.toml
+#   Linux:   ~/.config/ccstat/config.toml
+#   Windows: %APPDATA%\ccstat\config.toml
+# If you put management_key inline, restrict the file: chmod 600 <path>
+# Then run `ccstat quota --no-cache` to refresh the shared cache.
+
+[quota.cliproxy]
+enabled = true
+timeout_secs = 15
+# Also import plaintext `cliproxy` usage sources from T3 Code settings.
+# Masked (secret-store) keys are skipped.
+# import_t3_settings = true
+
+[[quota.cliproxy.hubs]]
+label = "my-hub"
+url = "https://hub.example:8317"
+api_version = "auto"            # "v0", "v8", or "auto" (tries v0, then v8)
+management_key = ""             # inline key (works from GUI apps)
+# management_key_env = "CLIPROXY_MANAGEMENT_KEY"
+#   Terminal/TUI only: GUI-launched apps on macOS do not see shell exports.
+#   Lookup order: management_key_env (if set; falls back to management_key),
+#   else management_key, else CLIPROXY_<LABEL>_KEY (label upper-cased,
+#   "-" and "." -> "_"), else CLIPROXY_MANAGEMENT_KEY.
+enabled = true
