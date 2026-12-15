@@ -174,10 +174,13 @@ pub fn compute_pacing(
 }
 
 /// Build prioritized tokenmaxx alerts from buckets in actionable states.
+///
+/// Heuristic estimate buckets ([`QuotaBucket::is_estimate`]) are skipped: a guessed
+/// limit must not trigger PUSH!/EMPTY notifications or headline insights.
 pub fn build_alerts(buckets: &[QuotaBucket], now: DateTime<Utc>) -> Vec<TokenmaxxAlert> {
     let mut alerts: Vec<TokenmaxxAlert> = buckets
         .iter()
-        .filter(|b| b.pacing.state.is_actionable())
+        .filter(|b| b.pacing.state.is_actionable() && !b.is_estimate())
         .map(|b| {
             let resets_str = b
                 .resets_in_secs
@@ -379,5 +382,24 @@ mod tests {
         assert_eq!(alerts[0].bucket_id, "b-push");
         assert_eq!(alerts[1].bucket_id, "b-throttle");
         assert_eq!(alerts[2].bucket_id, "b-upgrade");
+    }
+
+    #[test]
+    fn test_build_alerts_skips_estimate_buckets() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let mut est_exhausted = make_bucket("claude:local:5h", "claude", 100.0, 60, 300, now);
+        est_exhausted.group = Some("local-est".to_string());
+        est_exhausted.source = "claude_local_5h_block_estimate".to_string();
+        let mut est_push = make_bucket("claude:local:5h-b", "claude", 20.0, 60, 300, now);
+        est_push.source = "claude_local_5h_block_estimate".to_string();
+        let real_push = make_bucket("codex:default:5h", "codex", 20.0, 60, 300, now);
+
+        assert!(est_exhausted.is_estimate());
+        assert!(est_exhausted.pacing.state.is_actionable());
+        assert!(!real_push.is_estimate());
+
+        let alerts = build_alerts(&[est_exhausted, est_push, real_push], now);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].bucket_id, "codex:default:5h");
     }
 }

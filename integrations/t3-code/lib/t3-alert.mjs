@@ -112,8 +112,11 @@ export function signWebhookPayload(rawBody, secret) {
 
 function buildKickoffDraftPrompt(sortedAlerts) {
   const lines = sortedAlerts.slice(0, 4).map((a) => {
-    const pct = Math.round(Number(a?.remaining_pct) || 0);
-    return `- ${a.provider} (${a.account}/${a.window_label}): ${pct}% left [${a.state}] — ${a.detail || a.headline}`;
+    const raw = a?.remaining_pct;
+    const n = raw === null || raw === undefined || raw === "" ? Number.NaN : Number(raw);
+    // Unknown percentages read as n/a, never as 0% left.
+    const pct = Number.isFinite(n) ? `${Math.round(Math.max(0, Math.min(100, n)))}%` : "n/a";
+    return `- ${a.provider} (${a.account}/${a.window_label}): ${pct} left [${a.state}] — ${a.detail || a.headline}`;
   });
   return [
     "Tokenmaxx alert triggered — prioritize high-value work on surplus quota in flagship/fast mode before reset:",

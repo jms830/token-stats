@@ -176,6 +176,16 @@ pub struct QuotaBucket {
     pub pacing: PacingMetrics,
 }
 
+impl QuotaBucket {
+    /// Whether this bucket is a local heuristic estimate (e.g. the direct Claude
+    /// `claude:local:5h` block estimate) rather than a real provider quota read.
+    ///
+    /// Estimates are displayed with their pacing, but never raise tokenmaxx alerts.
+    pub fn is_estimate(&self) -> bool {
+        self.source.ends_with("_estimate") || self.group.as_deref() == Some("local-est")
+    }
+}
+
 /// Actionable tokenmaxx alert generated from a quota bucket's pacing state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenmaxxAlert {
