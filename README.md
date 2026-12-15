@@ -30,7 +30,7 @@ For each provider and window, `ccstat quota` reads how much quota is left and wh
 | **Antigravity** (Gemini + Claude/GPT pools) | `agy usage --json` | Requires the `agy` CLI |
 | **Z.ai Coding Plan** | Z.ai monitor API | Requires `ZAI_API_KEY`; secrets are redacted in all output |
 | **CLIProxyAPI** | Management API (v0 and v8) | One or more hubs; can optionally read hubs from T3 Code settings (read-only) |
-| **Claude** | OAuth usage API, or an offline estimate of the 5-hour block | The offline estimate is used by default |
+| **Claude** | Your Claude Code login's real usage (OAuth usage API: session, week, model-scoped weeks) | Token found automatically: `CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`, or the macOS Keychain item `Claude Code-credentials`. ccstat never refreshes the token. If it has expired, the last good reading is shown until its window resets; run `claude` once to refresh. Without a login, it falls back to an offline estimate (`claude/est`) of the 5-hour block, which never raises alerts. |
 
 A failing provider does not hide the others: its error is reported on its own row. Snapshots are cached (60 s by default) so status bars stay fast.
 
@@ -198,8 +198,9 @@ api_key_env = "ZAI_API_KEY"
 # management_key_env = "CLIPROXY_MANAGEMENT_KEY"
 
 [quota.claude]
-use_oauth_api = false          # true = use the Claude OAuth usage API
-fallback_local_blocks = true   # estimate the 5-hour block from local logs
+auto_oauth = true              # use the real usage API whenever a Claude Code login is found
+# use_oauth_api = true         # require the API (report an error if no token is found)
+fallback_local_blocks = true   # without a login, estimate the 5-hour block from local logs
 
 [quota.alerts]
 cooldown_secs = 1800

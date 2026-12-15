@@ -310,7 +310,14 @@ export function shortProviderLabel(bucket) {
     bucket.account !== bucket.provider
       ? `:${bucket.account}`
       : "";
-  return `${shortProv}${acct}${isEstimateBucket(bucket) ? "/est" : ""}`;
+  if (isEstimateBucket(bucket)) return `${shortProv}${acct}/est`;
+  // Model-scoped Claude windows (e.g. the Fable weekly limit) get their own tag so
+  // they don't read as a second copy of the all-models window.
+  const scope =
+    prov === "claude" && bucket?.group && bucket.group !== bucket.account
+      ? `/${String(bucket.group).split(" · ").pop()}`
+      : "";
+  return `${shortProv}${acct}${scope}`;
 }
 
 function formatProviderDisplay(bucket) {

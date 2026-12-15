@@ -219,3 +219,15 @@ test("estimate buckets are labelled /est and unknown percentages render n/a, nev
     ["claude/est 5h 80%", "zai 7d n/a"],
   );
 });
+
+test("model-scoped Claude windows are tagged so they differ from the all-models window", () => {
+  assert.equal(shortProviderLabel({ provider: "claude", account: "default", window_label: "7d" }), "claude");
+  assert.equal(
+    shortProviderLabel({ provider: "claude", account: "default", group: "fable", window_label: "7d" }),
+    "claude/fable",
+  );
+  assert.equal(
+    shortProviderLabel({ provider: "claude", account: "default", group: "local-est", source: "claude_local_5h_block_estimate" }),
+    "claude/est",
+  );
+});

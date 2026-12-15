@@ -168,6 +168,10 @@ pub struct ClaudeQuotaConfig {
     pub oauth_token: Option<String>,
     pub credentials_path: Option<PathBuf>,
     pub use_oauth_api: bool,
+    /// Use the real OAuth usage API automatically whenever a Claude Code login
+    /// token is discoverable (`CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`,
+    /// or the macOS Keychain item `Claude Code-credentials`). Default `true`.
+    pub auto_oauth: bool,
     pub fallback_local_blocks: bool,
     pub claude_data_dirs: Vec<PathBuf>,
     pub estimated_block_token_limit: u64,
@@ -183,6 +187,7 @@ impl Default for ClaudeQuotaConfig {
             oauth_token: None,
             credentials_path: None,
             use_oauth_api: false,
+            auto_oauth: true,
             fallback_local_blocks: true,
             claude_data_dirs: Vec::new(),
             estimated_block_token_limit: 5_000_000,
@@ -203,6 +208,7 @@ impl std::fmt::Debug for ClaudeQuotaConfig {
             )
             .field("credentials_path", &self.credentials_path)
             .field("use_oauth_api", &self.use_oauth_api)
+            .field("auto_oauth", &self.auto_oauth)
             .field("fallback_local_blocks", &self.fallback_local_blocks)
             .field("claude_data_dirs", &self.claude_data_dirs)
             .field(

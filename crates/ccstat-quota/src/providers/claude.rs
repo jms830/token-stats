@@ -19,9 +19,13 @@ const CLAUDE_OAUTH_SOURCE: &str = "claude_oauth_api";
 const CLAUDE_LOCAL_BLOCK_SOURCE: &str = "claude_local_5h_block_estimate";
 const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
 const CLAUDE_USER_AGENT: &str = "claude-code/2.1.0";
+const CLAUDE_OAUTH_LAST_GOOD_SOURCE: &str = "claude_oauth_api_last_good";
+/// macOS Keychain service name Claude Code stores its login under.
+pub const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
 type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+type KeychainReader = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Collects Claude usage windows from Anthropic OAuth `/api/oauth/usage` or local 5h blocks.
 #[derive(Clone)]
@@ -31,6 +35,8 @@ pub struct ClaudeQuotaProvider {
     env_lookup: EnvLookup,
     clock: Clock,
     home_dir: Option<PathBuf>,
+    keychain_reader: KeychainReader,
+    last_good_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ClaudeQuotaProvider {
@@ -59,7 +65,25 @@ impl ClaudeQuotaProvider {
             env_lookup: Arc::new(env_lookup),
             clock: Arc::new(clock),
             home_dir: dirs::home_dir(),
+            keychain_reader: Arc::new(read_macos_keychain_credentials),
+            last_good_path: None,
         }
+    }
+
+    /// Override how the Claude Code Keychain credential JSON is read (tests inject a stub).
+    pub fn with_keychain_reader<F>(mut self, reader: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.keychain_reader = Arc::new(reader);
+        self
+    }
+
+    /// Persist the last successful OAuth reading here and reuse it while the token is
+    /// unusable (expired login, network error, rate limit) until each window resets.
+    pub fn with_last_good_path(mut self, path: Option<PathBuf>) -> Self {
+        self.last_good_path = path;
+        self
     }
 
     /// Override the home directory used for auto-discovery (ideal for tests).
@@ -88,7 +112,15 @@ impl ClaudeQuotaProvider {
                 .is_some_and(|s| !s.trim().is_empty())
     }
 
-    fn resolve_oauth_token(&self) -> Result<String, ProviderQuotaError> {
+    /// Find a usable Claude OAuth access token.
+    ///
+    /// `Ok(None)` means none is configured or discoverable. `Err` means one was found
+    /// but cannot be used (e.g. an expired Claude Code login). ccstat never refreshes
+    /// tokens itself: rotating Claude Code's refresh token would break its login.
+    fn resolve_oauth_token(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>, ProviderQuotaError> {
         let provider_name = QuotaProviderKind::Claude.as_str().to_string();
         let inline_token = self
             .config
@@ -106,7 +138,7 @@ impl ClaudeQuotaProvider {
             .filter(|s| !s.is_empty())
         {
             if let Some(token) = self.lookup_non_empty_env(env_name).or(inline_token) {
-                return Ok(token);
+                return Ok(Some(token));
             }
             return Err(ProviderQuotaError {
                 provider: provider_name,
@@ -116,44 +148,46 @@ impl ClaudeQuotaProvider {
         }
 
         if let Some(token) = inline_token {
-            return Ok(token);
+            return Ok(Some(token));
         }
 
         if let Some(token) = self.lookup_non_empty_env("CLAUDE_CODE_OAUTH_TOKEN") {
-            return Ok(token);
+            return Ok(Some(token));
         }
 
-        let creds_path = self
-            .config
-            .credentials_path
-            .clone()
-            .or_else(|| dirs::home_dir().map(|h| h.join(".claude").join(".credentials.json")));
-
+        let creds_path = self.config.credentials_path.clone().or_else(|| {
+            self.home_dir
+                .as_ref()
+                .map(|h| h.join(".claude").join(".credentials.json"))
+        });
         if let Some(path) = creds_path
-            && let Some(token) = read_oauth_token_from_credentials(&path)
+            && let Ok(contents) = std::fs::read_to_string(&path)
+            && let Some(creds) = parse_claude_credentials_json(&contents)
         {
-            return Ok(token);
+            return usable_token(creds, now, "~/.claude/.credentials.json");
         }
 
-        Err(ProviderQuotaError {
-            provider: provider_name,
-            message: "Claude OAuth token not configured or found in credentials".to_string(),
-            retryable: false,
-        })
+        if let Some(raw) = (self.keychain_reader)()
+            && let Some(creds) = parse_claude_credentials_json(&raw)
+        {
+            return usable_token(creds, now, "the macOS Keychain");
+        }
+
+        Ok(None)
     }
 
     async fn fetch_oauth_direct(
         &self,
         now: DateTime<Utc>,
+        token: &str,
     ) -> Result<Vec<RawQuotaBucket>, ProviderQuotaError> {
         let provider_name = QuotaProviderKind::Claude.as_str().to_string();
-        let token = self.resolve_oauth_token()?;
         let timeout = StdDuration::from_secs(self.config.timeout_secs.max(1));
 
         let response = self
             .client
             .get(self.config.oauth_usage_url.trim())
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("anthropic-beta", CLAUDE_BETA_HEADER)
             .header(reqwest::header::USER_AGENT, CLAUDE_USER_AGENT)
             .header(reqwest::header::ACCEPT, "application/json")
@@ -164,7 +198,7 @@ impl ClaudeQuotaProvider {
                 provider: provider_name.clone(),
                 message: format!(
                     "Claude OAuth usage request failed: {}",
-                    redact_secrets(&err.to_string(), &[&token])
+                    redact_secrets(&err.to_string(), &[token])
                 ),
                 retryable: true,
             })?;
@@ -174,13 +208,13 @@ impl ClaudeQuotaProvider {
             provider: provider_name.clone(),
             message: format!(
                 "Failed to read Claude OAuth usage response: {}",
-                redact_secrets(&err.to_string(), &[&token])
+                redact_secrets(&err.to_string(), &[token])
             ),
             retryable: true,
         })?;
 
         if !status.is_success() {
-            let snippet = redact_secrets(&body, &[&token]);
+            let snippet = redact_secrets(&body, &[token]);
             let retryable =
                 status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             let message = if snippet.is_empty() {
@@ -203,8 +237,47 @@ impl ClaudeQuotaProvider {
             None,
             CLAUDE_OAUTH_SOURCE,
             now,
-            Some(&token),
+            Some(token),
         )
+    }
+
+    fn write_last_good(&self, buckets: &[RawQuotaBucket]) {
+        let Some(path) = self.last_good_path.as_ref() else {
+            return;
+        };
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let body = serde_json::to_vec(buckets).map_err(std::io::Error::other)?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, body)?;
+            std::fs::rename(&tmp, path)
+        })();
+        if let Err(err) = result {
+            tracing::debug!("Failed to persist last good Claude OAuth reading: {err}");
+        }
+    }
+
+    /// Last successful OAuth reading whose windows have not reset yet.
+    fn read_last_good(&self, now: DateTime<Utc>) -> Vec<RawQuotaBucket> {
+        let Some(path) = self.last_good_path.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let Ok(buckets) = serde_json::from_str::<Vec<RawQuotaBucket>>(&contents) else {
+            return Vec::new();
+        };
+        buckets
+            .into_iter()
+            .filter(|b| b.resets_at.is_some_and(|r| r > now))
+            .map(|mut b| {
+                b.source = CLAUDE_OAUTH_LAST_GOOD_SOURCE.to_string();
+                b
+            })
+            .collect()
     }
 
     fn resolve_claude_dirs(&self) -> (Vec<PathBuf>, bool) {
@@ -274,14 +347,49 @@ impl QuotaProvider for ClaudeQuotaProvider {
         let now = (self.clock)();
         let mut outcome = ProviderFetchOutcome::default();
 
-        if self.should_attempt_oauth() {
-            match self.fetch_oauth_direct(now).await {
-                Ok(buckets) => {
-                    outcome.buckets = buckets;
+        let explicit = self.should_attempt_oauth();
+        if explicit || self.config.auto_oauth {
+            // Token discovery may shell out to `security` on macOS; keep it off the runtime.
+            let this = self.clone();
+            let resolved = tokio::task::spawn_blocking(move || this.resolve_oauth_token(now))
+                .await
+                .unwrap_or_else(|err| {
+                    Err(ProviderQuotaError {
+                        provider: QuotaProviderKind::Claude.as_str().to_string(),
+                        message: format!("Claude OAuth token discovery task failed: {err}"),
+                        retryable: true,
+                    })
+                });
+
+            match resolved {
+                Ok(Some(token)) => match self.fetch_oauth_direct(now, &token).await {
+                    Ok(buckets) if !buckets.is_empty() => {
+                        self.write_last_good(&buckets);
+                        outcome.buckets = buckets;
+                        return outcome;
+                    }
+                    Ok(_) => outcome.errors.push(ProviderQuotaError {
+                        provider: QuotaProviderKind::Claude.as_str().to_string(),
+                        message: "Claude OAuth usage API returned no usage windows".to_string(),
+                        retryable: true,
+                    }),
+                    Err(err) => outcome.errors.push(err),
+                },
+                Ok(None) if explicit => outcome.errors.push(ProviderQuotaError {
+                    provider: QuotaProviderKind::Claude.as_str().to_string(),
+                    message: "Claude OAuth token not configured or found in credentials"
+                        .to_string(),
+                    retryable: false,
+                }),
+                Ok(None) => {}
+                Err(err) => outcome.errors.push(err),
+            }
+
+            if !outcome.errors.is_empty() {
+                let last_good = self.read_last_good(now);
+                if !last_good.is_empty() {
+                    outcome.buckets = last_good;
                     return outcome;
-                }
-                Err(err) => {
-                    outcome.errors.push(err);
                 }
             }
         }
@@ -375,18 +483,100 @@ struct CredentialsRoot {
 struct CredentialsTokenBlock {
     #[serde(default, alias = "access_token")]
     access_token: Option<String>,
+    #[serde(default, alias = "expires_at")]
+    expires_at: Option<i64>,
 }
 
-fn read_oauth_token_from_credentials(path: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    let parsed: CredentialsRoot = serde_json::from_str(&contents).ok()?;
-    parsed
-        .claude_ai_oauth
-        .and_then(|b| b.access_token)
-        .or_else(|| parsed.oauth.and_then(|b| b.access_token))
-        .or(parsed.access_token)
+/// Access token (and expiry, epoch milliseconds) from a Claude Code credentials JSON
+/// document, as stored in `~/.claude/.credentials.json` or the macOS Keychain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeCredentials {
+    pub access_token: String,
+    pub expires_at_ms: Option<i64>,
+}
+
+/// Parse a Claude Code credentials JSON document. Returns `None` without a token.
+pub fn parse_claude_credentials_json(contents: &str) -> Option<ClaudeCredentials> {
+    let parsed: CredentialsRoot = serde_json::from_str(contents.trim()).ok()?;
+    let (token, expires_at_ms) = match (parsed.claude_ai_oauth, parsed.oauth) {
+        (Some(block), _) if block.access_token.is_some() => (block.access_token, block.expires_at),
+        (_, Some(block)) if block.access_token.is_some() => (block.access_token, block.expires_at),
+        _ => (parsed.access_token, None),
+    };
+    let access_token = token
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())?;
+    Some(ClaudeCredentials {
+        access_token,
+        expires_at_ms,
+    })
+}
+
+fn usable_token(
+    creds: ClaudeCredentials,
+    now: DateTime<Utc>,
+    origin: &str,
+) -> Result<Option<String>, ProviderQuotaError> {
+    if let Some(expires_ms) = creds.expires_at_ms
+        && expires_ms <= now.timestamp_millis()
+    {
+        let when = Utc
+            .timestamp_millis_opt(expires_ms)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_else(|| "an earlier time".to_string());
+        return Err(ProviderQuotaError {
+            provider: QuotaProviderKind::Claude.as_str().to_string(),
+            message: format!(
+                "Claude Code login token from {origin} expired at {when}; run `claude` once to refresh it"
+            ),
+            retryable: false,
+        });
+    }
+    Ok(Some(creds.access_token))
+}
+
+/// Read Claude Code's credential JSON from the macOS Keychain via `/usr/bin/security`.
+///
+/// Bounded to 5 seconds so a GUI-launched caller (Herdr Desktop) can never hang on it.
+/// Always `None` on other platforms.
+pub fn read_macos_keychain_credentials() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+
+        let child = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        let output = match rx.recv_timeout(StdDuration::from_secs(5)) {
+            Ok(Ok(output)) => output,
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                // e.g. a Keychain access dialog nobody answers: give up without hanging.
+                let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
+                return None;
+            }
+        };
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 #[derive(Deserialize)]
@@ -401,6 +591,149 @@ struct ClaudeOAuthUsageResponse {
     seven_day_opus: Option<ClaudeWindowUsage>,
     #[serde(default)]
     extra_usage: Option<ClaudeExtraUsage>,
+    /// Newer per-limit list (`session`, `weekly_all`, `weekly_scoped`, ...) with
+    /// `percent_precise`; preferred over the legacy fixed fields when present.
+    #[serde(default)]
+    limits: Option<Vec<ClaudeLimit>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeLimit {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    percent: Option<f64>,
+    #[serde(default)]
+    percent_precise: Option<f64>,
+    #[serde(default)]
+    resets_at: Option<String>,
+    #[serde(default)]
+    scope: Option<ClaudeLimitScope>,
+    #[serde(default)]
+    scope_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeLimitScope {
+    #[serde(default)]
+    model: Option<ClaudeLimitModel>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeLimitModel {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// One normalized usage window before it becomes a [`RawQuotaBucket`].
+struct ClaudeWindowSpec {
+    id_suffix: String,
+    window_label: &'static str,
+    window_minutes: Option<u64>,
+    model_tag: Option<String>,
+    used_pct: Option<f64>,
+    resets_at: Option<String>,
+    attach_extra: bool,
+}
+
+fn slug_tag(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+fn specs_from_limits(limits: Vec<ClaudeLimit>) -> Vec<ClaudeWindowSpec> {
+    let mut specs: Vec<ClaudeWindowSpec> = Vec::new();
+    for limit in limits {
+        let kind = limit
+            .kind
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let group = limit
+            .group
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let used_pct = limit.percent_precise.or(limit.percent);
+        let scope_tag = limit
+            .scope_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(slug_tag)
+            .or_else(|| {
+                limit.scope.and_then(|scope| scope.model).and_then(|model| {
+                    model
+                        .display_name
+                        .or(model.id)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| slug_tag(&s))
+                })
+            });
+
+        let spec = match (kind.as_str(), group.as_str()) {
+            ("session", _) => ClaudeWindowSpec {
+                id_suffix: "5h".to_string(),
+                window_label: "5h",
+                window_minutes: Some(300),
+                model_tag: None,
+                used_pct,
+                resets_at: limit.resets_at,
+                attach_extra: true,
+            },
+            ("weekly_all", _) => ClaudeWindowSpec {
+                id_suffix: "7d".to_string(),
+                window_label: "7d",
+                window_minutes: Some(10_080),
+                model_tag: None,
+                used_pct,
+                resets_at: limit.resets_at,
+                attach_extra: true,
+            },
+            (other, "weekly") => {
+                let tag = scope_tag.unwrap_or_else(|| slug_tag(other));
+                ClaudeWindowSpec {
+                    id_suffix: format!("7d-{tag}"),
+                    window_label: "7d",
+                    window_minutes: Some(10_080),
+                    model_tag: Some(tag),
+                    used_pct,
+                    resets_at: limit.resets_at,
+                    attach_extra: false,
+                }
+            }
+            (other, "session") => {
+                let tag = scope_tag.unwrap_or_else(|| slug_tag(other));
+                ClaudeWindowSpec {
+                    id_suffix: format!("5h-{tag}"),
+                    window_label: "5h",
+                    window_minutes: Some(300),
+                    model_tag: Some(tag),
+                    used_pct,
+                    resets_at: limit.resets_at,
+                    attach_extra: false,
+                }
+            }
+            _ => continue,
+        };
+        if !specs
+            .iter()
+            .any(|existing| existing.id_suffix == spec.id_suffix)
+        {
+            specs.push(spec);
+        }
+    }
+    specs
 }
 
 #[derive(Deserialize)]
@@ -474,42 +807,65 @@ pub fn parse_claude_oauth_usage_json(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let specs = [
-        ("5h", "5h", Some(300u64), None, parsed.five_hour, true),
-        ("7d", "7d", Some(10_080u64), None, parsed.seven_day, true),
-        (
-            "7d-sonnet",
-            "7d",
-            Some(10_080u64),
-            Some("sonnet"),
-            parsed.seven_day_sonnet,
-            false,
-        ),
-        (
-            "7d-opus",
-            "7d",
-            Some(10_080u64),
-            Some("opus"),
-            parsed.seven_day_opus,
-            false,
-        ),
-    ];
+    let limit_specs = parsed.limits.map(specs_from_limits).unwrap_or_default();
+    let specs = if !limit_specs.is_empty() {
+        limit_specs
+    } else {
+        let legacy = [
+            ("5h", "5h", 300u64, None, parsed.five_hour, true),
+            ("7d", "7d", 10_080u64, None, parsed.seven_day, true),
+            (
+                "7d-sonnet",
+                "7d",
+                10_080u64,
+                Some("sonnet"),
+                parsed.seven_day_sonnet,
+                false,
+            ),
+            (
+                "7d-opus",
+                "7d",
+                10_080u64,
+                Some("opus"),
+                parsed.seven_day_opus,
+                false,
+            ),
+        ];
+        legacy
+            .into_iter()
+            .filter_map(|(suffix, label, minutes, tag, win, extra)| {
+                win.map(|w| ClaudeWindowSpec {
+                    id_suffix: suffix.to_string(),
+                    window_label: label,
+                    window_minutes: Some(minutes),
+                    model_tag: tag.map(str::to_string),
+                    used_pct: w.utilization,
+                    resets_at: w.resets_at,
+                    attach_extra: extra,
+                })
+            })
+            .collect()
+    };
 
     let mut buckets = Vec::new();
-    for (id_suffix, window_label, window_minutes, model_tag, maybe_win, attach_extra) in specs {
-        let Some(win) = maybe_win else {
+    for spec in specs {
+        // An unknown utilization is skipped rather than reported as 0% used.
+        let Some(used_pct) = spec.used_pct.filter(|v| v.is_finite()) else {
             continue;
         };
-        let used_pct = win
-            .utilization
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
-        let resets_at = win
+        let used_pct = used_pct.clamp(0.0, 100.0);
+        let resets_at = spec
             .resets_at
             .as_deref()
             .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
             .map(|dt| dt.with_timezone(&Utc));
+        let model_tag = spec.model_tag.as_deref();
+        let (id_suffix, window_label, window_minutes, attach_extra) = (
+            spec.id_suffix.as_str(),
+            spec.window_label,
+            spec.window_minutes,
+            spec.attach_extra,
+        );
 
         let bucket_group = match (base_group.as_deref(), model_tag) {
             (Some(g), Some(tag)) => Some(format!("{g} · {tag}")),
@@ -931,6 +1287,7 @@ mod tests {
             enabled: true,
             use_oauth_api: false,
             fallback_local_blocks: true,
+            auto_oauth: false,
             claude_data_dirs: Vec::new(),
             estimated_block_token_limit: 5_000_000,
             ..Default::default()
@@ -1068,6 +1425,257 @@ mod tests {
         assert!(outcome.errors.is_empty());
     }
 
+    const REAL_SHAPE_USAGE: &str = r#"{
+      "five_hour": {"utilization": 20.0, "resets_at": "2026-12-15T19:40:00.100242+00:00"},
+      "seven_day": {"utilization": 34.0, "resets_at": "2026-12-16T09:00:00.100259+00:00"},
+      "seven_day_opus": null,
+      "seven_day_sonnet": null,
+      "extra_usage": null,
+      "limits": [
+        {"kind": "session", "group": "session", "percent": 20, "percent_precise": 19.2,
+         "resets_at": "2026-12-15T19:40:00.100242+00:00", "scope": null, "is_active": false},
+        {"kind": "weekly_all", "group": "weekly", "percent": 34, "percent_precise": 33.7,
+         "resets_at": "2026-12-16T09:00:00.100259+00:00", "scope": null, "is_active": true},
+        {"kind": "weekly_scoped", "group": "weekly", "percent": 5, "percent_precise": 4.3,
+         "resets_at": "2026-12-16T09:00:00.100410+00:00",
+         "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null},
+         "scope_key": "fable"},
+        {"kind": "mystery", "group": "other", "percent": 50}
+      ]
+    }"#;
+
+    #[test]
+    fn test_parse_limits_array_preferred_with_precise_percent_and_scoped_weekly() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 17, 20, 0).unwrap();
+        let buckets = parse_claude_oauth_usage_json(
+            REAL_SHAPE_USAGE,
+            "claude",
+            "default",
+            None,
+            None,
+            CLAUDE_OAUTH_SOURCE,
+            now,
+            None,
+        )
+        .unwrap();
+        let ids: Vec<&str> = buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude:default:5h",
+                "claude:default:7d",
+                "claude:default:7d-fable"
+            ]
+        );
+        assert!((buckets[0].used_pct - 19.2).abs() < 1e-9);
+        assert_eq!(
+            buckets[0].resets_at,
+            Some(
+                Utc.with_ymd_and_hms(2026, 12, 15, 19, 40, 0).unwrap()
+                    + Duration::microseconds(100_242)
+            )
+        );
+        assert!((buckets[1].used_pct - 33.7).abs() < 1e-9);
+        assert_eq!(buckets[1].window_minutes, Some(10_080));
+        assert_eq!(buckets[2].group.as_deref(), Some("fable"));
+        assert!((buckets[2].used_pct - 4.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_parse_skips_windows_with_unknown_utilization() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 17, 20, 0).unwrap();
+        let body = r#"{"five_hour": {"utilization": null, "resets_at": null},
+                       "seven_day": {"utilization": 12.5, "resets_at": "2026-12-16T09:00:00Z"}}"#;
+        let buckets =
+            parse_claude_oauth_usage_json(body, "claude", "default", None, None, "t", now, None)
+                .unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].id, "claude:default:7d");
+    }
+
+    #[test]
+    fn test_parse_claude_credentials_json_reads_token_and_expiry() {
+        let creds = parse_claude_credentials_json(
+            r#"{"claudeAiOauth":{"accessToken":" tok-1 ","refreshToken":"r","expiresAt":1797000000000},
+                "mcpOAuth":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(creds.access_token, "tok-1");
+        assert_eq!(creds.expires_at_ms, Some(1_797_000_000_000));
+        assert!(parse_claude_credentials_json(r#"{"claudeAiOauth":{}}"#).is_none());
+        assert!(parse_claude_credentials_json("not json").is_none());
+    }
+
+    fn keychain_json(token: &str, expires_at: DateTime<Utc>) -> String {
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"{token}","refreshToken":"never-used","expiresAt":{}}}}}"#,
+            expires_at.timestamp_millis()
+        )
+    }
+
+    fn oauth_auto_cfg(url: String, data_dir: &Path) -> ClaudeQuotaConfig {
+        ClaudeQuotaConfig {
+            enabled: true,
+            oauth_usage_url: url,
+            use_oauth_api: false,
+            auto_oauth: true,
+            fallback_local_blocks: true,
+            claude_data_dirs: vec![data_dir.to_path_buf()],
+            estimated_block_token_limit: 5_000_000,
+            timeout_secs: 5,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auto_oauth_uses_keychain_token_and_real_usage_over_estimate() {
+        // Regression: Herdr showed the local estimate instead of the logged-in account's usage.
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 17, 20, 0).unwrap();
+        let (url, handle) = spawn_mock_http_server("200 OK", REAL_SHAPE_USAGE.to_string()).await;
+        let home = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        write_usage_log(
+            data.path(),
+            "d.jsonl",
+            "d1",
+            "2026-12-15T17:00:00Z",
+            600_000,
+            0,
+        );
+        let last_good = home
+            .path()
+            .join("cache")
+            .join("claude-oauth-last-good.json");
+        let token = "sk-ant-oat01-keychaintoken";
+        let kc = keychain_json(token, now + Duration::hours(1));
+
+        let provider = ClaudeQuotaProvider::with_env_and_clock(
+            oauth_auto_cfg(url, data.path()),
+            |_| None,
+            move || now,
+        )
+        .with_home_dir(Some(home.path().to_path_buf()))
+        .with_keychain_reader(move || Some(kc.clone()))
+        .with_last_good_path(Some(last_good.clone()));
+
+        let outcome = provider.fetch_with_errors().await;
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let ids: Vec<&str> = outcome.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude:default:5h",
+                "claude:default:7d",
+                "claude:default:7d-fable"
+            ]
+        );
+        assert!(
+            outcome
+                .buckets
+                .iter()
+                .all(|b| b.source == CLAUDE_OAUTH_SOURCE)
+        );
+        assert!((outcome.buckets[0].used_pct - 19.2).abs() < 1e-9);
+        assert!(last_good.exists());
+
+        let req = handle.await.unwrap();
+        assert!(
+            req.to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {token}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_expired_keychain_token_reports_error_and_reuses_last_good_reading() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 18, 0, 0).unwrap();
+        let home = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        write_usage_log(
+            data.path(),
+            "d.jsonl",
+            "d1",
+            "2026-12-15T17:00:00Z",
+            600_000,
+            0,
+        );
+        let last_good = home.path().join("claude-oauth-last-good.json");
+        let saved = parse_claude_oauth_usage_json(
+            REAL_SHAPE_USAGE,
+            "claude",
+            "default",
+            None,
+            None,
+            CLAUDE_OAUTH_SOURCE,
+            now - Duration::minutes(40),
+            None,
+        )
+        .unwrap();
+        std::fs::write(&last_good, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        let kc = keychain_json("sk-ant-oat01-expired", now - Duration::minutes(5));
+        let provider = ClaudeQuotaProvider::with_env_and_clock(
+            // The URL is never contacted: an expired token is rejected before any request.
+            oauth_auto_cfg(
+                "http://127.0.0.1:9/api/oauth/usage".to_string(),
+                data.path(),
+            ),
+            |_| None,
+            move || now,
+        )
+        .with_home_dir(Some(home.path().to_path_buf()))
+        .with_keychain_reader(move || Some(kc.clone()))
+        .with_last_good_path(Some(last_good));
+
+        let outcome = provider.fetch_with_errors().await;
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(outcome.errors[0].message.contains("expired"));
+        assert!(outcome.errors[0].message.contains("run `claude`"));
+        assert!(!outcome.errors[0].message.contains("sk-ant"));
+        assert_eq!(outcome.buckets.len(), 3);
+        assert!(
+            outcome
+                .buckets
+                .iter()
+                .all(|b| b.source == CLAUDE_OAUTH_LAST_GOOD_SOURCE)
+        );
+        assert!((outcome.buckets[0].used_pct - 19.2).abs() < 1e-9);
+
+        // After every saved window has reset, fall back to the local estimate.
+        let later = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        assert!(provider.read_last_good(later).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_auto_oauth_without_any_token_uses_estimate_silently() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 11, 0, 0).unwrap();
+        let home = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        write_usage_log(
+            data.path(),
+            "d.jsonl",
+            "d1",
+            "2026-12-11T10:10:00Z",
+            600_000,
+            400_000,
+        );
+
+        let provider = ClaudeQuotaProvider::with_env_and_clock(
+            oauth_auto_cfg(
+                "http://127.0.0.1:9/api/oauth/usage".to_string(),
+                data.path(),
+            ),
+            |_| None,
+            move || now,
+        )
+        .with_home_dir(Some(home.path().to_path_buf()))
+        .with_keychain_reader(|| None);
+
+        let outcome = provider.fetch_with_errors().await;
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.buckets.len(), 1);
+        assert_eq!(outcome.buckets[0].source, CLAUDE_LOCAL_BLOCK_SOURCE);
+    }
+
     #[tokio::test]
     async fn test_local_5h_block_fallback_offline_active_and_expired() {
         let dir = TempDir::new().unwrap();
@@ -1084,6 +1692,7 @@ mod tests {
             enabled: true,
             use_oauth_api: false,
             fallback_local_blocks: true,
+            auto_oauth: false,
             claude_data_dirs: vec![dir.path().to_path_buf()],
             estimated_block_token_limit: 5_000_000,
             ..Default::default()

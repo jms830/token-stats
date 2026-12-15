@@ -653,3 +653,21 @@ test("estimate buckets are labelled /est and unknown percentages render n/a, nev
   );
   assert.match(alertNote.title, /claude\/est 5h \(0% left\)/);
 });
+
+test("statusline tags model-scoped Claude windows", () => {
+  const nowMs = Date.parse("2026-12-15T17:20:00Z");
+  const snap = {
+    schema_version: 1,
+    generated_at: "2026-12-15T17:20:00Z",
+    stale_after_secs: 60,
+    buckets: [
+      { id: "claude:default:7d", provider: "claude", account: "default", window_label: "7d", remaining_pct: 66, pacing: { state: "on_track" } },
+      { id: "claude:default:7d-fable", provider: "claude", account: "default", group: "fable", window_label: "7d", remaining_pct: 95.7, pacing: { state: "on_track" } },
+    ],
+    alerts: [],
+    provider_errors: [],
+  };
+  const line = formatCompactSnapshotStatusline(snap, { nowMs, maxLen: 78 });
+  assert.match(line, /claude\/fable 7d 96%/);
+  assert.match(line, /claude 7d 66%/);
+});

@@ -69,7 +69,7 @@ Keep provider credentials in **ccstat's config file**, which reads the same way 
 
 [`ccstat-cliproxy.example.toml`](./ccstat-cliproxy.example.toml) shows the `[quota.cliproxy]` and `[[quota.cliproxy.hubs]]` keys. If you put `management_key` inline, `chmod 600` the file. Then run `ccstat quota --no-cache` once. The mod reads the refreshed cache (`quota-snapshot.json`) within one refresh tick and shows `cpa:<account>` rows.
 
-The `claude/est` row is a **local estimate** of the direct Claude plan's 5-hour block, built from `~/.claude` logs. Sessions sent through CLIProxyAPI (`~/.t3/claude-cliproxyapi`) are excluded because the hub bills them, and they appear as `cpa:<account>` rows instead. Estimate rows never raise alerts. A percentage ccstat cannot determine is shown as `n/a`, never as 0%.
+Claude rows (`claude 5h`, `claude 7d`, `claude/fable 7d`, ...) are your Claude Code login's **real usage**, read with the login token ccstat finds in the macOS Keychain (`Claude Code-credentials`) or `~/.claude/.credentials.json`. The `security` lookup works from a GUI launch too. If the login token has expired, the mod keeps showing the last good reading until its window resets; run `claude` once to refresh. Only when no login is found does a `claude/est` row appear: a **local estimate** of the direct Claude plan's 5-hour block, built from `~/.claude` logs. Sessions sent through CLIProxyAPI (`~/.t3/claude-cliproxyapi`) are excluded because the hub bills them, and they appear as `cpa:<account>` rows instead. Estimate rows never raise alerts. A percentage ccstat cannot determine is shown as `n/a`, never as 0%.
 
 ## Trigger Refresh / Alert Externally
 
