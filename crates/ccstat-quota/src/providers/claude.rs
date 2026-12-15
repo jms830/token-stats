@@ -791,6 +791,8 @@ pub fn parse_claude_oauth_usage_json(
             && let (Some(limit), Some(used)) = (extra.monthly_limit, extra.used_credits)
             && limit.is_finite()
             && used.is_finite()
+            // A 0 cap means no extra-usage budget is set, not "0.00 credits remaining".
+            && limit > 0.0
         {
             Some((limit - used).max(0.0))
         } else {
@@ -1477,6 +1479,25 @@ mod tests {
         );
         assert!((buckets[1].used_pct - 33.7).abs() < 1e-9);
         assert_eq!(buckets[1].window_minutes, Some(10_080));
+        assert!(buckets.iter().all(|b| b.credits_balance.is_none()));
+
+        // Extra usage enabled with a 0 cap (as on Team plans without a budget) is not a balance.
+        let zero_cap = REAL_SHAPE_USAGE.replace(
+            r#""extra_usage": null"#,
+            r#""extra_usage": {"is_enabled": true, "monthly_limit": 0, "used_credits": 0.0}"#,
+        );
+        let zero_cap_buckets = parse_claude_oauth_usage_json(
+            &zero_cap,
+            "claude",
+            "default",
+            None,
+            None,
+            CLAUDE_OAUTH_SOURCE,
+            now,
+            None,
+        )
+        .unwrap();
+        assert!(zero_cap_buckets.iter().all(|b| b.credits_balance.is_none()));
         assert_eq!(buckets[2].group.as_deref(), Some("fable"));
         assert!((buckets[2].used_pct - 4.3).abs() < 1e-9);
     }
