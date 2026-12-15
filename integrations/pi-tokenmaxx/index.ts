@@ -1,19 +1,24 @@
 import {
   buildToolResponse,
   type CommandRunner,
+  fetchKickoffPrompt,
+  fetchPromptTemplate,
   fetchQuotaJson,
   fetchQuotaStatusline,
   formatAlertsReport,
   formatQuotaReport,
   normalizeProviderFilter,
+  parsePromptCommandArgs,
   parseQuotaCommandArgs,
   type PiExtensionAPI,
   type PiExtensionContext,
   type QuotaAlertsResponse,
   type QuotaProviderFilter,
   type QuotaSnapshot,
+  resetPromptTemplate,
   resolveCcstatBin,
   runBoundedCommand,
+  savePromptTemplate,
 } from "./lib/quota.ts";
 
 export const STATUS_KEY = "tokenmaxx-quota";
@@ -36,6 +41,26 @@ const COMPLETION_OPTIONS = [
     value: "claude",
     label: "claude",
     description: "Direct Claude OAuth / 5h block estimate",
+  },
+  {
+    value: "prompt",
+    label: "prompt",
+    description: "Put the tokenmaxx kickoff prompt in the input box",
+  },
+  {
+    value: "prompt edit",
+    label: "prompt edit",
+    description: "Edit the tokenmaxx kickoff prompt template",
+  },
+  {
+    value: "prompt reset",
+    label: "prompt reset",
+    description: "Restore the default kickoff prompt template",
+  },
+  {
+    value: "prompt path",
+    label: "prompt path",
+    description: "Show where the kickoff prompt template is saved",
   },
   { value: "--fresh", label: "--fresh", description: "Bypass snapshot cache" },
   {
@@ -146,9 +171,113 @@ export function createPiTokenmaxxExtension(
       }
     });
 
+    const ccstatOpts = { ccstatBin, timeoutMs: commandTimeoutMs, env };
+
+    const handlePromptCommand = async (
+      action: ReturnType<typeof parsePromptCommandArgs>,
+      ctx: PiExtensionContext,
+    ): Promise<void> => {
+      if (action === "invalid" || action === null) {
+        ctx.ui.notify("Usage: /quota prompt [edit|reset|path]", "warning");
+        return;
+      }
+
+      if (action === "render") {
+        const res = await fetchKickoffPrompt(runner, ccstatOpts);
+        if (!res.ok) {
+          ctx.ui.notify(`${res.error}\n${res.hint}`, "error");
+          return;
+        }
+        if (typeof ctx.ui.setEditorText === "function") {
+          ctx.ui.setEditorText(res.data);
+          ctx.ui.notify(
+            "Tokenmaxx kickoff prompt is in the input box. Edit the template with /quota prompt edit.",
+            "info",
+          );
+        } else {
+          ctx.ui.notify(res.data, "info");
+        }
+        return;
+      }
+
+      const info = await fetchPromptTemplate(runner, ccstatOpts);
+      if (!info.ok) {
+        ctx.ui.notify(`${info.error}\n${info.hint}`, "error");
+        return;
+      }
+
+      if (action === "path") {
+        ctx.ui.notify(
+          `${info.data.template_path}${info.data.custom ? "" : " (not created yet; the default applies)"}`,
+          "info",
+        );
+        return;
+      }
+
+      if (action === "reset") {
+        if (!info.data.custom) {
+          ctx.ui.notify("The default kickoff prompt already applies.", "info");
+          return;
+        }
+        if (
+          typeof ctx.ui.confirm === "function" &&
+          !(await ctx.ui.confirm(
+            "Reset tokenmaxx prompt?",
+            `Delete ${info.data.template_path} and use the default template again?`,
+          ))
+        ) {
+          return;
+        }
+        const res = await resetPromptTemplate(runner, ccstatOpts);
+        ctx.ui.notify(
+          res.ok ? "Kickoff prompt reset to the default." : `${res.error}\n${res.hint}`,
+          res.ok ? "info" : "error",
+        );
+        return;
+      }
+
+      // edit
+      if (typeof ctx.ui.editor !== "function") {
+        ctx.ui.notify(
+          `This Pi build has no editor dialog. Edit ${info.data.template_path} directly, or run \`ccstat quota prompt edit\`.`,
+          "warning",
+        );
+        return;
+      }
+      const edited = await ctx.ui.editor(
+        "Tokenmaxx kickoff prompt ({{targets}} = windows to spend; empty = default)",
+        info.data.template,
+      );
+      if (edited === undefined) {
+        ctx.ui.notify("Kickoff prompt unchanged.", "info");
+        return;
+      }
+      if (edited.trim() === info.data.template.trim()) {
+        ctx.ui.notify("Kickoff prompt unchanged.", "info");
+        return;
+      }
+      const res =
+        edited.trim() === ""
+          ? await resetPromptTemplate(runner, ccstatOpts)
+          : await savePromptTemplate(runner, edited, ccstatOpts);
+      if (!res.ok) {
+        ctx.ui.notify(`${res.error}\n${res.hint}`, "error");
+        return;
+      }
+      const hasTargets = edited.includes("{{targets}}");
+      ctx.ui.notify(
+        edited.trim() === ""
+          ? "Kickoff prompt reset to the default."
+          : hasTargets
+            ? "Kickoff prompt saved. Herdr and other tokenmaxx integrations use it too."
+            : "Kickoff prompt saved. It has no {{targets}}, so it won't list quota windows.",
+        hasTargets || edited.trim() === "" ? "info" : "warning",
+      );
+    };
+
     pi.registerCommand("quota", {
       description:
-        "Inspect live AI quota headroom, reset countdowns, and tokenmaxx recommendations",
+        "Inspect live AI quota headroom and tokenmaxx recommendations; /quota prompt [edit] for the kickoff prompt",
       getArgumentCompletions: (prefix: string) => {
         const lower = prefix.trim().toLowerCase();
         return COMPLETION_OPTIONS.filter((opt) =>
@@ -156,11 +285,17 @@ export function createPiTokenmaxxExtension(
         );
       },
       handler: async (rawArgs, ctx) => {
+        const promptAction = parsePromptCommandArgs(rawArgs ?? "");
+        if (promptAction !== null) {
+          await handlePromptCommand(promptAction, ctx);
+          return;
+        }
         const parsed = parseQuotaCommandArgs(rawArgs ?? "");
         if (parsed.unknownTokens.length > 0) {
           ctx.ui.notify(
             `Unknown /quota argument(s): ${parsed.unknownTokens.join(", ")}\n` +
-              "Usage: /quota [all|codex|antigravity|zai|cliproxy|claude] [--fresh] [--alerts]",
+              "Usage: /quota [all|codex|antigravity|zai|cliproxy|claude] [--fresh] [--alerts]\n" +
+              "       /quota prompt [edit|reset|path]",
             "warning",
           );
           return;
