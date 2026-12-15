@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 /// Raw un-paced quota window returned by an individual [`QuotaProvider`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RawQuotaBucket {
     pub id: String,
     pub provider: String,

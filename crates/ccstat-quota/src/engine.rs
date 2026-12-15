@@ -45,7 +45,13 @@ impl QuotaEngine {
             )));
         }
         if config.claude.enabled {
-            providers.push(Box::new(ClaudeQuotaProvider::new(config.claude.clone())));
+            let last_good = config
+                .resolved_cache_path()
+                .with_file_name("claude-oauth-last-good.json");
+            providers.push(Box::new(
+                ClaudeQuotaProvider::new(config.claude.clone())
+                    .with_last_good_path(Some(last_good)),
+            ));
         }
         Self::with_providers(config, providers)
     }

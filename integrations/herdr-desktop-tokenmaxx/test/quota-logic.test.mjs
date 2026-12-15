@@ -9,8 +9,11 @@ import {
   classifySummary,
   evaluateDesktopAlerts,
   formatCountdown,
+  formatPctText,
   formatSidebarPills,
+  isEstimateBucket,
   parseQuotaSnapshot,
+  shortProviderLabel,
   stateColorKey,
 } from "../quota-logic.js";
 
@@ -161,4 +164,70 @@ test("evaluateDesktopAlerts handles cooldown, escalation, reset rollover, and do
   };
   const rRolled = evaluateDesktopAlerts(rolledSnap, r1.nextState, { nowMs: t0 + 120_000 });
   assert.equal(rRolled.newAlerts.length, 1);
+});
+
+test("estimate buckets are labelled /est and unknown percentages render n/a, never 0%", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const raw = {
+    schema_version: 1,
+    generated_at: "2026-12-11T08:00:00Z",
+    stale_after_secs: 60,
+    buckets: [
+      {
+        id: "claude:local:5h",
+        provider: "claude",
+        account: "default",
+        group: "local-est",
+        window_label: "5h",
+        remaining_pct: 80,
+        used_pct: 20,
+        plan_type: "est",
+        source: "claude_local_5h_block_estimate",
+        pacing: { state: "on_track" },
+      },
+      {
+        id: "zai:default:7d",
+        provider: "zai",
+        account: "default",
+        window_label: "7d",
+        remaining_pct: null,
+        used_pct: null,
+        pacing: { state: "on_track" },
+      },
+    ],
+    alerts: [],
+    provider_errors: [],
+  };
+
+  const snap = parseQuotaSnapshot(raw, nowMs);
+  const est = snap.buckets.find((b) => b.id === "claude:local:5h");
+  const unknown = snap.buckets.find((b) => b.id === "zai:default:7d");
+  assert.equal(est.is_estimate, true);
+  assert.equal(shortProviderLabel(est), "claude/est");
+  assert.equal(isEstimateBucket({ bucket_id: "claude:local:5h", provider: "claude" }), true);
+  assert.equal(isEstimateBucket({ id: "cliproxy:acct:5h", provider: "cliproxy", account: "acct" }), false);
+
+  assert.equal(unknown.remaining_pct, null);
+  assert.equal(formatPctText(unknown.remaining_pct), "n/a");
+  assert.equal(formatPctText(0), "0%");
+  // Known values sort ahead of unknown ones.
+  assert.equal(snap.buckets[snap.buckets.length - 1].id, "zai:default:7d");
+
+  const pills = formatSidebarPills(snap, 3, nowMs);
+  assert.deepEqual(
+    pills.map((p) => `${p.label} ${p.pctText}`),
+    ["claude/est 5h 80%", "zai 7d n/a"],
+  );
+});
+
+test("model-scoped Claude windows are tagged so they differ from the all-models window", () => {
+  assert.equal(shortProviderLabel({ provider: "claude", account: "default", window_label: "7d" }), "claude");
+  assert.equal(
+    shortProviderLabel({ provider: "claude", account: "default", group: "fable", window_label: "7d" }),
+    "claude/fable",
+  );
+  assert.equal(
+    shortProviderLabel({ provider: "claude", account: "default", group: "local-est", source: "claude_local_5h_block_estimate" }),
+    "claude/est",
+  );
 });

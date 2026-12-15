@@ -65,8 +65,10 @@ pub fn snapshot_to_t3_http_quota(
     let accounts = grouped
         .into_iter()
         .map(|((provider, account), group_buckets)| {
+            // Heuristic estimates never drive tokenmaxx badges.
             let max_urgency = group_buckets
                 .iter()
+                .filter(|b| !b.is_estimate())
                 .map(|b| (b.pacing.state.urgency_rank(), b.pacing.state))
                 .max_by_key(|(rank, _)| *rank)
                 .map(|(_, state)| state)
@@ -105,6 +107,7 @@ pub fn snapshot_to_t3_http_quota(
                         }
                     }
                     let cue = match b.pacing.state {
+                        _ if b.is_estimate() => "",
                         PacingState::PushHard => " · PUSH! flagship/fast",
                         PacingState::UpgradeTier => " · UPGRADE tier",
                         PacingState::Throttle => " · THROTTLE",
@@ -724,6 +727,20 @@ mod tests {
         assert!(zai.provider_instance_id.is_none());
         assert_eq!(zai.windows[0].kind, "monthly");
         assert_eq!(zai.windows[0].label, "1M (Coding Plan)");
+
+        // A heuristic estimate in a pushable state must not earn tokenmaxx badges.
+        let mut est = snapshot.buckets[0].clone();
+        est.id = "claude:local:5h".to_string();
+        est.provider = "claude".to_string();
+        est.group = Some("local-est".to_string());
+        est.source = "claude_local_5h_block_estimate".to_string();
+        let est_snapshot = QuotaSnapshot {
+            buckets: vec![est],
+            ..snapshot.clone()
+        };
+        let est_converted = snapshot_to_t3_http_quota(&est_snapshot, &BTreeMap::new());
+        assert_eq!(est_converted.accounts[0].label, "claude");
+        assert_eq!(est_converted.accounts[0].windows[0].label, "5h (local-est)");
     }
 
     #[tokio::test]

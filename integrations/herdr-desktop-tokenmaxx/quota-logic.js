@@ -104,6 +104,34 @@ export function formatCountdown(resetsInSecs, resetsAt = null, nowMs = Date.now(
   return `${d}d ${h}h`;
 }
 
+/**
+ * Whether a bucket (or alert) is a local heuristic estimate rather than a real
+ * provider quota read, e.g. ccstat's `claude:local:5h` direct-plan block estimate.
+ */
+export function isEstimateBucket(bucket) {
+  if (!bucket) return false;
+  return (
+    bucket.group === "local-est" ||
+    bucket.plan_type === "est" ||
+    String(bucket.source || "").endsWith("_estimate") ||
+    /:local:/.test(String(bucket.bucket_id || bucket.id || ""))
+  );
+}
+
+/** Finite 0–100 percentage, or `null` when the value is missing/unknown (never coerced to 0). */
+export function clampPctOrNull(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, n));
+}
+
+/** Rounded `NN%` text, or `n/a` when the percentage is unknown. */
+export function formatPctText(value) {
+  const pct = clampPctOrNull(value);
+  return pct === null ? "n/a" : `${Math.round(pct)}%`;
+}
+
 /** Short display label for a provider bucket. */
 export function shortProviderLabel(bucket) {
   const prov = String(bucket?.provider || "quota");
@@ -119,7 +147,14 @@ export function shortProviderLabel(bucket) {
     bucket.account !== bucket.provider
       ? `:${bucket.account}`
       : "";
-  return `${base}${acct}`;
+  if (isEstimateBucket(bucket)) return `${base}${acct}/est`;
+  // Model-scoped Claude windows (e.g. the Fable weekly limit) get their own tag so
+  // they don't read as a second copy of the all-models window.
+  const scope =
+    prov === "claude" && bucket?.group && bucket.group !== bucket.account
+      ? `/${String(bucket.group).split(" · ").pop()}`
+      : "";
+  return `${base}${acct}${scope}`;
 }
 
 /** Parse and normalize a `ccstat quota --json` snapshot with live countdowns and staleness. */
@@ -146,14 +181,16 @@ export function parseQuotaSnapshot(rawJson, nowMs = Date.now()) {
       return {
         ...b,
         resets_in_secs: liveSecs,
-        remaining_pct: Math.max(0, Math.min(100, Number(b?.remaining_pct) || 0)),
-        used_pct: Math.max(0, Math.min(100, Number(b?.used_pct) || 0)),
+        remaining_pct: clampPctOrNull(b?.remaining_pct),
+        used_pct: clampPctOrNull(b?.used_pct),
+        is_estimate: isEstimateBucket(b),
       };
     })
     .sort((a, b) => {
       const rankDiff = stateUrgencyRank(b?.pacing?.state) - stateUrgencyRank(a?.pacing?.state);
       if (rankDiff !== 0) return rankDiff;
-      const pctDiff = (Number(b?.remaining_pct) || 0) - (Number(a?.remaining_pct) || 0);
+      // Unknown (n/a) percentages sort after every known value.
+      const pctDiff = (b?.remaining_pct ?? -1) - (a?.remaining_pct ?? -1);
       if (pctDiff !== 0) return pctDiff;
       return String(a?.id || "").localeCompare(String(b?.id || ""));
     });
@@ -184,7 +221,7 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
 
   const top = buckets[0] ?? null;
   const topState = top?.pacing?.state || "unknown";
-  const topPct = top ? Math.round(top.remaining_pct) : 0;
+  const topPct = top ? formatPctText(top.remaining_pct) : "n/a";
   const topReset = top ? formatCountdown(top.resets_in_secs, top.resets_at ?? null, nowMs) : "-";
 
   let headline = "No quota windows";
@@ -194,21 +231,21 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
   if (pushBuckets.length > 0) {
     const p0 = pushBuckets[0];
     const pReset = formatCountdown(p0.resets_in_secs, p0.resets_at ?? null, nowMs);
-    headline = `PUSH! ${shortProviderLabel(p0)} ${p0.window_label} (${Math.round(p0.remaining_pct)}% · ${pReset})`;
+    headline = `PUSH! ${shortProviderLabel(p0)} ${p0.window_label} (${formatPctText(p0.remaining_pct)} · ${pReset})`;
     badge = `PUSH! (${pushBuckets.length})`;
     level = "warning";
   } else if (warningBuckets.length > 0) {
     const w0 = warningBuckets[0];
-    headline = `${stateShortTag(w0.pacing.state)} ${shortProviderLabel(w0)} ${w0.window_label} (${Math.round(w0.remaining_pct)}%)`;
+    headline = `${stateShortTag(w0.pacing.state)} ${shortProviderLabel(w0)} ${w0.window_label} (${formatPctText(w0.remaining_pct)})`;
     badge = stateShortTag(w0.pacing.state);
     level = "error";
   } else if (upgradeBuckets.length > 0) {
     const u0 = upgradeBuckets[0];
-    headline = `UPGRADE ${shortProviderLabel(u0)} ${u0.window_label} (${Math.round(u0.remaining_pct)}% · ${formatCountdown(u0.resets_in_secs, u0.resets_at ?? null, nowMs)})`;
+    headline = `UPGRADE ${shortProviderLabel(u0)} ${u0.window_label} (${formatPctText(u0.remaining_pct)} · ${formatCountdown(u0.resets_in_secs, u0.resets_at ?? null, nowMs)})`;
     badge = "UPGRADE";
     level = "info";
   } else if (top) {
-    headline = `Tokenmaxx OK · ${shortProviderLabel(top)} ${top.window_label} ${topPct}% (${topReset})`;
+    headline = `Tokenmaxx OK · ${shortProviderLabel(top)} ${top.window_label} ${topPct} (${topReset})`;
     badge = "OK";
     level = "success";
   }
@@ -232,12 +269,13 @@ export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
   return buckets.slice(0, Math.max(1, maxItems)).map((b) => {
     const state = b?.pacing?.state || "unknown";
-    const pct = Math.round(Math.max(0, Math.min(100, Number(b?.remaining_pct) || 0)));
+    const known = clampPctOrNull(b?.remaining_pct);
+    const pct = known === null ? null : Math.round(known);
     return {
       id: b?.id || `${b?.provider}-${b?.window_label}`,
       label: `${shortProviderLabel(b)} ${b?.window_label || ""}`.trim(),
       pct,
-      pctText: `${pct}%`,
+      pctText: formatPctText(known),
       resetText: formatCountdown(b?.resets_in_secs, b?.resets_at ?? null, nowMs),
       state,
       tag: stateShortTag(state),
@@ -259,13 +297,13 @@ export function buildKickoffPrompt(snapshot, nowMs = Date.now()) {
   }
 
   const lines = chosen.slice(0, 3).map((b) => {
-    const pct = Math.round(Number(b.remaining_pct) || 0);
+    const pct = formatPctText(b.remaining_pct);
     const reset = formatCountdown(b.resets_in_secs, b.resets_at ?? null, nowMs);
     const surplus =
       typeof b.pacing?.surplus_pct === "number"
         ? ` (+${Math.round(b.pacing.surplus_pct)}% surplus)`
         : "";
-    return `- ${b.provider} (${b.account}/${b.window_label}): ${pct}% left, resets in ${reset}${surplus} — ${actionLabel(b.pacing?.suggested_action)}`;
+    return `- ${b.provider} (${b.account}/${b.window_label}${isEstimateBucket(b) ? ", estimate" : ""}): ${pct} left, resets in ${reset}${surplus} — ${actionLabel(b.pacing?.suggested_action)}`;
   });
 
   return [
@@ -368,7 +406,7 @@ export function evaluateDesktopAlerts(
 
   const title =
     newAlerts.length === 1
-      ? `Tokenmaxx ${stateShortTag(top.state)}: ${shortProviderLabel(top)} ${top.window_label} (${Math.round(Number(top.remaining_pct) || 0)}% left)`
+      ? `Tokenmaxx ${stateShortTag(top.state)}: ${shortProviderLabel(top)} ${top.window_label} (${formatPctText(top.remaining_pct)} left)`
       : `Tokenmaxx ${stateShortTag(top.state)}: ${newAlerts.length} quota alerts ready`;
 
   const body =
@@ -378,7 +416,7 @@ export function evaluateDesktopAlerts(
           .slice(0, 3)
           .map(
             (a) =>
-              `${stateShortTag(a.state)} ${shortProviderLabel(a)} ${a.window_label} (${Math.round(Number(a.remaining_pct) || 0)}%)`,
+              `${stateShortTag(a.state)} ${shortProviderLabel(a)} ${a.window_label} (${formatPctText(a.remaining_pct)})`,
           )
           .join(" · ");
 

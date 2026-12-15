@@ -82,21 +82,17 @@ Add [`usage-limit-source.example.json`](./usage-limit-source.example.json) in **
 
 ## 3. MCP Server & Interactive MCP App (`ccstat mcp`)
 
-Ask your T3 Code orchestrator to register `ccstat` via `t3_mcp_server_update` (never edit `settings.json` manually for MCP servers while agents are running), or configure [`mcp-config.example.json`](./mcp-config.example.json):
+In T3 Code, register MCP servers **only** through T3's `t3_mcp_server_update` tool. Ask any T3 thread (or your orchestrator) to run it. Do not edit T3's `settings.json` by hand for MCP servers. The arguments are:
 
-```json
-{
-  "mcpServers": {
-    "ccstat": {
-      "command": "ccstat",
-      "args": ["mcp"],
-      "env": {
-        "RUST_LOG": "warn"
-      }
-    }
-  }
-}
+```text
+t3_mcp_server_update
+  name:   ccstat
+  server: { enabled: true, command: "ccstat", args: ["mcp"], env: { RUST_LOG: "warn" } }
 ```
+
+`ccstat mcp` needs no API-key environment variables. It reads the same ccstat config file and credentials as the CLI. If `ccstat` is not on the `PATH` T3 launches with, use the absolute path (for example `~/.cargo/bin/ccstat`).
+
+For **other** MCP clients that read a JSON `mcpServers` file (Claude Code, Cursor, etc.), [`mcp-config.example.json`](./mcp-config.example.json) holds the same server definition.
 
 When a Claude-driver thread invokes `ccstat_quota` or `ccstat_alerts`, T3 Code reads `ui://ccstat/quota` (`text/html;profile=mcp-app`) and renders an inline themed dashboard with live reset timers and a **Launch Flagship Draft** (`t3code://new?...`) button.
 

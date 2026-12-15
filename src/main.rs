@@ -103,9 +103,10 @@ async fn main() -> Result<()> {
         let default_level = if cli.verbose { "ccstat=info" } else { "warn" };
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
+        // Logs go to stderr so `--json` output on stdout stays parseable.
         tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer())
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
             .init();
     }
 

@@ -168,6 +168,10 @@ pub struct ClaudeQuotaConfig {
     pub oauth_token: Option<String>,
     pub credentials_path: Option<PathBuf>,
     pub use_oauth_api: bool,
+    /// Use the real OAuth usage API automatically whenever a Claude Code login
+    /// token is discoverable (`CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`,
+    /// or the macOS Keychain item `Claude Code-credentials`). Default `true`.
+    pub auto_oauth: bool,
     pub fallback_local_blocks: bool,
     pub claude_data_dirs: Vec<PathBuf>,
     pub estimated_block_token_limit: u64,
@@ -183,6 +187,7 @@ impl Default for ClaudeQuotaConfig {
             oauth_token: None,
             credentials_path: None,
             use_oauth_api: false,
+            auto_oauth: true,
             fallback_local_blocks: true,
             claude_data_dirs: Vec::new(),
             estimated_block_token_limit: 5_000_000,
@@ -203,6 +208,7 @@ impl std::fmt::Debug for ClaudeQuotaConfig {
             )
             .field("credentials_path", &self.credentials_path)
             .field("use_oauth_api", &self.use_oauth_api)
+            .field("auto_oauth", &self.auto_oauth)
             .field("fallback_local_blocks", &self.fallback_local_blocks)
             .field("claude_data_dirs", &self.claude_data_dirs)
             .field(
@@ -535,6 +541,21 @@ timeout_secs = 9
     }
 
     #[test]
+    fn test_shipped_cliproxy_example_config_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../integrations/herdr-desktop-tokenmaxx/ccstat-cliproxy.example.toml");
+        let cfg = QuotaConfig::load(Some(&path)).unwrap();
+        assert!(cfg.cliproxy.enabled);
+        assert!(!cfg.cliproxy.import_t3_settings);
+        assert_eq!(cfg.cliproxy.hubs.len(), 1);
+        let hub = &cfg.cliproxy.hubs[0];
+        assert_eq!(hub.api_version, "auto");
+        assert!(hub.enabled);
+        assert_eq!(hub.management_key.as_deref(), Some(""));
+        assert!(hub.management_key_env.is_none());
+    }
+
+    #[test]
     fn test_parse_cliproxy_and_claude_toml() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
@@ -548,9 +569,9 @@ t3_settings_path = "/tmp/t3-settings.json"
 timeout_secs = 12
 
 [[quota.cliproxy.hubs]]
-label = "BP-CLIProxyAPI"
-url = "https://unraid.tail.ts.net:8317"
-management_key_env = "BP_MGMT_KEY"
+label = "Home-CLIProxyAPI"
+url = "https://hub.example.ts.net:8317"
+management_key_env = "HUB_MGMT_KEY"
 api_version = "v8"
 enabled = true
 
@@ -574,7 +595,7 @@ timeout_secs = 8
         );
         assert_eq!(cfg.cliproxy.timeout_secs, 12);
         assert_eq!(cfg.cliproxy.hubs.len(), 1);
-        assert_eq!(cfg.cliproxy.hubs[0].label, "BP-CLIProxyAPI");
+        assert_eq!(cfg.cliproxy.hubs[0].label, "Home-CLIProxyAPI");
         assert_eq!(cfg.cliproxy.hubs[0].api_version, "v8");
 
         assert!(cfg.claude.use_oauth_api);
