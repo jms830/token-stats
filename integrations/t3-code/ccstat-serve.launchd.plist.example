@@ -6,7 +6,8 @@
   <string>dev.ccstat.serve</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/taylor/.cargo/bin/ccstat</string>
+    <!-- Replace YOUR_USER with your macOS username (launchd does not expand ~ or $HOME) -->
+    <string>/Users/YOUR_USER/.cargo/bin/ccstat</string>
     <string>serve</string>
     <string>--bind</string>
     <string>127.0.0.1:8787</string>

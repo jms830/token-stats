@@ -1,9 +1,11 @@
 # Snippet for ~/.config/herdr/config.toml (reload live with `herdr server reload-config`)
 
-# 1. Right-side tab bar meter (Herdr 0.9.1+ array-of-tables format; output capped <= 78 chars):
+# 1. Right-side tab bar meter (Herdr 0.9.1+ array-of-tables format; output capped <= 78 chars).
+#    Replace /path/to/token-stats with your clone (or the plugin dir under ~/.config/herdr/plugins/).
+#    Simpler alternative without Node: command = "ccstat quota --statusline"
 [ui]
 tab_bar_right = [
-  { type = "command", command = "node /Users/taylor/Documents/Projects/03-tools/token-stats/integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs statusline", interval_seconds = 15, timeout_seconds = 3 },
+  { type = "command", command = "node /path/to/token-stats/integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs statusline", interval_seconds = 15, timeout_seconds = 3 },
 ]
 
 # 2. Enable in-app / system notifications (Herdr defaults `ui.toast.delivery` to "off"):
