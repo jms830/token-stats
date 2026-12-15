@@ -1074,7 +1074,7 @@ mod tests {
         let cfg = CliproxyQuotaConfig {
             enabled: true,
             hubs: vec![CliproxyHubConfig {
-                label: "BP-Proxy".to_string(),
+                label: "Hub-Proxy".to_string(),
                 url: base_url,
                 management_key: Some(secret.to_string()),
                 api_version: "v0".to_string(),
@@ -1130,7 +1130,7 @@ mod tests {
             snapshot
                 .buckets
                 .iter()
-                .any(|b| b.id == "cliproxy:bp-proxy:team-alpha:5h")
+                .any(|b| b.id == "cliproxy:hub-proxy:team-alpha:5h")
         );
 
         assert_eq!(snapshot.provider_errors.len(), 1);
@@ -1266,21 +1266,21 @@ mod tests {
             "usageLimitSources": {
                 "plain-hub": {
                     "kind": "cliproxy",
-                    "label": "BP-Plain",
+                    "label": "Hub-Plain",
                     "url": mock_url,
                     "managementKey": plain_secret,
                     "enabled": true
                 },
                 "masked-hub": {
                     "kind": "cliproxy",
-                    "label": "BP-Masked",
-                    "url": "https://unraid.example.ts.net:8317/",
+                    "label": "Hub-Masked",
+                    "url": "https://hub.example.ts.net:8317/",
                     "managementKey": "••••••",
                     "enabled": true
                 },
                 "disabled-hub": {
                     "kind": "cliproxy",
-                    "label": "BP-Disabled",
+                    "label": "Hub-Disabled",
                     "url": "https://disabled.example:8317",
                     "managementKey": "unused",
                     "enabled": false
@@ -1315,9 +1315,9 @@ mod tests {
         );
         let out_enabled = opt_in.fetch_with_errors().await;
         assert_eq!(out_enabled.buckets.len(), 1);
-        assert_eq!(out_enabled.buckets[0].id, "cliproxy:bp-plain:imported:5h");
+        assert_eq!(out_enabled.buckets[0].id, "cliproxy:hub-plain:imported:5h");
         assert_eq!(out_enabled.errors.len(), 1);
-        assert!(out_enabled.errors[0].message.contains("BP-Masked"));
+        assert!(out_enabled.errors[0].message.contains("Hub-Masked"));
         assert!(!out_enabled.errors[0].retryable);
         assert!(!out_enabled.errors[0].message.contains("••••••"));
 

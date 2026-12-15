@@ -687,10 +687,10 @@ mod tests {
             from_cache: false,
             buckets: vec![
                 QuotaBucket {
-                    id: "cliproxy:bp:team-alpha:5h".to_string(),
+                    id: "cliproxy:hub:team-alpha:5h".to_string(),
                     provider: "cliproxy".to_string(),
-                    account: "bp:team-alpha".to_string(),
-                    group: Some("BP-CLIProxyAPI".to_string()),
+                    account: "hub:team-alpha".to_string(),
+                    group: Some("Home-CLIProxyAPI".to_string()),
                     window_label: "5h".to_string(),
                     window_minutes: Some(300),
                     used_pct: 10.0,
@@ -742,11 +742,11 @@ mod tests {
         };
 
         let status = format_quota_statusline(&snap);
-        assert!(status.contains("cpa:bp:team-alpha 5h 90% left (1h 0m) [PUSH!]"));
+        assert!(status.contains("cpa:hub:team-alpha 5h 90% left (1h 0m) [PUSH!]"));
         assert!(status.contains("claude/est 5h 75% left (3h 0m) [OK]"));
 
         let table = console::strip_ansi_codes(&format_quota_table(&snap, Some(160))).to_string();
-        assert!(table.contains("cliproxy:bp:team-alpha (BP-CLIProxyAPI)"));
+        assert!(table.contains("cliproxy:hub:team-alpha (Home-CLIProxyAPI)"));
         assert!(table.contains("claude (local-est)"));
         assert!(table.contains("5h (est)"));
 

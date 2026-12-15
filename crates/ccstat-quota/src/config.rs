@@ -569,9 +569,9 @@ t3_settings_path = "/tmp/t3-settings.json"
 timeout_secs = 12
 
 [[quota.cliproxy.hubs]]
-label = "BP-CLIProxyAPI"
-url = "https://unraid.tail.ts.net:8317"
-management_key_env = "BP_MGMT_KEY"
+label = "Home-CLIProxyAPI"
+url = "https://hub.example.ts.net:8317"
+management_key_env = "HUB_MGMT_KEY"
 api_version = "v8"
 enabled = true
 
@@ -595,7 +595,7 @@ timeout_secs = 8
         );
         assert_eq!(cfg.cliproxy.timeout_secs, 12);
         assert_eq!(cfg.cliproxy.hubs.len(), 1);
-        assert_eq!(cfg.cliproxy.hubs[0].label, "BP-CLIProxyAPI");
+        assert_eq!(cfg.cliproxy.hubs[0].label, "Home-CLIProxyAPI");
         assert_eq!(cfg.cliproxy.hubs[0].api_version, "v8");
 
         assert!(cfg.claude.use_oauth_api);
