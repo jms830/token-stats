@@ -235,6 +235,35 @@ claude = "claudeAgent"
 
 `ccstat mcp` and `ccstat serve` write logs only to stderr. Credentials are never printed, cached, or included in webhook payloads.
 
+### Adding a CLIProxyAPI hub
+
+1. Use the hub's **management key**: the `remote-management.secret-key` from the CLIProxyAPI `config.yaml`. A client API key (the one agents use as `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY`) won't work; the hub answers `401 invalid management key`.
+2. Add the hub to `config.toml` (paths above). For GUI-launched apps like Herdr Desktop, put the key inline, because on macOS they don't see shell exports. Then restrict the file:
+
+   ```toml
+   [quota.cliproxy]
+   enabled = true
+
+   [[quota.cliproxy.hubs]]
+   label = "home"
+   url = "https://hub.example:8317"
+   api_version = "auto"     # or "v0" / "v8" if you know it
+   management_key = "..."   # or management_key_env = "VAR" for terminal-only use
+   ```
+
+   ```bash
+   chmod 600 "$HOME/Library/Application Support/ccstat/config.toml"   # macOS
+   chmod 600 ~/.config/ccstat/config.toml                             # Linux
+   ```
+
+   On Windows, `%APPDATA%` is already private to your user account.
+
+3. Check it with `ccstat quota --provider cliproxy --no-cache`. Each account on the hub becomes a `cliproxy:<label>:<account>` row.
+
+`import_t3_settings = true` picks up hubs from T3 Code only when their key is stored in plaintext. T3 keeps keys in its own secret store, so those hubs are skipped; add them here instead.
+
+Keep `config.toml` out of any git checkout.
+
 ---
 
 ## Development
