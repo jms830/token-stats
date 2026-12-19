@@ -31,6 +31,7 @@ For each provider and window, `ccstat quota` reads how much quota is left and wh
 | **Z.ai Coding Plan** | Z.ai monitor API | Requires `ZAI_API_KEY`; secrets are redacted in all output |
 | **CLIProxyAPI** | Management API (v0 and v8) | One or more hubs; can optionally read hubs from T3 Code settings (read-only) |
 | **Claude** | Your Claude Code login's real usage (OAuth usage API: session, week, model-scoped weeks) | Token found automatically: `CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`, or the macOS Keychain item `Claude Code-credentials`. ccstat never refreshes the token. If it has expired, the last good reading is shown until its window resets; run `claude` once to refresh. Without a login, it falls back to an offline estimate (`claude/est`) of the 5-hour block, which never raises alerts. |
+| **oh-my-pi** (optional) | `omp usage --json --redact` | Only used if the `omp` CLI is installed; otherwise silently skipped. One set of rows per oh-my-pi login, which can repeat accounts Codex/Claude already show; set `[quota.omp] enabled = false` to hide them |
 
 A failing provider does not hide the others: its error is reported on its own row. Snapshots are cached (60 s by default) so status bars stay fast.
 
@@ -166,7 +167,7 @@ Then add an `http` usage-limit source pointing at `http://127.0.0.1:8787/v1/quot
 ```bash
 ccstat quota                              # table of every window: % left, reset countdown, pacing state
 ccstat quota --no-cache                   # skip the cache and fetch live data
-ccstat quota --provider zai               # one provider: codex | antigravity | zai | cliproxy | claude
+ccstat quota --provider zai               # one provider: codex | antigravity | zai | cliproxy | claude | omp
 ccstat quota --statusline                 # one line (≤ 78 chars) for status bars
 ccstat quota --json                       # full snapshot as JSON (schema_version 1)
 ccstat quota --alerts-only                # new alerts only (cooldown applies; posts the webhook if one is configured)
@@ -201,6 +202,10 @@ api_key_env = "ZAI_API_KEY"
 auto_oauth = true              # use the real usage API whenever a Claude Code login is found
 # use_oauth_api = true         # require the API (report an error if no token is found)
 fallback_local_blocks = true   # without a login, estimate the 5-hour block from local logs
+
+[quota.omp]
+# enabled = true               # false skips `omp usage`; it is skipped silently when omp is not installed
+# binary_path = "/path/to/omp" # or set CCSTAT_OMP_BIN
 
 [quota.alerts]
 cooldown_secs = 1800

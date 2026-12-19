@@ -44,6 +44,27 @@ impl Default for AntigravityQuotaConfig {
     }
 }
 
+/// oh-my-pi (`omp usage --json`) quota configuration.
+///
+/// Strictly optional: when `omp` is not installed the provider yields nothing and no error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OmpQuotaConfig {
+    pub enabled: bool,
+    pub binary_path: Option<PathBuf>,
+    pub timeout_secs: u64,
+}
+
+impl Default for OmpQuotaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            binary_path: None,
+            timeout_secs: 20,
+        }
+    }
+}
+
 /// Z.ai (Zhipu GLM) Coding Plan quota configuration.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -294,6 +315,7 @@ pub struct QuotaConfig {
     pub zai: ZaiQuotaConfig,
     pub cliproxy: CliproxyQuotaConfig,
     pub claude: ClaudeQuotaConfig,
+    pub omp: OmpQuotaConfig,
     pub alerts: AlertConfig,
     pub t3code: T3CodeConfig,
 }
@@ -309,6 +331,7 @@ impl Default for QuotaConfig {
             zai: ZaiQuotaConfig::default(),
             cliproxy: CliproxyQuotaConfig::default(),
             claude: ClaudeQuotaConfig::default(),
+            omp: OmpQuotaConfig::default(),
             alerts: AlertConfig::default(),
             t3code: T3CodeConfig::default(),
         }
@@ -487,6 +510,29 @@ timeout_secs = 7
             Some(PathBuf::from("/custom/bin/agy"))
         );
         assert_eq!(cfg.antigravity.timeout_secs, 7);
+    }
+
+    #[test]
+    fn test_parse_omp_section_toml_and_default_enabled() {
+        assert!(QuotaConfig::default().omp.enabled);
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[quota.omp]
+enabled = false
+binary_path = "/custom/bin/omp"
+timeout_secs = 5
+"#,
+        )
+        .unwrap();
+
+        let cfg = QuotaConfig::load(Some(&path)).unwrap();
+        assert!(!cfg.omp.enabled);
+        assert_eq!(cfg.omp.binary_path, Some(PathBuf::from("/custom/bin/omp")));
+        assert_eq!(cfg.omp.timeout_secs, 5);
     }
 
     #[test]

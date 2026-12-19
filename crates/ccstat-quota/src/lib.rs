@@ -17,7 +17,7 @@ pub use alerts::{
 pub use cache::QuotaCache;
 pub use config::{
     AlertConfig, AntigravityQuotaConfig, ClaudeQuotaConfig, CliproxyHubConfig, CliproxyQuotaConfig,
-    CodexQuotaConfig, QuotaConfig, T3CodeConfig, ZaiQuotaConfig,
+    CodexQuotaConfig, OmpQuotaConfig, QuotaConfig, T3CodeConfig, ZaiQuotaConfig,
 };
 pub use engine::QuotaEngine;
 pub use http_server::{

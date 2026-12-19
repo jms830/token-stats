@@ -17,6 +17,7 @@ pub enum QuotaProviderKind {
     Zai,
     Cliproxy,
     Claude,
+    Omp,
 }
 
 impl QuotaProviderKind {
@@ -28,6 +29,7 @@ impl QuotaProviderKind {
             Self::Zai => "zai",
             Self::Cliproxy => "cliproxy",
             Self::Claude => "claude",
+            Self::Omp => "omp",
         }
     }
 }
@@ -48,6 +50,7 @@ impl FromStr for QuotaProviderKind {
             "zai" | "z.ai" | "zhipu" => Ok(Self::Zai),
             "cliproxy" | "cliproxyapi" => Ok(Self::Cliproxy),
             "claude" => Ok(Self::Claude),
+            "omp" | "oh-my-pi" => Ok(Self::Omp),
             other => Err(format!("unknown quota provider: {other}")),
         }
     }
@@ -297,6 +300,10 @@ mod tests {
         assert_eq!(
             "cliproxyapi".parse::<QuotaProviderKind>().unwrap(),
             QuotaProviderKind::Cliproxy
+        );
+        assert_eq!(
+            "OMP".parse::<QuotaProviderKind>().unwrap(),
+            QuotaProviderKind::Omp
         );
         assert!("invalid".parse::<QuotaProviderKind>().is_err());
     }

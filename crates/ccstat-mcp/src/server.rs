@@ -322,7 +322,7 @@ fn parse_quota_provider_filter(
         .map(Some)
         .map_err(|_| {
             RpcError::invalid_params(format!(
-                "Unknown quota provider `{s}` (expected all, codex, antigravity, zai, cliproxy, or claude)"
+                "Unknown quota provider `{s}` (expected all, codex, antigravity, zai, cliproxy, claude, or omp)"
             ))
         })
 }
@@ -401,7 +401,7 @@ fn handle_tools_list() -> Value {
         "tools": [
             {
                 "name": "ccstat_quota",
-                "description": "Collect normalized subscription quota windows, remaining percentages, reset countdowns, credits, and tokenmaxx pacing recommendations across codex, antigravity, zai, cliproxy, and claude.",
+                "description": "Collect normalized subscription quota windows, remaining percentages, reset countdowns, credits, and tokenmaxx pacing recommendations across codex, antigravity, zai, cliproxy, claude, and omp.",
                 "_meta": mcp_ui_tool_meta(),
                 "inputSchema": {
                     "type": "object",
@@ -409,7 +409,7 @@ fn handle_tools_list() -> Value {
                     "properties": {
                         "provider": {
                             "type": "string",
-                            "enum": ["all", "codex", "antigravity", "zai", "cliproxy", "claude"],
+                            "enum": ["all", "codex", "antigravity", "zai", "cliproxy", "claude", "omp"],
                             "description": "Optional provider filter (defaults to 'all')."
                         },
                         "no_cache": {
@@ -429,7 +429,7 @@ fn handle_tools_list() -> Value {
                     "properties": {
                         "provider": {
                             "type": "string",
-                            "enum": ["all", "codex", "antigravity", "zai", "cliproxy", "claude"],
+                            "enum": ["all", "codex", "antigravity", "zai", "cliproxy", "claude", "omp"],
                             "description": "Optional provider filter (defaults to 'all')."
                         },
                         "no_cache": {

@@ -7,7 +7,7 @@ use crate::pacing::{build_alerts, compute_pacing};
 use crate::provider::QuotaProvider;
 use crate::providers::{
     AntigravityQuotaProvider, ClaudeQuotaProvider, CliproxyQuotaProvider, CodexQuotaProvider,
-    ZaiQuotaProvider,
+    OmpQuotaProvider, ZaiQuotaProvider,
 };
 use crate::types::{
     ProviderQuotaError, QUOTA_SCHEMA_VERSION, QuotaBucket, QuotaProviderKind, QuotaSnapshot,
@@ -52,6 +52,9 @@ impl QuotaEngine {
                 ClaudeQuotaProvider::new(config.claude.clone())
                     .with_last_good_path(Some(last_good)),
             ));
+        }
+        if config.omp.enabled {
+            providers.push(Box::new(OmpQuotaProvider::new(config.omp.clone())));
         }
         Self::with_providers(config, providers)
     }
