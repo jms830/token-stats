@@ -90,6 +90,8 @@ ccstat quota
 
 **Optional: Hermes Agent usage.** `ccstat hermes daily` (and `ccstat all`) read [Hermes Agent](https://github.com/NousResearch/hermes-agent) usage from its SQLite databases (`~/.hermes/state.db` plus `~/.hermes/profiles/*/state.db`). This is off by default because it bundles SQLite, which needs a C compiler to build. Enable it with `--features hermes`, for example `cargo install --path . --locked --features hermes`. Without Hermes installed, or without the feature, nothing changes for the other providers.
 
+Hermes stores cumulative token counters per session and model, not per call. ccstat therefore places each session's usage on the day the session first used that model. A session that runs across several days counts entirely on its first day. So `--since`/`--until` and daily/weekly reports group usage by when the session started, not by when each call happened. Totals over a period that covers whole sessions are exact.
+
 `cargo` installs into `~/.cargo/bin`. Make sure that directory is on your `PATH`, or add a link: `ln -sf ~/.cargo/bin/ccstat ~/.local/bin/ccstat`.
 
 **Windows (PowerShell)**
