@@ -11,6 +11,8 @@ import {
   home,
   theme,
   props,
+  shared,
+  setShared,
   checking,
   window,
   notify,
@@ -36,6 +38,7 @@ import {
 } from "./quota-logic.js";
 
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
+const MACHINE_KEY = "tokenmaxx:machine";
 
 function loadPersistedAlertState() {
   try {
@@ -64,6 +67,11 @@ export default class TokenmaxxMod extends View {
 
     if (checking()) {
       return;
+    }
+
+    // The palette opens the dialog without layout props; it reads the sidebar's machine from here.
+    if (this.isSidebarMode()) {
+      setShared(MACHINE_KEY, this.machine());
     }
 
     this.lastAlertState = loadPersistedAlertState();
@@ -110,6 +118,17 @@ export default class TokenmaxxMod extends View {
     return props()?.ccstatBin || "ccstat";
   }
 
+  // A Herdr machine name: run ccstat there instead of on the computer showing the window.
+  // A dialog opened by a card carries the card's machine, even when it is null (local);
+  // only a dialog opened without it (from the palette) falls back to the sidebar's.
+  machine() {
+    const p = props() ?? {};
+    if ("machine" in p || this.isSidebarMode()) {
+      return p.machine || null;
+    }
+    return shared(MACHINE_KEY) || null;
+  }
+
   refresh(cx, { live = false, checkAlerts = true, forceAlert = false } = {}) {
     const seq = ++this.fetchSeq;
     this.loading = true;
@@ -121,7 +140,8 @@ export default class TokenmaxxMod extends View {
       let errMsg = null;
 
       try {
-        if (!live) {
+        // ccstat keeps its own short cache, so a remote machine skips this local file and asks ccstat directly.
+        if (!live && !this.machine()) {
           const userHome = home().replace(/\\/g, "/").replace(/\/$/, "");
           const platform = window()?.platform;
           const candidates =
@@ -150,7 +170,7 @@ export default class TokenmaxxMod extends View {
 
         if (!parsed) {
           const args = live ? ["quota", "--json", "--no-cache"] : ["quota", "--json"];
-          const res = await exec(this.ccstatBin(), args, { timeout: 15_000 });
+          const res = await exec(this.ccstatBin(), args, { timeout: 15_000, on: this.machine() });
           if (res.code === 0 && res.stdout) {
             parsed = parseQuotaSnapshot(res.stdout, Date.now());
           } else {
@@ -208,7 +228,7 @@ export default class TokenmaxxMod extends View {
   openDetails() {
     openOverlay({
       mod: "tokenmaxx",
-      props: { view: "overlay", ccstatBin: this.ccstatBin() },
+      props: { view: "overlay", ccstatBin: this.ccstatBin(), machine: this.machine() },
       kind: "dialog",
       width: 740,
       height: 540,
