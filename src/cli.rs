@@ -100,6 +100,7 @@ pub enum Provider {
     Opencode,
     Amp,
     Pi,
+    Omp,
     /// All providers combined
     All,
 }
@@ -112,6 +113,7 @@ impl std::fmt::Display for Provider {
             Provider::Opencode => write!(f, "opencode"),
             Provider::Amp => write!(f, "amp"),
             Provider::Pi => write!(f, "pi"),
+            Provider::Omp => write!(f, "omp"),
             Provider::All => write!(f, "all"),
         }
     }
@@ -344,6 +346,11 @@ pub enum Command {
         #[command(subcommand)]
         report: Report,
     },
+    /// oh-my-pi usage data
+    Omp {
+        #[command(subcommand)]
+        report: Report,
+    },
     /// All providers combined
     All {
         #[command(subcommand)]
@@ -398,6 +405,7 @@ pub fn resolve_provider_report(cmd: &Command) -> Option<(Provider, Report)> {
         Command::Opencode { report } => Some((Provider::Opencode, report)),
         Command::Amp { report } => Some((Provider::Amp, report)),
         Command::Pi { report } => Some((Provider::Pi, report)),
+        Command::Omp { report } => Some((Provider::Omp, report)),
         Command::All { report } => Some((Provider::All, report)),
 
         // Report shortcuts → Claude

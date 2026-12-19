@@ -5,6 +5,9 @@
 //! agents write below a session, such as subagent runs in
 //! `{project}/{session_id}/.../*.jsonl`. Nested usage is attributed to the
 //! top-level session.
+//!
+//! oh-my-pi (a Pi fork) writes the same format under `~/.omp/agent/sessions`;
+//! [`OmpDataLoader`] reuses the same parsing with an `[omp]` model prefix.
 
 use async_trait::async_trait;
 use ccstat_core::error::{CcstatError, Result};
@@ -19,6 +22,28 @@ use std::pin::Pin;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{debug, warn};
 
+/// Sessions directory: `$env_var/sessions`, else `~/{home_subdir}/agent/sessions`.
+fn sessions_dir_for(env_var: &str, home_subdir: &str, label: &str) -> Result<PathBuf> {
+    let base = if let Ok(agent_dir) = std::env::var(env_var) {
+        PathBuf::from(agent_dir)
+    } else {
+        dirs::home_dir()
+            .ok_or_else(|| CcstatError::Config("Cannot determine home directory".into()))?
+            .join(home_subdir)
+            .join("agent")
+    };
+
+    let sessions_dir = base.join("sessions");
+    if !sessions_dir.exists() {
+        debug!(
+            "{} sessions directory not found: {}",
+            label,
+            sessions_dir.display()
+        );
+    }
+    Ok(sessions_dir)
+}
+
 /// Data loader for Pi usage data.
 pub struct DataLoader {
     sessions_dir: PathBuf,
@@ -27,34 +52,46 @@ pub struct DataLoader {
 #[async_trait]
 impl ProviderDataLoader for DataLoader {
     async fn new() -> Result<Self> {
-        let base = if let Ok(agent_dir) = std::env::var("PI_AGENT_DIR") {
-            PathBuf::from(agent_dir)
-        } else {
-            dirs::home_dir()
-                .ok_or_else(|| CcstatError::Config("Cannot determine home directory".into()))?
-                .join(".pi")
-                .join("agent")
-        };
-
-        let sessions_dir = base.join("sessions");
-        if !sessions_dir.exists() {
-            debug!(
-                "Pi sessions directory not found: {}",
-                sessions_dir.display()
-            );
-        }
-
-        Ok(DataLoader { sessions_dir })
+        Ok(DataLoader {
+            sessions_dir: sessions_dir_for("PI_AGENT_DIR", ".pi", "Pi")?,
+        })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
-        Box::pin(async_stream::try_stream! {
-            if !self.sessions_dir.exists() {
+        load_sessions(&self.sessions_dir, "pi")
+    }
+}
+
+/// Data loader for oh-my-pi usage data (`~/.omp/agent`, override `OMP_AGENT_DIR`).
+pub struct OmpDataLoader {
+    sessions_dir: PathBuf,
+}
+
+#[async_trait]
+impl ProviderDataLoader for OmpDataLoader {
+    async fn new() -> Result<Self> {
+        Ok(OmpDataLoader {
+            sessions_dir: sessions_dir_for("OMP_AGENT_DIR", ".omp", "oh-my-pi")?,
+        })
+    }
+
+    fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
+        load_sessions(&self.sessions_dir, "omp")
+    }
+}
+
+/// Stream every usage entry under `sessions_dir`, tagging models `[tool] name`.
+fn load_sessions<'a>(
+    sessions_dir: &'a Path,
+    tool: &'a str,
+) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + 'a>> {
+    Box::pin(async_stream::try_stream! {
+            if !sessions_dir.exists() {
                 return;
             }
 
             let mut jsonl_files = Vec::new();
-            for entry in walkdir::WalkDir::new(&self.sessions_dir)
+            for entry in walkdir::WalkDir::new(sessions_dir)
                 .min_depth(2)
                 .sort_by_file_name()
                 .into_iter()
@@ -66,15 +103,16 @@ impl ProviderDataLoader for DataLoader {
                 }
             }
 
-            debug!("Found {} Pi session files", jsonl_files.len());
+            debug!("Found {} {} session files", jsonl_files.len(), tool);
 
             // A forked or relocated session copies earlier entries into another file.
             let mut seen = HashSet::new();
             for path in jsonl_files {
-                let (project, session_id) = session_location(&self.sessions_dir, &path);
+                let (project, session_id) = session_location(sessions_dir, &path);
 
                 let entries =
-                    parse_session_file(&path, &session_id, project.as_deref(), &mut seen).await;
+                    parse_session_file(&path, &session_id, project.as_deref(), tool, &mut seen)
+                        .await;
                 match entries {
                     Ok(parsed) => {
                         for entry in parsed {
@@ -82,12 +120,11 @@ impl ProviderDataLoader for DataLoader {
                         }
                     }
                     Err(e) => {
-                        warn!("Failed to parse Pi session {}: {}", path.display(), e);
+                        warn!("Failed to parse {} session {}: {}", tool, path.display(), e);
                     }
                 }
             }
-        })
-    }
+    })
 }
 
 /// Project and session for a file under `sessions_dir`: the first two path
@@ -162,6 +199,7 @@ async fn parse_session_file(
     path: &PathBuf,
     session_id: &str,
     project: Option<&str>,
+    tool: &str,
     seen: &mut HashSet<(String, String)>,
 ) -> Result<Vec<UsageEntry>> {
     let file = tokio::fs::File::open(path).await.map_err(|e| {
@@ -218,12 +256,12 @@ async fn parse_session_file(
             continue;
         }
 
-        // Add [pi] prefix to model name
+        // Add [tool] prefix to model name
         let model_name = message
             .model
             .as_deref()
-            .map(|m| format!("[pi] {}", m))
-            .unwrap_or_else(|| "[pi] unknown".to_string());
+            .map(|m| format!("[{tool}] {m}"))
+            .unwrap_or_else(|| format!("[{tool}] unknown"));
 
         let total_cost = usage.cost.as_ref().and_then(|c| c.total);
 
@@ -301,6 +339,7 @@ mod tests {
             &session_file,
             "sess1",
             Some("my-project"),
+            "pi",
             &mut HashSet::new(),
         )
         .await
@@ -357,9 +396,15 @@ mod tests {
         )
         .unwrap();
 
-        let entries = parse_session_file(&session_file, "sess2", Some("proj"), &mut HashSet::new())
-            .await
-            .unwrap();
+        let entries = parse_session_file(
+            &session_file,
+            "sess2",
+            Some("proj"),
+            "pi",
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].tokens.input_tokens, 200);
     }
@@ -389,9 +434,15 @@ mod tests {
         )
         .unwrap();
 
-        let entries = parse_session_file(&session_file, "sess3", Some("proj"), &mut HashSet::new())
-            .await
-            .unwrap();
+        let entries = parse_session_file(
+            &session_file,
+            "sess3",
+            Some("proj"),
+            "pi",
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(entries[0].model.as_str(), "[pi] claude-sonnet-4");
     }
 
@@ -418,11 +469,46 @@ mod tests {
 
     async fn load_all(sessions_dir: PathBuf) -> Vec<UsageEntry> {
         let loader = DataLoader { sessions_dir };
-        futures::StreamExt::collect::<Vec<_>>(loader.load_entries())
+        collect_ok(loader.load_entries()).await
+    }
+
+    async fn collect_ok(
+        stream: Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>>,
+    ) -> Vec<UsageEntry> {
+        futures::StreamExt::collect::<Vec<_>>(stream)
             .await
             .into_iter()
             .map(|e| e.unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn test_omp_loader_uses_omp_prefix() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("proj").join("s1.jsonl"),
+            &[entry_with_id("a1", "2025-01-01T10:00:00Z", 100)],
+        );
+        let loader = OmpDataLoader {
+            sessions_dir: sessions.clone(),
+        };
+        let entries = collect_ok(loader.load_entries()).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].model.as_str(), "[omp] m");
+        assert_eq!(entries[0].tokens.input_tokens, 100);
+
+        // Same directory through the Pi loader keeps the Pi prefix.
+        let pi_entries = load_all(sessions).await;
+        assert_eq!(pi_entries[0].model.as_str(), "[pi] m");
+    }
+
+    #[tokio::test]
+    async fn test_omp_missing_dir_is_empty() {
+        let loader = OmpDataLoader {
+            sessions_dir: PathBuf::from("/tmp/nonexistent-omp-dir"),
+        };
+        assert!(collect_ok(loader.load_entries()).await.is_empty());
     }
 
     #[tokio::test]

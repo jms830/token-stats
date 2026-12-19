@@ -381,6 +381,10 @@ async fn dispatch_provider_report(cli: &Cli, provider: Provider, report: &Report
         Provider::Pi => {
             dispatch_provider_with_loader::<ccstat_provider_pi::DataLoader>(cli, report, "pi").await
         }
+        Provider::Omp => {
+            dispatch_provider_with_loader::<ccstat_provider_pi::OmpDataLoader>(cli, report, "omp")
+                .await
+        }
         Provider::All => dispatch_all_report(cli, report).await,
     }
 }
@@ -602,6 +606,7 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
     load_generic!(ccstat_provider_opencode::DataLoader, "opencode");
     load_generic!(ccstat_provider_amp::DataLoader, "amp");
     load_generic!(ccstat_provider_pi::DataLoader, "pi");
+    load_generic!(ccstat_provider_pi::OmpDataLoader, "omp");
 
     // Sort deterministically for stable output
     all_daily.sort_by_key(|d| *d.date.inner());

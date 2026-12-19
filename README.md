@@ -2,7 +2,7 @@
 
 A fork of [hydai/ccstat](https://github.com/hydai/ccstat) that adds **live subscription quota tracking** and **tokenmaxx alerts**. Use it to spend the quota you already pay for before it resets: it tells you when to start work on a higher-tier model or fast mode, and when to ease off.
 
-It still has all of upstream `ccstat`: usage and cost reports for Claude, Codex, OpenCode, Amp, and Pi. On top of that it adds a quota engine, an HTTP server and an MCP server, and plugins for **Pi**, **Herdr TUI**, **Herdr Desktop**, and **T3 Code**.
+It still has all of upstream `ccstat`: usage and cost reports for Claude, Codex, OpenCode, Amp, and Pi (plus oh-my-pi). On top of that it adds a quota engine, an HTTP server and an MCP server, and plugins for **Pi**, **Herdr TUI**, **Herdr Desktop**, and **T3 Code**.
 
 > The binary is still called `ccstat`. Installing this fork replaces an upstream `ccstat` from crates.io on your `PATH`. Everything upstream does still works; see the [upstream README](https://github.com/hydai/ccstat#readme) for the full report reference.
 
@@ -221,6 +221,7 @@ claude = "claudeAgent"
 | Claude logs | `~/.claude/` | `~/.claude/` | `%APPDATA%\Claude\` |
 | Codex sessions | `~/.codex/sessions/` | `~/.codex/sessions/` | `%USERPROFILE%\.codex\sessions\` |
 | Pi sessions | `~/.pi/agent/sessions/` | `~/.pi/agent/sessions/` | `%USERPROFILE%\.pi\agent\sessions\` |
+| oh-my-pi sessions | `~/.omp/agent/sessions/` | `~/.omp/agent/sessions/` | `%USERPROFILE%\.omp\agent\sessions\` |
 
 ### Environment variables
 
@@ -230,7 +231,7 @@ claude = "claudeAgent"
 | `CCSTAT_SERVE_TOKEN` | Bearer token that protects the `/v1/*` routes of `ccstat serve` |
 | `CCSTAT_BIN` | Path to `ccstat` for the Pi, Herdr, and T3 plugins. Without it they look on `PATH`; the Pi plugin also checks `~/.cargo/bin` and `~/.local/bin` |
 | `T3_TOKENMAXX_WEBHOOK_URL` / `T3_TOKENMAXX_WEBHOOK_SECRET` | Target and signing secret for the T3 alert helper |
-| `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR` | Override where provider data is read from (same as upstream) |
+| `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR`, `OMP_AGENT_DIR` | Override where provider data is read from (same as upstream, plus `OMP_AGENT_DIR` for oh-my-pi) |
 | `RUST_LOG` | Log level, e.g. `RUST_LOG=ccstat=debug` |
 
 `ccstat mcp` and `ccstat serve` write logs only to stderr. Credentials are never printed, cached, or included in webhook payloads.

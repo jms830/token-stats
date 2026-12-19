@@ -139,6 +139,7 @@ impl PricingFetcher {
         // Strip provider prefixes like "[pi] " that are added by multi-provider aggregation
         let stripped = model_name
             .strip_prefix("[pi] ")
+            .or_else(|| model_name.strip_prefix("[omp] "))
             .or_else(|| model_name.strip_prefix("[claude] "))
             .or_else(|| model_name.strip_prefix("[codex] "))
             .or_else(|| model_name.strip_prefix("[opencode] "))
