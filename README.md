@@ -88,6 +88,8 @@ ccstat --version
 ccstat quota
 ```
 
+**Optional: Hermes Agent usage.** `ccstat hermes daily` (and `ccstat all`) read [Hermes Agent](https://github.com/NousResearch/hermes-agent) usage from its SQLite databases (`~/.hermes/state.db` plus `~/.hermes/profiles/*/state.db`). This is off by default because it bundles SQLite, which needs a C compiler to build. Enable it with `--features hermes`, for example `cargo install --path . --locked --features hermes`. Without Hermes installed, or without the feature, nothing changes for the other providers.
+
 `cargo` installs into `~/.cargo/bin`. Make sure that directory is on your `PATH`, or add a link: `ln -sf ~/.cargo/bin/ccstat ~/.local/bin/ccstat`.
 
 **Windows (PowerShell)**
@@ -222,6 +224,7 @@ claude = "claudeAgent"
 | Codex sessions | `~/.codex/sessions/` | `~/.codex/sessions/` | `%USERPROFILE%\.codex\sessions\` |
 | Pi sessions | `~/.pi/agent/sessions/` | `~/.pi/agent/sessions/` | `%USERPROFILE%\.pi\agent\sessions\` |
 | oh-my-pi sessions | `~/.omp/agent/sessions/` | `~/.omp/agent/sessions/` | `%USERPROFILE%\.omp\agent\sessions\` |
+| Hermes databases (optional, `hermes` feature) | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `%USERPROFILE%\.hermes\state.db`, `%USERPROFILE%\.hermes\profiles\*\state.db` |
 
 ### Environment variables
 
@@ -231,7 +234,7 @@ claude = "claudeAgent"
 | `CCSTAT_SERVE_TOKEN` | Bearer token that protects the `/v1/*` routes of `ccstat serve` |
 | `CCSTAT_BIN` | Path to `ccstat` for the Pi, Herdr, and T3 plugins. Without it they look on `PATH`; the Pi plugin also checks `~/.cargo/bin` and `~/.local/bin` |
 | `T3_TOKENMAXX_WEBHOOK_URL` / `T3_TOKENMAXX_WEBHOOK_SECRET` | Target and signing secret for the T3 alert helper |
-| `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR`, `OMP_AGENT_DIR` | Override where provider data is read from (same as upstream, plus `OMP_AGENT_DIR` for oh-my-pi) |
+| `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR`, `OMP_AGENT_DIR`, `HERMES_HOME` | Override where provider data is read from (same as upstream, plus `OMP_AGENT_DIR` for oh-my-pi; `HERMES_HOME` only matters with the `hermes` feature) |
 | `RUST_LOG` | Log level, e.g. `RUST_LOG=ccstat=debug` |
 
 `ccstat mcp` and `ccstat serve` write logs only to stderr. Credentials are never printed, cached, or included in webhook payloads.
