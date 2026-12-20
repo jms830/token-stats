@@ -22,6 +22,7 @@ import {
   nextCommand,
 } from "herdr";
 import {
+  accountLabel,
   actionLabel,
   buildKickoffPrompt,
   classifySummary,
@@ -31,6 +32,7 @@ import {
   formatSidebarPills,
   isEstimateBucket,
   parseQuotaSnapshot,
+  sortByAccountOrder,
   stateColorKey,
   stateShortTag,
 } from "./quota-logic.js";
@@ -321,10 +323,13 @@ export default class TokenmaxxMod extends View {
     const fillW = Math.max(0, Math.min(trackW, Math.round((pct / 100) * trackW)));
     const reset = formatCountdown(bucket.resets_in_secs, bucket.resets_at ?? null, nowMs);
     const estimate = isEstimateBucket(bucket);
+    const named = accountLabel(bucket);
     const providerLabel =
-      (!bucket.account || bucket.account === "default" || bucket.account === bucket.provider
-        ? bucket.provider
-        : `${bucket.provider}:${bucket.account}`) + (estimate ? "/est" : "");
+      (named
+        ? `${bucket.provider}:${named}`
+        : !bucket.account || bucket.account === "default" || bucket.account === bucket.provider
+          ? bucket.provider
+          : `${bucket.provider}:${bucket.account}`) + (estimate ? "/est" : "");
     const groupText = bucket.group && bucket.group !== "local-est" ? ` · ${bucket.group}` : "";
 
     return h_flex()
@@ -423,7 +428,7 @@ export default class TokenmaxxMod extends View {
     const p = props() ?? {};
     const nowMs = Date.now();
     const summary = classifySummary(this.snapshot, nowMs);
-    const buckets = this.snapshot?.buckets ?? [];
+    const buckets = sortByAccountOrder(this.snapshot?.buckets ?? []);
     const errors = this.snapshot?.provider_errors ?? [];
     const hasPush = summary.pushBuckets.length > 0 || summary.upgradeBuckets.length > 0;
     const promptText = this.snapshot ? buildKickoffPrompt(this.snapshot, nowMs) : "";

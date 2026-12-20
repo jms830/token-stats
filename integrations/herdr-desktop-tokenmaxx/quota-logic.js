@@ -132,8 +132,31 @@ export function formatPctText(value) {
   return pct === null ? "n/a" : `${Math.round(pct)}%`;
 }
 
+/**
+ * Configured/upstream account name (`account_name`), or the compact badge (`account_short`)
+ * when `compact` and one is set. `null` when ccstat reported neither.
+ */
+export function accountLabel(bucket, { compact = false } = {}) {
+  const clean = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  const name = clean(bucket?.account_name);
+  return compact ? (clean(bucket?.account_short) ?? name) : name;
+}
+
+/** Stable sort by `account_order` (lower first, unset last); ties keep the current order. */
+export function sortByAccountOrder(buckets) {
+  const order = (b) => (Number.isFinite(b?.account_order) ? b.account_order : Number.POSITIVE_INFINITY);
+  return buckets
+    .map((b, i) => [b, i])
+    .sort(([a, ai], [b, bi]) => {
+      const oa = order(a);
+      const ob = order(b);
+      return oa === ob ? ai - bi : oa < ob ? -1 : 1;
+    })
+    .map(([b]) => b);
+}
+
 /** Short display label for a provider bucket. */
-export function shortProviderLabel(bucket) {
+export function shortProviderLabel(bucket, { compact = false } = {}) {
   const prov = String(bucket?.provider || "quota");
   const base =
     prov === "antigravity"
@@ -141,10 +164,12 @@ export function shortProviderLabel(bucket) {
       : prov === "cliproxy"
         ? "cpa"
         : prov;
-  const acct =
-    bucket?.account &&
-    bucket.account !== "default" &&
-    bucket.account !== bucket.provider
+  const named = accountLabel(bucket, { compact });
+  const acct = named
+    ? `:${named}`
+    : bucket?.account &&
+        bucket.account !== "default" &&
+        bucket.account !== bucket.provider
       ? `:${bucket.account}`
       : "";
   if (isEstimateBucket(bucket)) return `${base}${acct}/est`;
@@ -267,13 +292,13 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
 /** Format compact provider pills for sidebar display. */
 export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
-  return buckets.slice(0, Math.max(1, maxItems)).map((b) => {
+  return sortByAccountOrder(buckets).slice(0, Math.max(1, maxItems)).map((b) => {
     const state = b?.pacing?.state || "unknown";
     const known = clampPctOrNull(b?.remaining_pct);
     const pct = known === null ? null : Math.round(known);
     return {
       id: b?.id || `${b?.provider}-${b?.window_label}`,
-      label: `${shortProviderLabel(b)} ${b?.window_label || ""}`.trim(),
+      label: `${shortProviderLabel(b, { compact: true })} ${b?.window_label || ""}`.trim(),
       pct,
       pctText: formatPctText(known),
       resetText: formatCountdown(b?.resets_in_secs, b?.resets_at ?? null, nowMs),

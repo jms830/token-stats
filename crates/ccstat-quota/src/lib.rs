@@ -1,5 +1,6 @@
 //! Live quota collection, tokenmaxx pacing engine, and snapshot caching.
 
+pub mod account;
 pub mod alerts;
 pub mod cache;
 pub mod config;
@@ -10,6 +11,7 @@ pub mod provider;
 pub mod providers;
 pub mod types;
 
+pub use account::AccountConfig;
 pub use alerts::{
     ALERT_STATE_SCHEMA_VERSION, AlertBucketRecord, AlertStateFile, AlertStore, WebhookAlertPayload,
     dispatch_alert_webhook, dispatch_alert_webhook_with_env,

@@ -174,6 +174,18 @@ pub struct QuotaBucket {
     pub credits_balance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_type: Option<String>,
+    /// Display name for the account: config `name`, else the upstream org name when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    /// Compact badge text from config (`short`, 1-3 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_short: Option<String>,
+    /// Sort order from config (`order`, lower first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_order: Option<i64>,
+    /// Stable non-secret identity (`org:<12 hex>` / `acct:<12 hex>`) used for dedupe and config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
     pub source: String,
     pub fetched_at: DateTime<Utc>,
     pub pacing: PacingMetrics,

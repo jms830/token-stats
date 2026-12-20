@@ -231,3 +231,34 @@ test("model-scoped Claude windows are tagged so they differ from the all-models 
     "claude/est",
   );
 });
+
+test("account_name/account_short replace raw omp account ids; null keeps old labels", () => {
+  const omp = { provider: "omp", account: "anthropic-98", window_label: "5h" };
+  assert.equal(shortProviderLabel(omp), "omp:anthropic-98");
+  assert.equal(shortProviderLabel({ ...omp, account_name: "Seer 1" }), "omp:Seer 1");
+  assert.equal(shortProviderLabel({ ...omp, account_name: "Seer 1" }, { compact: true }), "omp:Seer 1");
+  assert.equal(
+    shortProviderLabel({ ...omp, account_name: "Seer 1", account_short: "1" }, { compact: true }),
+    "omp:1",
+  );
+  assert.equal(shortProviderLabel({ ...omp, account_name: null, account_short: null }), "omp:anthropic-98");
+});
+
+test("account_order sorts pills ahead of unordered buckets, ties keep current order", () => {
+  const mk = (id, order) => ({
+    id,
+    provider: "omp",
+    account: id,
+    window_label: "5h",
+    remaining_pct: 50,
+    account_order: order,
+    pacing: { state: "on_pace" },
+  });
+  const snap = { buckets: [mk("a", null), mk("b", 2), mk("c", 1), mk("d", null), mk("e", 2)] };
+  assert.deepEqual(
+    formatSidebarPills(snap, 5).map((p) => p.id),
+    ["c", "b", "e", "a", "d"],
+  );
+  const unordered = { buckets: [mk("x", null), mk("y", null)] };
+  assert.deepEqual(formatSidebarPills(unordered, 5).map((p) => p.id), ["x", "y"]);
+});
