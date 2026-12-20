@@ -170,8 +170,10 @@ export function sortByAccountOrder(buckets) {
 
 /**
  * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
- * so two unnamed OMP logins of one service read `claude A` / `claude B` (ordered by
- * account). A ccstat `account_name` (or `account_short` when `compact`) wins over the letter.
+ * so two OMP logins of one service read `claude A` / `claude B` (ordered by account),
+ * or by their ccstat `account_name` (`account_short` when `compact`) when set. A lone
+ * login of a service is just the service: its default name is the upstream org, which
+ * says nothing there (Codex reports a plan id such as `self_serve_business_prolite`).
  */
 export function shortProviderLabel(bucket, peers = null, { compact = false } = {}) {
   const prov = String(bucket?.provider || "quota");
@@ -181,16 +183,17 @@ export function shortProviderLabel(bucket, peers = null, { compact = false } = {
   let acct = "";
   if (service) {
     base = OMP_SERVICE_NAMES[service] ?? service;
-    if (named) {
+    const accounts = [
+      ...new Set(
+        (Array.isArray(peers) ? peers : [])
+          .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
+          .map((p) => String(p.account)),
+      ),
+    ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const several = accounts.length > 1 || !Array.isArray(peers);
+    if (named && several) {
       acct = ` ${named}`;
     } else {
-      const accounts = [
-        ...new Set(
-          (Array.isArray(peers) ? peers : [])
-            .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
-            .map((p) => String(p.account)),
-        ),
-      ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
       const idx = accounts.indexOf(String(bucket.account));
       if (accounts.length > 1 && idx >= 0 && idx < 26) acct = ` ${String.fromCharCode(65 + idx)}`;
     }
