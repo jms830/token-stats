@@ -24,7 +24,7 @@ const SNAPSHOT = JSON.stringify({
 const element = "const el = () => new Proxy(function () {}, { get: () => el, apply: () => el() });";
 const stubs = {
   "gpui-kit": `${element}\nexport class View {}\nexport const div = el;`,
-  "gpui-base": `${element}\nexport const v_flex = el, h_flex = el;`,
+  "gpui-base": `${element}\nexport const v_flex = el, h_flex = el, Popup = el;`,
   herdr: `
 export const host = { props: {}, shared: {}, execs: [], reads: [], overlay: null };
 export const exec = async (command, args, options) => {
@@ -105,7 +105,7 @@ test("a dialog opened without props (from the palette) uses the sidebar's machin
   const { Mod, host, cleanup } = await loadMod();
   try {
     host.props = { view: "sidebar", machine: "linux-box" };
-    const cx = { notify() {}, spawn() {}, timer: { every() {} } };
+    const cx = { notify() {}, spawn() {}, timer: { every() {} }, focus_handle: () => ({ focus() {} }) };
     new Mod().init({}, cx);
 
     host.props = {};
