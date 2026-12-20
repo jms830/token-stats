@@ -123,6 +123,15 @@ impl ClaudeQuotaProvider {
         crate::account::account_key_from_org(org)
     }
 
+    /// Stamp the Claude Code login's `account_key` on OAuth buckets (live or last good).
+    fn apply_account_key(&self, buckets: &mut [RawQuotaBucket]) {
+        if let Some(key) = self.claude_code_account_key() {
+            for b in buckets {
+                b.account_key = Some(key.clone());
+            }
+        }
+    }
+
     fn should_attempt_oauth(&self) -> bool {
         self.config.use_oauth_api
             || self
@@ -389,11 +398,7 @@ impl QuotaProvider for ClaudeQuotaProvider {
             match resolved {
                 Ok(Some(token)) => match self.fetch_oauth_direct(now, &token).await {
                     Ok(mut buckets) if !buckets.is_empty() => {
-                        if let Some(key) = self.claude_code_account_key() {
-                            for b in &mut buckets {
-                                b.account_key = Some(key.clone());
-                            }
-                        }
+                        self.apply_account_key(&mut buckets);
                         self.write_last_good(&buckets);
                         outcome.buckets = buckets;
                         return outcome;
@@ -416,8 +421,11 @@ impl QuotaProvider for ClaudeQuotaProvider {
             }
 
             if !outcome.errors.is_empty() {
-                let last_good = self.read_last_good(now);
+                // The last good snapshot may predate account keys; key it now so dedupe against
+                // the same org's OMP buckets still holds while the live read is failing.
+                let mut last_good = self.read_last_good(now);
                 if !last_good.is_empty() {
+                    self.apply_account_key(&mut last_good);
                     outcome.buckets = last_good;
                     return outcome;
                 }
