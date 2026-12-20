@@ -182,6 +182,8 @@ export function stateShortTag(state) {
       return "THROTTLE";
     case "exhausted":
       return "EMPTY";
+    case "blocked":
+      return "BLOCKED";
     case "stale":
       return "STALE";
     default:

@@ -17,6 +17,7 @@ export type PacingState =
   | "on_pace"
   | "throttle"
   | "exhausted"
+  | "blocked"
   | "stale"
   | "unknown";
 
@@ -517,6 +518,8 @@ export function stateShortTag(state: PacingState): string {
       return "THROTTLE";
     case "exhausted":
       return "EMPTY";
+    case "blocked":
+      return "BLOCKED";
     case "stale":
       return "STALE";
     default:
