@@ -291,8 +291,9 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
 }
 
 /**
- * Compact sidebar pills: one per account (its most urgent window, as sorted by
- * `parseQuotaSnapshot`), so a second window of one account never hides another account.
+ * Compact sidebar pills: one per account, so a second window of one account never hides
+ * another account. Each account shows its first window in `parseQuotaSnapshot` order:
+ * most urgent pacing state, then the most remaining.
  */
 export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
