@@ -7,15 +7,15 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
-/// On-disk cache layout: the snapshot plus, when present, the cross-provider duplicates it
-/// dropped (see `account::resolve_accounts`). Readers of the snapshot fields alone (such as
+/// On-disk cache layout: the snapshot plus, when present, the readings it withheld (hidden
+/// accounts and cross-provider withheld, see `account::resolve_accounts`). Readers of the snapshot fields alone (such as
 /// the Herdr extension) see the same document as before.
 #[derive(Serialize)]
 struct CacheFileRef<'a> {
     #[serde(flatten)]
     snapshot: &'a QuotaSnapshot,
     #[serde(skip_serializing_if = "<[QuotaBucket]>::is_empty")]
-    duplicate_buckets: &'a [QuotaBucket],
+    withheld_buckets: &'a [QuotaBucket],
 }
 
 #[derive(Deserialize)]
@@ -23,7 +23,7 @@ struct CacheFile {
     #[serde(flatten)]
     snapshot: QuotaSnapshot,
     #[serde(default)]
-    duplicate_buckets: Vec<QuotaBucket>,
+    withheld_buckets: Vec<QuotaBucket>,
 }
 
 /// File-backed cache for [`QuotaSnapshot`].
@@ -45,12 +45,12 @@ impl QuotaCache {
 
     /// Read a cached snapshot if it exists, matches schema version, and is within `ttl_secs`.
     pub fn read_fresh(&self, now: DateTime<Utc>, ttl_secs: u64) -> Option<QuotaSnapshot> {
-        self.read_fresh_with_duplicates(now, ttl_secs)
+        self.read_fresh_with_withheld(now, ttl_secs)
             .map(|(snapshot, _)| snapshot)
     }
 
-    /// [`Self::read_fresh`], plus the duplicate readings cached with the snapshot.
-    pub fn read_fresh_with_duplicates(
+    /// [`Self::read_fresh`], plus the withheld readings cached with the snapshot.
+    pub fn read_fresh_with_withheld(
         &self,
         now: DateTime<Utc>,
         ttl_secs: u64,
@@ -61,7 +61,7 @@ impl QuotaCache {
         let raw = std::fs::read_to_string(&self.path).ok()?;
         let CacheFile {
             mut snapshot,
-            duplicate_buckets: mut duplicates,
+            withheld_buckets: mut withheld,
         } = match serde_json::from_str(&raw) {
             Ok(s) => s,
             Err(e) => {
@@ -83,30 +83,30 @@ impl QuotaCache {
         }
 
         snapshot.from_cache = true;
-        for bucket in snapshot.buckets.iter_mut().chain(duplicates.iter_mut()) {
+        for bucket in snapshot.buckets.iter_mut().chain(withheld.iter_mut()) {
             bucket.resets_in_secs = bucket.resets_at.map(|reset| (reset - now).num_seconds());
         }
 
-        Some((snapshot, duplicates))
+        Some((snapshot, withheld))
     }
 
     /// Write `snapshot` atomically to disk.
     pub fn write(&self, snapshot: &QuotaSnapshot) -> Result<()> {
-        self.write_with_duplicates(snapshot, &[])
+        self.write_with_withheld(snapshot, &[])
     }
 
-    /// Write `snapshot` and the duplicate readings it dropped atomically to disk.
-    pub fn write_with_duplicates(
+    /// Write `snapshot` and the readings it withheld atomically to disk.
+    pub fn write_with_withheld(
         &self,
         snapshot: &QuotaSnapshot,
-        duplicates: &[QuotaBucket],
+        withheld: &[QuotaBucket],
     ) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let payload = serde_json::to_string_pretty(&CacheFileRef {
             snapshot,
-            duplicate_buckets: duplicates,
+            withheld_buckets: withheld,
         })?;
         let file_name = self
             .path
@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_keeps_duplicates_beside_the_snapshot() {
+    fn test_cache_keeps_withheld_beside_the_snapshot() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("quota-snapshot.json");
         let cache = QuotaCache::new(path.clone());
@@ -178,7 +178,7 @@ mod tests {
         let snap = sample_snapshot(t0, t0 + Duration::days(6));
         let mut dup = snap.buckets[0].clone();
         dup.id = "dup".to_string();
-        cache.write_with_duplicates(&snap, &[dup]).unwrap();
+        cache.write_with_withheld(&snap, &[dup]).unwrap();
 
         // The document still parses as a plain snapshot.
         let plain: QuotaSnapshot =
@@ -186,22 +186,22 @@ mod tests {
         assert_eq!(plain.buckets.len(), 1);
 
         let (hit, dups) = cache
-            .read_fresh_with_duplicates(t0 + Duration::seconds(30), 60)
+            .read_fresh_with_withheld(t0 + Duration::seconds(30), 60)
             .unwrap();
         assert_eq!(hit.buckets.len(), 1);
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].id, "dup");
         assert_eq!(dups[0].resets_in_secs, Some(6 * 86_400 - 30));
 
-        // A cache written without duplicates has none.
+        // A cache written without withheld has none.
         cache.write(&snap).unwrap();
         assert!(
             !std::fs::read_to_string(&path)
                 .unwrap()
-                .contains("duplicate_buckets")
+                .contains("withheld_buckets")
         );
         let (_, dups) = cache
-            .read_fresh_with_duplicates(t0 + Duration::seconds(30), 60)
+            .read_fresh_with_withheld(t0 + Duration::seconds(30), 60)
             .unwrap();
         assert!(dups.is_empty());
     }

@@ -264,17 +264,15 @@ fn format_statusline_provider(bucket: &QuotaBucket) -> String {
     if bucket.provider == "claude" && bucket.group.as_deref() == Some("local-est") {
         return "claude/est".to_string();
     }
-    if bucket.provider == "cliproxy" && !bucket.account.trim().is_empty() {
-        return format!("cpa:{}", bucket.account);
-    }
     // The configured badge, else the configured name, else the account label.
-    provider_cell(
-        bucket,
-        bucket
-            .account_short
-            .as_deref()
-            .or(bucket.account_name.as_deref()),
-    )
+    let configured = bucket
+        .account_short
+        .as_deref()
+        .or(bucket.account_name.as_deref());
+    if bucket.provider == "cliproxy" && !bucket.account.trim().is_empty() {
+        return format!("cpa:{}", configured.unwrap_or(&bucket.account));
+    }
+    provider_cell(bucket, configured)
 }
 
 /// Table cell: the configured account name when there is one, else the account label.
@@ -819,6 +817,12 @@ mod tests {
         b.account_short = Some("W".to_string());
         assert_eq!(format_provider_cell(&b), "omp:Work");
         assert_eq!(format_statusline_provider(&b), "omp:W");
+        b.provider = "cliproxy".to_string();
+        b.account = "acct-1".to_string();
+        assert_eq!(format_statusline_provider(&b), "cpa:W");
+        b.account_short = None;
+        b.account_name = None;
+        assert_eq!(format_statusline_provider(&b), "cpa:acct-1");
     }
 
     #[test]

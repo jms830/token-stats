@@ -87,13 +87,14 @@ impl QuotaEngine {
         now: DateTime<Utc>,
     ) -> Result<QuotaSnapshot> {
         if !no_cache
-            && let Some((mut cached, duplicates)) = self
+            && let Some((mut cached, withheld)) = self
                 .cache
-                .read_fresh_with_duplicates(now, self.config.cache_ttl_secs)
+                .read_fresh_with_withheld(now, self.config.cache_ttl_secs)
         {
-            // The cache holds every provider's readings, duplicates included, so selecting
-            // providers comes before dedupe: `--provider claude` still gets the Claude rows an
-            // OMP twin replaced in the full view. A snapshot cached while OMP was enabled must
+            // The cache holds every reading, withheld ones included, so selecting providers
+            // and applying the current account config come before dedupe: `--provider claude`
+            // still gets the Claude rows an OMP twin replaced in the full view, and an account
+            // un-hidden since the refresh shows up. A snapshot cached while OMP was enabled must
             // not keep showing its rows after the user turns OMP off.
             let omp = QuotaProviderKind::Omp.as_str();
             let wanted = |provider: &str| {
@@ -101,7 +102,7 @@ impl QuotaEngine {
                     && filter.is_none_or(|kind| kind.as_str() == provider)
             };
             let mut buckets = std::mem::take(&mut cached.buckets);
-            buckets.extend(duplicates);
+            buckets.extend(withheld);
             buckets.retain(|b| wanted(&b.provider));
             cached.provider_errors.retain(|e| wanted(&e.provider));
             for bucket in &mut buckets {
@@ -181,7 +182,7 @@ impl QuotaEngine {
 
         let ResolvedAccounts {
             mut buckets,
-            duplicates,
+            withheld,
         } = resolve_accounts(buckets, &self.config.accounts, now);
         sort_buckets(&mut buckets);
 
@@ -200,7 +201,7 @@ impl QuotaEngine {
         // Persist full unfiltered runs to cache so downstream statuslines/bars stay instantaneous.
         if filter.is_none()
             && self.config.cache_ttl_secs > 0
-            && let Err(e) = self.cache.write_with_duplicates(&snapshot, &duplicates)
+            && let Err(e) = self.cache.write_with_withheld(&snapshot, &withheld)
         {
             tracing::warn!("Failed to write quota cache: {e}");
         }
@@ -383,7 +384,11 @@ mod tests {
                     plan_type: None,
                     source: "mock".to_string(),
                     observed_at: keyed_now(),
-                    account_key: crate::account::account_key_from_org("anthropic", self.org, None),
+                    account_key: crate::account::account_key_from_org(
+                        "anthropic",
+                        self.org,
+                        Some("me@x.io"),
+                    ),
                 })
                 .collect())
         }
@@ -392,7 +397,9 @@ mod tests {
     #[tokio::test]
     async fn test_engine_dedupes_hides_and_names_accounts() {
         let dir = TempDir::new().unwrap();
-        let shared = crate::account::account_key_from_org("anthropic", "org-shared", None).unwrap();
+        let shared =
+            crate::account::account_key_from_org("anthropic", "org-shared", Some("me@x.io"))
+                .unwrap();
         let mut accounts = std::collections::BTreeMap::new();
         accounts.insert(
             shared.clone(),
@@ -490,13 +497,35 @@ mod tests {
         assert_eq!(ids, ["omp:anthropic-98:5h"]);
 
         // With OMP turned off, the cached Claude reading comes back.
-        let mut omp_off = cfg;
+        let mut omp_off = cfg.clone();
         omp_off.omp.enabled = false;
         let engine = QuotaEngine::with_providers(omp_off, providers());
         let snap = engine.collect_at(None, false, now).await.unwrap();
         assert!(snap.from_cache);
         let ids: Vec<_> = snap.buckets.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["claude:default:5h"]);
+
+        // An account hidden at refresh time comes back from the cache once un-hidden.
+        let mut hiding = cfg.clone();
+        hiding.accounts.insert(
+            "omp:anthropic-98".to_string(),
+            crate::account::AccountConfig {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let engine = QuotaEngine::with_providers(hiding, providers());
+        let hidden = engine.collect_at(None, true, now).await.unwrap();
+        let ids: Vec<_> = hidden.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["claude:default:5h"]);
+        let engine = QuotaEngine::with_providers(cfg, providers());
+        let omp = engine
+            .collect_at(Some(QuotaProviderKind::Omp), false, now)
+            .await
+            .unwrap();
+        assert!(omp.from_cache);
+        let ids: Vec<_> = omp.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["omp:anthropic-98:5h"]);
     }
 
     #[tokio::test]

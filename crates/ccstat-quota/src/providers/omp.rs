@@ -1181,16 +1181,19 @@ mod tests {
     fn malformed_identity_metadata_reads_as_absent() {
         let json = r#"{"reports":[
           {"provider":"anthropic","metadata":{"accountId":42,"email":null,"orgId":{"x":1},"credentialId":7},"limits":[{"id":"anthropic:5h","window":{"id":"5h"},"amount":{"usedFraction":0.5,"unit":"percent"}}]},
+          {"provider":"openai-codex","metadata":{"orgId":"org-1","email":"me@x.io"},"limits":[{"id":"codex:5h","window":{"id":"5h"},"amount":{"usedFraction":0.25,"unit":"percent"}}]},
           {"provider":"openai-codex","metadata":{"orgId":"org-1"},"limits":[{"id":"codex:5h","window":{"id":"5h"},"amount":{"usedFraction":0.25,"unit":"percent"}}]}
         ]}"#;
         let b = parse_omp_usage_json(json, now()).unwrap();
-        assert_eq!(b.len(), 2);
+        assert_eq!(b.len(), 3);
         assert_eq!(b[0].account, "anthropic-7");
         assert!(b[0].account_key.is_none());
         assert_eq!(
             b[1].account_key,
-            crate::account::account_key_from_org("openai-codex", "org-1", None)
+            crate::account::account_key_from_org("openai-codex", "org-1", Some("me@x.io"))
         );
+        // An org id without a member identity is not a shared key.
+        assert!(b[2].account_key.is_none());
     }
 
     #[test]

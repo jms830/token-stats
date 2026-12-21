@@ -775,6 +775,19 @@ function isBetterPillBucket(a, b) {
 }
 
 /**
+ * Whether a cached snapshot shows a window whose reset has already passed. ccstat may hold a
+ * newer reading of that window (an OMP row that reset while its native twin is current), so
+ * a fresh-but-outlived cache should be re-read through `ccstat quota` instead.
+ */
+export function snapshotOutlivedReset(snapshot, nowMs = Date.now()) {
+  const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
+  return buckets.some((b) => {
+    const resetMs = b?.resets_at ? Date.parse(b.resets_at) : Number.NaN;
+    return Number.isFinite(resetMs) && resetMs <= nowMs;
+  });
+}
+
+/**
  * Compact sidebar pills: one per account, so a second window of one account never hides
  * another account. Accounts are ordered by `account_order` (unset last); ties keep the
  * order of their first bucket in `parseQuotaSnapshot` order. Each pill shows that

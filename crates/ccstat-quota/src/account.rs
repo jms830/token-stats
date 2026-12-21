@@ -87,20 +87,17 @@ fn normalized_email(email: Option<&str>) -> Option<String> {
         .filter(|e| !e.is_empty())
 }
 
-/// `org:` + first 12 hex of sha256(`service|org id[|lowercase email]`). `None` for a blank
-/// service or org id.
+/// `org:` + first 12 hex of sha256(`service|org id|lowercase email`). `None` unless all
+/// three are present.
 ///
-/// `service` is the upstream service (`anthropic` for Claude). The email, when known, tells
-/// two members of one organization apart: each has their own quota.
+/// `service` is the upstream service (`anthropic` for Claude). The email is required: it
+/// tells two members of one organization apart, and each member has their own quota. An
+/// org id alone would merge them.
 pub fn account_key_from_org(service: &str, org_id: &str, email: Option<&str>) -> Option<String> {
     let (service, org_id) = (service.trim().to_lowercase(), org_id.trim());
-    if service.is_empty() || org_id.is_empty() {
-        return None;
-    }
-    let email = normalized_email(email);
-    let mut parts = vec![service.as_str(), org_id];
-    parts.extend(email.as_deref());
-    Some(format!("org:{}", hash12(&parts)))
+    let email = normalized_email(email)?;
+    (!service.is_empty() && !org_id.is_empty())
+        .then(|| format!("org:{}", hash12(&[service.as_str(), org_id, &email])))
 }
 
 /// `acct:` + first 12 hex of sha256(`service|account_id|lowercase email`). Needs all three.
@@ -121,51 +118,54 @@ fn lookup<'a>(
         .or_else(|| accounts.get(&format!("{provider}:{account}")))
 }
 
-/// Buckets kept for display, and the cross-provider duplicates dropped in their favour.
+/// Buckets kept for display, and the readings withheld from it.
 #[derive(Debug, Default)]
 pub struct ResolvedAccounts {
     pub buckets: Vec<QuotaBucket>,
-    /// Readings another provider's row replaced. Cached alongside the snapshot so a later
-    /// single-provider read (or one with OMP turned off) can still show them.
-    pub duplicates: Vec<QuotaBucket>,
+    /// Readings of hidden accounts, and duplicates another provider's row replaced. Cached
+    /// beside the snapshot, so a later single-provider read, one with OMP turned off, or one
+    /// after the user un-hides an account can still show them.
+    pub withheld: Vec<QuotaBucket>,
 }
 
 /// Apply per-account config, then drop duplicate windows reported for one account by
 /// several providers.
 ///
 /// Hidden accounts go first, so a hidden row never stands in for a visible one. Among rows
-/// with the same `account_key`, window, and group, the winner is a current reading (its
-/// reset still ahead of `now`) over one whose window already reset, then `omp` over other
-/// providers, then the first seen. Only rows from a provider other than the winner's are
-/// dropped. Names, badges, and order always come from config, so removing an entry clears
-/// them.
+/// with the same `account_key`, window, and group, the winner is a reading whose reset is
+/// known and still ahead of `now`, then one with no known reset, then one whose window
+/// already reset; then `omp` over other providers; then the first seen. Only rows from a
+/// provider other than the winner's are dropped. Names, badges, and order always come from
+/// config, so removing an entry clears them.
 pub fn resolve_accounts(
     buckets: Vec<QuotaBucket>,
     accounts: &BTreeMap<String, AccountConfig>,
     now: DateTime<Utc>,
 ) -> ResolvedAccounts {
-    let visible: Vec<QuotaBucket> = buckets
-        .into_iter()
-        .filter_map(|mut b| {
-            let cfg = lookup(accounts, b.account_key.as_deref(), &b.provider, &b.account);
-            if cfg.is_some_and(|c| c.hidden) {
-                return None;
-            }
-            b.account_name = cfg
-                .and_then(|c| c.name.as_deref())
-                .map(|n| n.trim().to_string());
-            b.account_short = cfg.and_then(|c| c.short.clone());
-            b.account_order = cfg.and_then(|c| c.order);
-            Some(b)
-        })
-        .collect();
+    let mut out = ResolvedAccounts::default();
+    let mut visible = Vec::with_capacity(buckets.len());
+    for mut b in buckets {
+        let cfg = lookup(accounts, b.account_key.as_deref(), &b.provider, &b.account);
+        b.account_name = cfg
+            .and_then(|c| c.name.as_deref())
+            .map(|n| n.trim().to_string());
+        b.account_short = cfg.and_then(|c| c.short.clone());
+        b.account_order = cfg.and_then(|c| c.order);
+        if cfg.is_some_and(|c| c.hidden) {
+            out.withheld.push(b);
+        } else {
+            visible.push(b);
+        }
+    }
 
     let omp = QuotaProviderKind::Omp.as_str();
     let rank = |b: &QuotaBucket| {
-        (
-            b.resets_at.is_none_or(|reset| reset > now),
-            b.provider == omp,
-        )
+        let freshness = match b.resets_at {
+            Some(reset) if reset > now => 2,
+            None => 1,
+            Some(_) => 0,
+        };
+        (freshness, b.provider == omp)
     };
     // Window identity -> index of the best row so far (first seen wins ties).
     let mut best: HashMap<(&str, &str, Option<&str>), usize> = HashMap::new();
@@ -191,10 +191,9 @@ pub fn resolve_accounts(
         })
         .collect();
 
-    let mut out = ResolvedAccounts::default();
     for (b, duplicate) in visible.into_iter().zip(is_duplicate) {
         if duplicate {
-            out.duplicates.push(b);
+            out.withheld.push(b);
         } else {
             out.buckets.push(b);
         }
@@ -250,7 +249,7 @@ mod tests {
     #[test]
     fn key_hash_hides_raw_ids() {
         let org = "0f8fad5b-d9cb-469f-a165-70867728950e";
-        let k = account_key_from_org("anthropic", org, None).unwrap();
+        let k = account_key_from_org("anthropic", org, Some("me@x.io")).unwrap();
         assert_eq!(k.len(), "org:".len() + 12);
         assert!(!k.contains(&org[..8]));
         let a = account_key_from_account("anthropic", "acct-secret-id", "Me@Example.com").unwrap();
@@ -261,8 +260,11 @@ mod tests {
             account_key_from_account("anthropic", "acct-secret-id", "me@example.com").unwrap()
         );
         assert!(account_key_from_account("anthropic", "x", "").is_none());
-        assert!(account_key_from_org("anthropic", "  ", None).is_none());
-        assert!(account_key_from_org("", org, None).is_none());
+        assert!(account_key_from_org("anthropic", "  ", Some("me@x.io")).is_none());
+        assert!(account_key_from_org("", org, Some("me@x.io")).is_none());
+        // An org id alone would merge every member of the organization.
+        assert!(account_key_from_org("anthropic", org, None).is_none());
+        assert!(account_key_from_org("anthropic", org, Some(" ")).is_none());
     }
 
     #[test]
@@ -283,7 +285,6 @@ mod tests {
             claude,
             account_key_from_org("anthropic", org, Some("you@x.io"))
         );
-        assert_ne!(claude, account_key_from_org("anthropic", org, None));
     }
 
     #[test]
@@ -313,9 +314,9 @@ mod tests {
             ]
         );
         assert_eq!(out.buckets[1].window_label, "7d");
-        let dup: Vec<_> = out.duplicates.iter().map(|b| b.id.as_str()).collect();
+        let dup: Vec<_> = out.withheld.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(dup, ["claude:default:5h"]);
-        assert_eq!(out.duplicates[0].window_label, "5h");
+        assert_eq!(out.withheld[0].window_label, "5h");
     }
 
     #[test]
@@ -329,7 +330,7 @@ mod tests {
         let out = resolve_accounts(vec![stale_omp, live_claude], &BTreeMap::new(), now);
         assert_eq!(out.buckets.len(), 1);
         assert_eq!(out.buckets[0].provider, "claude");
-        assert_eq!(out.duplicates[0].provider, "omp");
+        assert_eq!(out.withheld[0].provider, "omp");
     }
 
     #[test]
@@ -346,7 +347,24 @@ mod tests {
         );
         let ids: Vec<_> = out.buckets.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["claude:default:5h"]);
-        assert!(out.duplicates.is_empty());
+        // Kept aside, so un-hiding the account brings it back from the cache.
+        let withheld: Vec<_> = out.withheld.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(withheld, ["omp:anthropic-98:5h"]);
+    }
+
+    #[test]
+    fn known_future_reset_beats_an_unknown_one() {
+        let k = Some("org:aaaaaaaaaaaa");
+        let now = now();
+        let mut live_claude = bucket("claude", "default", k);
+        live_claude.resets_at = Some(now + chrono::Duration::hours(2));
+        let out = resolve_accounts(
+            vec![bucket("omp", "anthropic-98", k), live_claude],
+            &BTreeMap::new(),
+            now,
+        );
+        assert_eq!(out.buckets.len(), 1);
+        assert_eq!(out.buckets[0].provider, "claude");
     }
 
     #[test]
