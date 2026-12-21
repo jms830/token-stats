@@ -17,6 +17,7 @@ export type PacingState =
   | "on_pace"
   | "throttle"
   | "exhausted"
+  | "blocked"
   | "stale"
   | "unknown";
 
@@ -124,6 +125,11 @@ export interface PiCompletionItem {
 export interface PiExtensionUI {
   notify(message: string, level?: "info" | "warning" | "error"): void;
   setStatus?(key: string, text: string | undefined): void;
+  /** Multi-line editor dialog; resolves undefined when cancelled. */
+  editor?(title: string, prefill?: string): Promise<string | undefined>;
+  /** Replace the text in Pi's input box. */
+  setEditorText?(text: string): void;
+  confirm?(title: string, message: string): Promise<boolean>;
 }
 
 export interface PiExtensionContext {
@@ -512,6 +518,8 @@ export function stateShortTag(state: PacingState): string {
       return "THROTTLE";
     case "exhausted":
       return "EMPTY";
+    case "blocked":
+      return "BLOCKED";
     case "stale":
       return "STALE";
     default:
@@ -748,4 +756,108 @@ export function buildToolResponse(
       snapshot,
     },
   };
+}
+
+/** Template in effect for the tokenmaxx kickoff prompt (`ccstat --json quota prompt show`). */
+export interface PromptTemplateInfo {
+  template_path: string;
+  custom: boolean;
+  template: string;
+  default_template: string;
+}
+
+export type PromptAction = "render" | "edit" | "reset" | "path";
+
+/** Parse `/quota prompt [edit|reset|path]`; null when the args aren't a prompt command. */
+export function parsePromptCommandArgs(rawArgs: string): PromptAction | null | "invalid" {
+  const tokens = String(rawArgs ?? "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens[0] !== "prompt") return null;
+  if (tokens.length === 1) return "render";
+  if (tokens.length === 2 && ["edit", "reset", "path"].includes(tokens[1]!)) {
+    return tokens[1] as PromptAction;
+  }
+  return "invalid";
+}
+
+async function runCcstatText(
+  runner: CommandRunner,
+  args: string[],
+  opts: {
+    ccstatBin?: string;
+    timeoutMs?: number;
+    env?: Record<string, string | undefined>;
+  },
+): Promise<FetchResult<string>> {
+  const bin = opts.ccstatBin || resolveCcstatBin(opts.env);
+  const res = await runner(bin, args, {
+    timeoutMs: opts.timeoutMs ?? 10_000,
+    env: opts.env,
+  });
+  if (res.ok) return { ok: true, data: res.stdout };
+  const missingBinary = Boolean(res.missingBinary);
+  return {
+    ok: false,
+    error: missingBinary
+      ? `ccstat binary "${bin}" not found.`
+      : res.timedOut
+        ? `ccstat ${args.join(" ")} timed out.`
+        : res.stderr.trim() || `ccstat exited with code ${res.code ?? "unknown"}.`,
+    missingBinary,
+    hint: missingBinary
+      ? CCSTAT_MISSING_HINT
+      : "Update ccstat (the `quota prompt` command needs ccstat 0.6.2 from token-stats master or newer).",
+  };
+}
+
+/** Render the kickoff prompt from live quota and the user's template. */
+export async function fetchKickoffPrompt(
+  runner: CommandRunner,
+  opts: { ccstatBin?: string; timeoutMs?: number; env?: Record<string, string | undefined> } = {},
+): Promise<FetchResult<string>> {
+  const res = await runCcstatText(runner, ["quota", "prompt"], opts);
+  return res.ok ? { ok: true, data: res.data.trim() } : res;
+}
+
+/** Read the template in effect, its path, and the default. */
+export async function fetchPromptTemplate(
+  runner: CommandRunner,
+  opts: { ccstatBin?: string; timeoutMs?: number; env?: Record<string, string | undefined> } = {},
+): Promise<FetchResult<PromptTemplateInfo>> {
+  const res = await runCcstatText(runner, ["--json", "quota", "prompt", "show"], opts);
+  if (!res.ok) return res;
+  try {
+    const info = JSON.parse(res.data) as PromptTemplateInfo;
+    if (typeof info?.template !== "string" || typeof info?.template_path !== "string") {
+      throw new Error("missing template fields");
+    }
+    return { ok: true, data: info };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Invalid JSON from ccstat quota prompt show: ${err instanceof Error ? err.message : String(err)}`,
+      missingBinary: false,
+      hint: "Update ccstat to a build with `ccstat quota prompt`.",
+    };
+  }
+}
+
+/** Save a new template (`--text=` so text starting with `-` isn't read as a flag). */
+export async function savePromptTemplate(
+  runner: CommandRunner,
+  text: string,
+  opts: { ccstatBin?: string; timeoutMs?: number; env?: Record<string, string | undefined> } = {},
+): Promise<FetchResult<string>> {
+  return runCcstatText(runner, ["quota", "prompt", "set", `--text=${text}`], opts);
+}
+
+/** Delete the custom template so the default applies again. */
+export async function resetPromptTemplate(
+  runner: CommandRunner,
+  opts: { ccstatBin?: string; timeoutMs?: number; env?: Record<string, string | undefined> } = {},
+): Promise<FetchResult<string>> {
+  return runCcstatText(runner, ["quota", "prompt", "reset"], opts);
 }

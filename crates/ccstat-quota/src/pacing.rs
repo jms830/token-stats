@@ -70,7 +70,17 @@ pub fn compute_pacing(
         };
     }
 
-    let (Some(win_mins), Some(reset)) = (window_minutes.filter(|&m| m > 0), resets_at) else {
+    // Checked conversions: a provider-reported window too large for chrono (or one that would
+    // start before the representable date range) is treated as an unknown window, never a panic.
+    let timing = window_minutes
+        .filter(|&m| m > 0)
+        .zip(resets_at)
+        .and_then(|(mins, reset)| {
+            let duration = i64::try_from(mins).ok().and_then(Duration::try_minutes)?;
+            let start = reset.checked_sub_signed(duration)?;
+            Some((duration, reset, start))
+        });
+    let Some((win_duration, reset, window_start)) = timing else {
         return if remaining_pct <= thresholds.exhausted_remaining_pct {
             PacingMetrics {
                 time_elapsed_pct: None,
@@ -98,9 +108,7 @@ pub fn compute_pacing(
         };
     };
 
-    let win_duration = Duration::minutes(win_mins as i64);
     let total_secs = win_duration.num_seconds().max(1) as f64;
-    let window_start = reset - win_duration;
     let elapsed_secs = (now - window_start).num_seconds() as f64;
     let time_elapsed_pct = (elapsed_secs / total_secs * 100.0).clamp(0.0, 100.0);
     let time_remaining_pct = (100.0 - time_elapsed_pct).clamp(0.0, 100.0);
@@ -173,6 +181,53 @@ pub fn compute_pacing(
     }
 }
 
+/// Shorter windows in the same subscription pool cannot use quota while its
+/// weekly limit is full. Scoped model pools and estimates are independent.
+pub(crate) fn apply_weekly_limits(buckets: &mut [QuotaBucket]) {
+    let full_weeks: Vec<_> = buckets
+        .iter()
+        .filter(|bucket| {
+            bucket.is_weekly()
+                && !bucket.is_estimate()
+                && bucket.pacing.state == PacingState::Exhausted
+                && bucket.remaining_pct == 0.0
+        })
+        .map(|bucket| {
+            (
+                bucket.provider.clone(),
+                bucket.account.clone(),
+                bucket.group.clone(),
+                bucket.resets_at,
+            )
+        })
+        .collect();
+
+    for bucket in buckets.iter_mut().filter(|bucket| {
+        bucket
+            .window_minutes
+            .is_some_and(|minutes| minutes < 10_080)
+            && !bucket.is_estimate()
+            && !matches!(
+                bucket.pacing.state,
+                PacingState::Exhausted | PacingState::Stale
+            )
+    }) {
+        let Some((_, _, _, reset)) = full_weeks.iter().find(|(provider, account, group, _)| {
+            *provider == bucket.provider && *account == bucket.account && *group == bucket.group
+        }) else {
+            continue;
+        };
+        let reset = reset
+            .map(|at| format!(" until {}", at.format("%a %b %-d, %H:%M UTC")))
+            .unwrap_or_default();
+        bucket.pacing.state = PacingState::Blocked;
+        bucket.pacing.suggested_action = SuggestedAction::SwitchProvider;
+        bucket.pacing.surplus_pct = None;
+        bucket.pacing.burn_multiplier_needed = None;
+        bucket.pacing.recommendation = format!("Weekly quota exhausted{reset}");
+    }
+}
+
 /// Build prioritized tokenmaxx alerts from buckets in actionable states.
 ///
 /// Heuristic estimate buckets ([`QuotaBucket::is_estimate`]) are skipped: a guessed
@@ -187,10 +242,14 @@ pub fn build_alerts(buckets: &[QuotaBucket], now: DateTime<Utc>) -> Vec<Tokenmax
                 .map(format_duration_short)
                 .unwrap_or_else(|| "unknown".to_string());
             let headline = format!(
-                "[{}] {} {} ({:.0}% left, resets in {})",
+                "[{}] {} {}{} ({:.0}% left, resets in {})",
                 b.pacing.state.short_tag(),
                 b.provider,
                 b.window_label,
+                b.group
+                    .as_deref()
+                    .map(|group| format!(" · {group}"))
+                    .unwrap_or_default(),
                 b.remaining_pct,
                 resets_str
             );
@@ -369,6 +428,19 @@ mod tests {
         // 8. Unknown (missing reset_at)
         let unknown = compute_pacing(0.0, Some(300), None, now, "antigravity", "5h", &t);
         assert_eq!(unknown.state, PacingState::Unknown);
+    }
+
+    #[test]
+    fn test_compute_pacing_oversized_window_is_unknown_not_panic() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let t = PacingThresholds::default();
+        let reset = Some(now + Duration::minutes(60));
+        // Beyond TimeDelta's range, beyond i64, and in range but before chrono's minimum date.
+        for mins in [u64::MAX, i64::MAX as u64, 400_000 * 366 * 1440] {
+            let m = compute_pacing(50.0, Some(mins), reset, now, "omp", "x", &t);
+            assert_eq!(m.state, PacingState::Unknown, "window_minutes={mins}");
+            assert!(m.time_elapsed_pct.is_none());
+        }
     }
 
     #[test]

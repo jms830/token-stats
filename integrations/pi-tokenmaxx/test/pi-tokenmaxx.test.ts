@@ -10,6 +10,7 @@ import piTokenmaxx, {
 } from "../index.ts";
 import {
   fetchQuotaJson,
+  parsePromptCommandArgs,
   parseQuotaCommandArgs,
   resolveCcstatBin,
   type CommandResult,
@@ -472,5 +473,97 @@ if (args.includes("--statusline")) {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("parsePromptCommandArgs recognises prompt actions only", () => {
+    expect(parsePromptCommandArgs("prompt")).toBe("render");
+    expect(parsePromptCommandArgs("  PROMPT   Edit ")).toBe("edit");
+    expect(parsePromptCommandArgs("prompt reset")).toBe("reset");
+    expect(parsePromptCommandArgs("prompt path")).toBe("path");
+    expect(parsePromptCommandArgs("prompt nope")).toBe("invalid");
+    expect(parsePromptCommandArgs("claude --fresh")).toBeNull();
+    expect(parsePromptCommandArgs("")).toBeNull();
+  });
+
+  test("/quota prompt fills the input box and prompt edit saves through ccstat", async () => {
+    const calls: Array<readonly string[]> = [];
+    let template = "Default:\n{{targets}}\n";
+    let custom = false;
+    const runner: CommandRunner = async (_bin, args) => {
+      calls.push(args);
+      const joined = args.join(" ");
+      if (joined === "quota prompt") {
+        return { ok: true, code: 0, stdout: "Go:\n- zai (default/7d): 97% left\n", stderr: "" };
+      }
+      if (joined === "--json quota prompt show") {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            template_path: "/cfg/ccstat/tokenmaxx-prompt.md",
+            custom,
+            template,
+            default_template: "Default:\n{{targets}}\n",
+          }),
+          stderr: "",
+        };
+      }
+      if (args[2] === "set") {
+        template = String(args[3]).replace(/^--text=/, "");
+        custom = true;
+        return { ok: true, code: 0, stdout: "", stderr: "Saved" };
+      }
+      if (joined === "quota prompt reset") {
+        custom = false;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      }
+      return { ok: false, code: 2, stdout: "", stderr: `unexpected ${joined}` };
+    };
+
+    const fake = createFakePi();
+    let editorText = "";
+    const editorCalls: Array<{ title: string; prefill?: string }> = [];
+    let nextEdit: string | undefined = "-- Spend it --\n{{targets}}";
+    fake.ctx.ui.setEditorText = (text) => {
+      editorText = text;
+    };
+    fake.ctx.ui.editor = async (title, prefill) => {
+      editorCalls.push({ title, prefill });
+      return nextEdit;
+    };
+    fake.ctx.ui.confirm = async () => true;
+
+    createPiTokenmaxxExtension({ runner, ccstatBin: "/mock/ccstat" })(fake.api);
+    const cmd = fake.commands.get("quota")!;
+
+    expect(cmd.getArgumentCompletions!("prompt e").map((o) => o.value)).toEqual(["prompt edit"]);
+
+    await cmd.handler("prompt", fake.ctx);
+    expect(editorText).toBe("Go:\n- zai (default/7d): 97% left");
+
+    await cmd.handler("prompt edit", fake.ctx);
+    expect(editorCalls[0]!.prefill).toBe("Default:\n{{targets}}\n");
+    // Text starting with "-" goes through --text= so clap doesn't read it as a flag.
+    expect(calls.some((a) => a[3] === "--text=-- Spend it --\n{{targets}}")).toBe(true);
+    expect(template).toBe("-- Spend it --\n{{targets}}");
+    expect(fake.notifications.at(-1)!.message).toContain("Kickoff prompt saved");
+
+    nextEdit = undefined;
+    await cmd.handler("prompt edit", fake.ctx);
+    expect(fake.notifications.at(-1)!.message).toBe("Kickoff prompt unchanged.");
+
+    nextEdit = "No placeholder here";
+    await cmd.handler("prompt edit", fake.ctx);
+    expect(fake.notifications.at(-1)!.level).toBe("warning");
+
+    await cmd.handler("prompt reset", fake.ctx);
+    expect(custom).toBe(false);
+    expect(fake.notifications.at(-1)!.message).toBe("Kickoff prompt reset to the default.");
+
+    await cmd.handler("prompt path", fake.ctx);
+    expect(fake.notifications.at(-1)!.message).toContain("/cfg/ccstat/tokenmaxx-prompt.md");
+
+    await cmd.handler("prompt bogus", fake.ctx);
+    expect(fake.notifications.at(-1)!.level).toBe("warning");
   });
 });

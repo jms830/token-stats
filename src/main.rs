@@ -6,9 +6,9 @@ use ccstat::{
         filter_monthly_data,
     },
     cli::{
-        BlocksArgs, Cli, Command, McpArgs, Provider, QuotaArgs, Report, ServeArgs, WeeklyArgs,
-        is_statusline_command, parse_date_filter, parse_weekday, resolve_provider_report,
-        validate_provider_report,
+        BlocksArgs, Cli, Command, McpArgs, PromptAction, Provider, QuotaAction, QuotaArgs,
+        QuotaPromptArgs, Report, ServeArgs, WeeklyArgs, is_statusline_command, parse_date_filter,
+        parse_weekday, resolve_provider_report, validate_provider_report,
     },
     cost_calculator::CostCalculator,
     data_loader::DataLoader,
@@ -216,6 +216,9 @@ async fn handle_serve_command(args: &ServeArgs) -> Result<()> {
 }
 
 async fn handle_quota_command(cli: &Cli, args: &QuotaArgs) -> Result<()> {
+    if let Some(QuotaAction::Prompt(prompt_args)) = &args.action {
+        return handle_quota_prompt_command(cli, args, prompt_args).await;
+    }
     let config = QuotaConfig::load(args.config.as_deref())?;
     let engine = QuotaEngine::with_default_providers(config.clone());
     let filter = args.provider.into_kind();
@@ -269,6 +272,133 @@ async fn handle_quota_command(cli: &Cli, args: &QuotaArgs) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+async fn handle_quota_prompt_command(
+    cli: &Cli,
+    args: &QuotaArgs,
+    prompt_args: &QuotaPromptArgs,
+) -> Result<()> {
+    use ccstat::quota::{
+        load_prompt_template, prompt_template_path, render_kickoff_prompt, reset_prompt_template,
+        save_prompt_template,
+    };
+
+    let path = prompt_template_path(args.config.as_deref());
+    match &prompt_args.action {
+        None => {
+            let config = QuotaConfig::load(args.config.as_deref())?;
+            let engine = QuotaEngine::with_default_providers(config.clone());
+            let snapshot = engine
+                .collect(args.provider.into_kind(), args.no_cache)
+                .await?;
+            let template = load_prompt_template(&path)?;
+            let prompt = render_kickoff_prompt(&template.template, &snapshot, chrono::Utc::now());
+            if cli.json {
+                let out = serde_json::json!({
+                    "prompt": prompt,
+                    "template_path": template.path,
+                    "custom": template.custom,
+                    "generated_at": snapshot.generated_at,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{prompt}");
+            }
+        }
+        Some(PromptAction::Show) => {
+            let template = load_prompt_template(&path)?;
+            if cli.json {
+                let out = serde_json::json!({
+                    "template_path": template.path,
+                    "custom": template.custom,
+                    "template": template.template,
+                    "default_template": ccstat::quota::DEFAULT_PROMPT_TEMPLATE,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print!("{}", template.template);
+            }
+        }
+        Some(PromptAction::Path) => println!("{}", path.display()),
+        Some(PromptAction::Set { text, file }) => {
+            let body = match (text, file) {
+                (Some(text), _) => text.clone(),
+                (None, Some(file)) if file.as_os_str() != "-" => std::fs::read_to_string(file)?,
+                _ => {
+                    if is_terminal::is_terminal(std::io::stdin()) {
+                        return Err(CcstatError::InvalidArgument(
+                            "pass --text, a file, or pipe the template on stdin".to_string(),
+                        ));
+                    }
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                    buf
+                }
+            };
+            save_prompt_template(&path, &body)?;
+            eprintln!("Saved tokenmaxx prompt template to {}", path.display());
+        }
+        Some(PromptAction::Reset) => {
+            if reset_prompt_template(&path)? {
+                eprintln!(
+                    "Removed {}; the default prompt applies again",
+                    path.display()
+                );
+            } else {
+                eprintln!("No custom prompt template; the default already applies");
+            }
+        }
+        Some(PromptAction::Edit) => {
+            let template = load_prompt_template(&path)?;
+            if !template.custom {
+                save_prompt_template(&path, &template.template)?;
+            }
+            open_in_editor(&path)?;
+            // An emptied file falls back to the default; say so instead of failing.
+            if !load_prompt_template(&path)?.custom {
+                eprintln!("The template is empty; the default prompt applies");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Open `path` in `$VISUAL`/`$EDITOR` (default `vi`, or `notepad` on Windows) and wait.
+fn open_in_editor(path: &std::path::Path) -> Result<()> {
+    let editor = ["VISUAL", "EDITOR"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_string()
+            } else {
+                "vi".to_string()
+            }
+        });
+
+    // Run through the shell so editors configured with flags (`code --wait`) work.
+    let status = if cfg!(windows) {
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(&editor)
+            .arg(path)
+            .status()?
+    } else {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("sh")
+            .arg(path)
+            .status()?
+    };
+    if !status.success() {
+        return Err(CcstatError::InvalidArgument(format!(
+            "editor `{editor}` exited with {status}"
+        )));
+    }
     Ok(())
 }
 
@@ -583,11 +713,18 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
 
     // --- Generic providers ---
     macro_rules! load_generic {
-        ($loader_ty:ty, $name:expr) => {{
+        ($loader_ty:ty, $name:expr) => {
+            load_generic!(@loaded <$loader_ty>::new().await, $name)
+        };
+        (@loaded $loader:expr, $name:expr) => {
+            load_generic!(@hooked $loader, $name, |_loader, _filter| {}, {})
+        };
+        // `$prepare` runs with the loader and the report filter before loading;
+        // `$on_ok` runs only when the provider's report succeeded.
+        (@hooked $loader:expr, $name:expr, |$l:ident, $f:ident| $prepare:block, $on_ok:block) => {{
             let sp = false;
-            let loader = <$loader_ty>::new().await;
-            match loader {
-                Ok(loader) => {
+            match $loader {
+                Ok(mut loader) => {
                     let pricing_fetcher = Arc::new(PricingFetcher::new(false).await);
                     let cost_calculator = Arc::new(CostCalculator::new(pricing_fetcher));
                     let aggregator = create_aggregator_with_timezone(
@@ -597,16 +734,26 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
                         cli.utc,
                     )?;
                     let filter = build_usage_filter(cli, &aggregator)?;
+                    {
+                        let $l = &mut loader;
+                        let $f = &filter;
+                        $prepare
+                    }
                     let entries = loader.load_entries();
                     let filtered = filter.filter_stream(entries).await;
 
-                    if matches!(report, Report::Session(_)) {
+                    let ok = if matches!(report, Report::Session(_)) {
                         let sessions = aggregator.aggregate_sessions(filtered, cli.mode).await;
+                        let ok = sessions.is_ok();
                         collect_provider!(sessions, $name, &mut all_sessions);
+                        ok
                     } else {
                         let daily = aggregator.aggregate_daily(filtered, cli.mode).await;
+                        let ok = daily.is_ok();
                         collect_provider!(daily, $name, &mut all_daily);
-                    }
+                        ok
+                    };
+                    if ok $on_ok
                 }
                 Err(e) => {
                     warn!("Skipping {} provider: {}", $name, e);
@@ -618,8 +765,33 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
     load_generic!(ccstat_provider_codex::DataLoader, "codex");
     load_generic!(ccstat_provider_opencode::DataLoader, "opencode");
     load_generic!(ccstat_provider_amp::DataLoader, "amp");
-    load_generic!(ccstat_provider_pi::DataLoader, "pi");
-    load_generic!(ccstat_provider_pi::OmpDataLoader, "omp");
+    // Pi and OMP roots can overlap (a symlinked or nested agent directory);
+    // resolve that so no model call is counted twice.
+    match (
+        ccstat_provider_pi::DataLoader::new().await,
+        ccstat_provider_pi::OmpDataLoader::new().await,
+    ) {
+        (Ok(pi), Ok(omp)) => {
+            let resolved = ccstat_provider_pi::resolve_overlap(pi, omp);
+            if let Some(note) = resolved.note {
+                warn!("{note}");
+            }
+            // Pi stages what its report counts (after the report filter); OMP
+            // skips it only if Pi's report succeeded.
+            load_generic!(@hooked Ok::<_, CcstatError>(resolved.pi), "pi",
+            |pi_loader, report_filter| {
+                pi_loader.stage_copies_matching(report_filter.clone());
+            },
+            {
+                resolved.copies.commit();
+            });
+            load_generic!(@loaded Ok::<_, CcstatError>(resolved.omp), "omp");
+        }
+        (pi, omp) => {
+            load_generic!(@loaded pi, "pi");
+            load_generic!(@loaded omp, "omp");
+        }
+    }
 
     // Hermes is optional: skip it entirely (no warning, no pricing setup) unless
     // support is compiled in and a Hermes database exists.
@@ -661,6 +833,13 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
                 "{}",
                 formatter.format_sessions(&all_sessions, &totals, &tz_config.tz)
             );
+        }
+        Report::Weekly(args) => {
+            let start_of_week = parse_weekday(&args.start_of_week)?;
+            let weekly_data = Aggregator::aggregate_weekly(&all_daily, start_of_week);
+            let totals = Totals::from_weekly(&weekly_data);
+            let formatter = get_formatter(cli.json, cli.full_model_names);
+            println!("{}", formatter.format_weekly(&weekly_data, &totals));
         }
         Report::Yearly => {
             let monthly_data = Aggregator::aggregate_monthly(&all_daily);

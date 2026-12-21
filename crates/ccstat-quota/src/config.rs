@@ -47,7 +47,14 @@ impl Default for AntigravityQuotaConfig {
 
 /// oh-my-pi (`omp usage --json`) quota configuration.
 ///
-/// Strictly optional: when `omp` is not installed the provider yields nothing and no error.
+/// Opt-in: disabled by default, so an installed `omp` binary is never executed unless
+/// `[quota.omp] enabled = true` is set. Once enabled, a machine without `omp` still yields no
+/// buckets and no error.
+///
+/// `binary_path` (or `CCSTAT_OMP_BIN`) names an exact file; a relative value is resolved
+/// against the current directory, never looked up on `PATH`. Without it, `omp` is searched on
+/// `PATH`, then in `~/.local/bin` and `~/.bun/bin`; on Unix those discovered candidates must be
+/// regular files with an executable bit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OmpQuotaConfig {
@@ -59,7 +66,7 @@ pub struct OmpQuotaConfig {
 impl Default for OmpQuotaConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             binary_path: None,
             timeout_secs: 20,
         }
@@ -527,8 +534,13 @@ timeout_secs = 7
     }
 
     #[test]
-    fn test_parse_omp_section_toml_and_default_enabled() {
-        assert!(QuotaConfig::default().omp.enabled);
+    fn test_parse_omp_section_toml_and_default_disabled() {
+        // Opt-in: never run an installed `omp` unless the user enables it.
+        assert!(!QuotaConfig::default().omp.enabled);
+        let partial =
+            QuotaConfig::parse_toml("[quota.omp]\ntimeout_secs = 3\n", Path::new("x.toml"))
+                .unwrap();
+        assert!(!partial.omp.enabled);
 
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
@@ -536,7 +548,7 @@ timeout_secs = 7
             &path,
             r#"
 [quota.omp]
-enabled = false
+enabled = true
 binary_path = "/custom/bin/omp"
 timeout_secs = 5
 "#,
@@ -544,7 +556,7 @@ timeout_secs = 5
         .unwrap();
 
         let cfg = QuotaConfig::load(Some(&path)).unwrap();
-        assert!(!cfg.omp.enabled);
+        assert!(cfg.omp.enabled);
         assert_eq!(cfg.omp.binary_path, Some(PathBuf::from("/custom/bin/omp")));
         assert_eq!(cfg.omp.timeout_secs, 5);
     }

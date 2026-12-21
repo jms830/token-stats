@@ -31,6 +31,8 @@ export function stateShortTag(state) {
       return "THROTTLE";
     case "exhausted":
       return "EMPTY";
+    case "blocked":
+      return "BLOCKED";
     case "stale":
       return "STALE";
     default:
@@ -49,6 +51,7 @@ export function stateColorKey(state) {
       return "done";
     case "throttle":
     case "exhausted":
+    case "blocked":
       return "blocked";
     default:
       return "muted";
@@ -140,9 +143,53 @@ const OMP_SERVICE_NAMES = {
   "google-antigravity": "agy",
 };
 
-function ompService(account) {
+/**
+ * Upstream service of an OMP account. Contract with the OMP quota provider:
+ * accounts are `{upstream}-{suffix}`, where the upstream may contain dashes
+ * (`github-copilot`, `openai-codex`) but the suffix never does (a numeric id,
+ * an alphanumeric/underscore id, `h` + 8 hex hash, or an ordinal). So the
+ * split at the last dash is exact: `github-copilot-3` -> `github-copilot`,
+ * `anthropic-h1a2b3c4d` -> `anthropic`.
+ */
+export function ompService(account) {
   const m = /^(.+)-([^-]+)$/.exec(String(account || ""));
   return m ? m[1] : null;
+}
+
+function nativeProviderBase(prov) {
+  return prov === "antigravity" ? "agy" : prov === "cliproxy" ? "cpa" : prov;
+}
+
+/**
+ * Deterministic natural-order compare that does not depend on `Intl` (QuickJS
+ * ignores `localeCompare`'s `numeric` option). Digit runs compare by numeric
+ * value, then the shorter run first (`1` < `01`); other runs compare with `<`;
+ * the exact strings break any remaining tie.
+ */
+export function naturalCompare(a, b) {
+  const sa = String(a);
+  const sb = String(b);
+  const ra = sa.match(/\d+|\D+/g) || [];
+  const rb = sb.match(/\d+|\D+/g) || [];
+  const n = Math.min(ra.length, rb.length);
+  for (let i = 0; i < n; i++) {
+    const x = ra[i];
+    const y = rb[i];
+    const xNum = /^\d/.test(x);
+    const yNum = /^\d/.test(y);
+    if (xNum && yNum) {
+      // Compare by value without Number(), so long ids keep full precision.
+      const xv = x.replace(/^0+(?=\d)/, "");
+      const yv = y.replace(/^0+(?=\d)/, "");
+      if (xv.length !== yv.length) return xv.length - yv.length;
+      if (xv !== yv) return xv < yv ? -1 : 1;
+      if (x.length !== y.length) return x.length - y.length;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  if (ra.length !== rb.length) return ra.length - rb.length;
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
 /**
@@ -168,10 +215,23 @@ export function sortByAccountOrder(buckets) {
     .map(([b]) => b);
 }
 
+/** Spreadsheet-style account letters: 0 -> A, 25 -> Z, 26 -> AA, 27 -> AB. */
+export function accountLetters(index) {
+  let n = Math.floor(index) + 1;
+  let out = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
 /**
  * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
  * so two unnamed OMP logins of one service read `claude A` / `claude B` (ordered by
- * account). A ccstat `account_name` (or `account_short` when `compact`) wins over the letter.
+ * account), and an OMP login reads `omp:claude` when a native `claude` bucket is also
+ * present. A ccstat `account_name` (or `account_short` when `compact`) wins over the letter.
  */
 export function shortProviderLabel(bucket, peers = null, { compact = false } = {}) {
   const prov = String(bucket?.provider || "quota");
@@ -180,22 +240,26 @@ export function shortProviderLabel(bucket, peers = null, { compact = false } = {
   let base;
   let acct = "";
   if (service) {
+    const peerList = Array.isArray(peers) ? peers : [];
     base = OMP_SERVICE_NAMES[service] ?? service;
+    if (peerList.some((p) => p?.provider && p.provider !== "omp" && nativeProviderBase(String(p.provider)) === base)) {
+      base = `omp:${base}`;
+    }
     if (named) {
       acct = ` ${named}`;
     } else {
       const accounts = [
         ...new Set(
-          (Array.isArray(peers) ? peers : [])
+          peerList
             .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
             .map((p) => String(p.account)),
         ),
-      ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      ].sort(naturalCompare);
       const idx = accounts.indexOf(String(bucket.account));
-      if (accounts.length > 1 && idx >= 0 && idx < 26) acct = ` ${String.fromCharCode(65 + idx)}`;
+      if (accounts.length > 1 && idx >= 0) acct = ` ${accountLetters(idx)}`;
     }
   } else {
-    base = prov === "antigravity" ? "agy" : prov === "cliproxy" ? "cpa" : prov;
+    base = nativeProviderBase(prov);
     acct = named
       ? `:${named}`
       : bucket?.account && bucket.account !== "default" && bucket.account !== bucket.provider
@@ -320,20 +384,63 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
   };
 }
 
+// Pill priority for one account's representative window: blocking states first.
+function pillStateRank(state) {
+  switch (state) {
+    case "exhausted":
+      return 5;
+    case "throttle":
+      return 4;
+    case "push_hard":
+      return 3;
+    case "upgrade_tier":
+      return 2;
+    case "on_pace":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+const WINDOW_UNIT_MINUTES = { m: 1, h: 60, d: 1440, w: 10080 };
+
+function windowMinutes(bucket) {
+  if (typeof bucket?.window_minutes === "number" && Number.isFinite(bucket.window_minutes)) {
+    return bucket.window_minutes;
+  }
+  const m = /^(\d+)([mhdw])$/.exec(String(bucket?.window_label || ""));
+  return m ? Number(m[1]) * WINDOW_UNIT_MINUTES[m[2]] : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Whether `a` should represent its account's pill over `b`: the more blocking
+ * state (exhausted > throttle > push_hard > upgrade_tier > on_pace), then the
+ * lowest known remaining percent, then the shorter window.
+ */
+function isBetterPillBucket(a, b) {
+  const rankDiff = pillStateRank(a?.pacing?.state) - pillStateRank(b?.pacing?.state);
+  if (rankDiff !== 0) return rankDiff > 0;
+  const ap = a?.remaining_pct ?? Number.POSITIVE_INFINITY;
+  const bp = b?.remaining_pct ?? Number.POSITIVE_INFINITY;
+  if (ap !== bp) return ap < bp;
+  return windowMinutes(a) < windowMinutes(b);
+}
+
 /**
  * Compact sidebar pills: one per account, so a second window of one account never hides
- * another account. Each account shows its first window in `parseQuotaSnapshot` order:
- * most urgent pacing state, then the most remaining.
+ * another account. Accounts are ordered by `account_order` (unset last); ties keep the
+ * order of their first bucket in `parseQuotaSnapshot` order. Each pill shows that
+ * account's most binding window (see `isBetterPillBucket`).
  */
 export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
-  const seen = new Set();
-  const perAccount = buckets.filter((b) => {
+  const byAccount = new Map();
+  for (const b of buckets) {
     const key = `${b?.provider}|${b?.account ?? ""}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+    const current = byAccount.get(key);
+    if (!current || isBetterPillBucket(b, current)) byAccount.set(key, b);
+  }
+  const perAccount = [...byAccount.values()];
   return sortByAccountOrder(perAccount).slice(0, Math.max(1, maxItems)).map((b) => {
     const state = b?.pacing?.state || "unknown";
     const known = clampPctOrNull(b?.remaining_pct);
@@ -385,6 +492,76 @@ function normalizeStateMap(prevState) {
     return { schema_version: 1, buckets: {} };
   }
   return { schema_version: 1, buckets: { ...prevState.buckets } };
+}
+
+/**
+ * Decide which alert outputs one card delivers. Toasts (and the cooldown state
+ * they consume) belong to the toast owner, or to any card when forced; the
+ * dock badge follows `dockBadge` alone, whoever owns the toasts.
+ */
+export function alertDeliveryPlan({ toastOwner = false, dockBadge = false, force = false } = {}) {
+  const toast = toastOwner === true || force === true;
+  const badge = dockBadge === true;
+  return { evaluate: toast || badge, toast, badge };
+}
+
+/**
+ * Resolve where ccstat runs from a `{ machine, ccstatBin }` source (layout
+ * props, or the target a sidebar shares for palette dialogs).
+ *
+ * `machine` must be a non-empty string (a Herdr machine name) or null/absent
+ * (local). Anything else is a config error: Herdr would ignore an invalid `on`
+ * and run locally, so the data would be mislabelled as the remote machine's.
+ */
+export function resolveQuotaTarget(source) {
+  const src = source && typeof source === "object" ? source : {};
+  const ccstatBin =
+    typeof src.ccstatBin === "string" && src.ccstatBin.trim() !== "" ? src.ccstatBin : "ccstat";
+  const raw = src.machine;
+  if (raw === undefined || raw === null) {
+    return { machine: null, ccstatBin, error: null };
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    return { machine: raw, ccstatBin, error: null };
+  }
+  return {
+    machine: null,
+    ccstatBin,
+    error: `Invalid "machine" prop (${JSON.stringify(raw) ?? String(raw)}): use a machine name from \`hc machine ls\`, or null / remove it to run locally.`,
+  };
+}
+
+/** Where a view's numbers come from, shown in the dialog header and remote toasts. */
+export function targetLabel(target) {
+  return target?.machine ? `on ${target.machine}` : "local";
+}
+
+/** Prefix a toast with its machine when the reporting card reads a remote one. */
+export function labelToastForTarget(toast, target) {
+  if (!toast || !target?.machine) return toast;
+  return { ...toast, title: `[${target.machine}] ${toast.title ?? ""}`.trimEnd() };
+}
+
+/** How long a sidebar's shared target stays valid without a re-stamp (3 refresh ticks). */
+export const SHARED_TARGET_MAX_AGE_MS = 90_000;
+
+/**
+ * Pick the props a dialog resolves its target from. A dialog whose own props
+ * name a `machine` or `ccstatBin` (an overlay, or a card's details view) uses
+ * them. A palette dialog has neither, so it uses the target a mounted sidebar
+ * shares, but only while that sidebar keeps re-stamping it; a stale entry, from
+ * a sidebar that was removed or from a previous app session, falls back to local.
+ */
+export function dialogTargetSource(ownProps, sharedTarget, nowMs, maxAgeMs = SHARED_TARGET_MAX_AGE_MS) {
+  const own = ownProps && typeof ownProps === "object" ? ownProps : {};
+  if ("machine" in own || "ccstatBin" in own) {
+    return own;
+  }
+  const seenAt = sharedTarget?.seenAt;
+  if (typeof seenAt === "number" && Number.isFinite(seenAt) && nowMs - seenAt >= 0 && nowMs - seenAt <= maxAgeMs) {
+    return sharedTarget;
+  }
+  return {};
 }
 
 /** Evaluate independent Herdr Desktop toast/sound/badge alert delivery with 30m cooldown. */

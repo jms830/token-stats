@@ -5,6 +5,8 @@ import {
   MAX_HERDR_STATUSLINE_LEN,
   fetchQuotaSnapshot,
   renderPopupDashboard,
+  runCopyPromptFlow,
+  runEditPromptFlow,
   runNotifyFlow,
   runStatuslineFlow,
   runSummaryFlow,
@@ -23,6 +25,8 @@ Usage:
                                    [--position <top-left|top-right|bottom-left|bottom-right>]
                                    [--sound <auto|none|done|request>]
   herdr-tokenmaxx.mjs summary      [--provider <name>] [--no-cache] [--dry-run] [--position <pos>]
+  herdr-tokenmaxx.mjs copy-prompt  [--position <pos>] [--dry-run]
+  herdr-tokenmaxx.mjs edit-prompt
   herdr-tokenmaxx.mjs watch        [--interval <secs>] [--provider <name>] [--dry-run]
                                    [--wake-desktop] [--notify-os] [--position <pos>] [--sound <mode>]
 `);
@@ -325,6 +329,31 @@ async function main() {
           `Herdr suppressed summary notification (reason: ${res.reason}).\n`,
         );
       } else if (!res.ok) {
+        process.stderr.write(`${res.error}\n`);
+        process.exit(1);
+      }
+      break;
+    }
+    case "copy-prompt": {
+      const res = await runCopyPromptFlow({
+        position: opts.position,
+        dryRun: opts.dryRun,
+        timeoutMs: opts.timeoutMs,
+      });
+      if (opts.dryRun && res.prompt) {
+        process.stdout.write(`${res.prompt}\n`);
+      } else if (res.ok && !opts.quiet) {
+        process.stdout.write(`Copied the kickoff prompt with ${res.copiedWith}.\n`);
+      }
+      if (!res.ok) {
+        process.stderr.write(`${res.error}\n`);
+        process.exit(1);
+      }
+      break;
+    }
+    case "edit-prompt": {
+      const res = runEditPromptFlow();
+      if (!res.ok) {
         process.stderr.write(`${res.error}\n`);
         process.exit(1);
       }

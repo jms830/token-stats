@@ -320,7 +320,7 @@ fn format_state_cell(state: PacingState, use_colors: bool) -> String {
         PacingState::UpgradeTier => tag.cyan().bold().to_string(),
         PacingState::OnPace => tag.green().to_string(),
         PacingState::Throttle => tag.yellow().bold().to_string(),
-        PacingState::Exhausted => tag.red().bold().to_string(),
+        PacingState::Exhausted | PacingState::Blocked => tag.red().bold().to_string(),
         PacingState::Stale | PacingState::Unknown => tag.dimmed().to_string(),
     }
 }

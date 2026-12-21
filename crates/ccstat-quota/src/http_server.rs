@@ -81,12 +81,19 @@ pub fn snapshot_to_t3_http_quota(
                 format!("{provider}:{account}")
             };
 
+            let weekly_blocked = group_buckets
+                .iter()
+                .any(|bucket| bucket.pacing.state == PacingState::Blocked);
             let state_badge = match max_urgency {
+                _ if weekly_blocked => " [WEEKLY LIMIT]",
                 PacingState::PushHard => " [PUSH! · tokenmaxx]",
                 PacingState::UpgradeTier => " [UPGRADE]",
                 PacingState::Throttle => " [THROTTLE]",
                 PacingState::Exhausted => " [EMPTY]",
-                PacingState::OnPace | PacingState::Stale | PacingState::Unknown => "",
+                PacingState::OnPace
+                | PacingState::Blocked
+                | PacingState::Stale
+                | PacingState::Unknown => "",
             };
 
             let provider_instance_id = provider_instance_map
@@ -99,7 +106,11 @@ pub fn snapshot_to_t3_http_quota(
                 .into_iter()
                 .map(|b| {
                     let kind = map_window_kind(b.window_minutes);
-                    let mut win_label = b.window_label.clone();
+                    let mut win_label = if kind == "weekly" {
+                        format!("Weekly ({})", b.window_label)
+                    } else {
+                        b.window_label.clone()
+                    };
                     if let Some(ref grp) = b.group {
                         let trimmed = grp.trim();
                         if !trimmed.is_empty() && trimmed != account && trimmed != provider {
@@ -112,6 +123,7 @@ pub fn snapshot_to_t3_http_quota(
                         PacingState::UpgradeTier => " · UPGRADE tier",
                         PacingState::Throttle => " · THROTTLE",
                         PacingState::Exhausted => " · EMPTY",
+                        PacingState::Blocked => " · BLOCKED BY WEEKLY LIMIT",
                         PacingState::OnPace | PacingState::Stale | PacingState::Unknown => "",
                     };
                     if !cue.is_empty() {
