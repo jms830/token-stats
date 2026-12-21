@@ -834,6 +834,13 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
                 formatter.format_sessions(&all_sessions, &totals, &tz_config.tz)
             );
         }
+        Report::Weekly(args) => {
+            let start_of_week = parse_weekday(&args.start_of_week)?;
+            let weekly_data = Aggregator::aggregate_weekly(&all_daily, start_of_week);
+            let totals = Totals::from_weekly(&weekly_data);
+            let formatter = get_formatter(cli.json, cli.full_model_names);
+            println!("{}", formatter.format_weekly(&weekly_data, &totals));
+        }
         Report::Yearly => {
             let monthly_data = Aggregator::aggregate_monthly(&all_daily);
             let yearly_data = Aggregator::aggregate_yearly(&monthly_data);

@@ -93,7 +93,6 @@ This is a Cargo workspace. The root `Cargo.toml` defines workspace members and s
   - `ccstat-provider-opencode/` - OpenCode data loader
   - `ccstat-provider-amp/` - Amp data loader
   - `ccstat-provider-pi/` - Pi Agent data loader (also exports `OmpDataLoader` for oh-my-pi)
-  - `ccstat-provider-pi/` - Pi Agent data loader
   - `ccstat-provider-hermes/` - Hermes Agent data loader (SQLite; optional `hermes` feature, bundled SQLite)
   - `ccstat-mcp/` - MCP server implementation (stub)
 
