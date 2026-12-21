@@ -12,6 +12,8 @@ import {
   formatPctText,
   formatSidebarPills,
   isEstimateBucket,
+  naturalCompare,
+  ompService,
   parseQuotaSnapshot,
   shortProviderLabel,
   stateColorKey,
@@ -260,8 +262,105 @@ test("sidebar pills show every account once, naming OMP logins claude A/B and co
   );
   assert.deepEqual(
     formatSidebarPills(snap, 8, nowMs).map((p) => `${p.label} ${p.pctText}`),
-    ["agy 7d 90%", "claude B/fable 7d 0%", "claude A 7d 98%", "codex 7d 93%"],
+    // Each account shows its most binding window: lowest remaining among equal states.
+    ["agy 5h 86%", "claude B/fable 7d 0%", "claude A 5h 87%", "codex 7d 93%"],
   );
   // A lone login of a service gets no letter.
   assert.equal(shortProviderLabel(b("anthropic-98", "5h", 1, "on_pace"), [b("anthropic-98", "5h", 1, "on_pace")]), "claude");
+});
+
+function pillBucket(provider, account, window_label, remaining_pct, state, extra = {}) {
+  return {
+    id: `${provider}:${account}:${window_label}${extra.group ? `:${extra.group}` : ""}`,
+    provider,
+    account,
+    window_label,
+    remaining_pct,
+    pacing: { state },
+    ...extra,
+  };
+}
+
+test("an account's pill prefers blocking states, then lowest remaining, then the shorter window", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const snap = parseQuotaSnapshot(
+    {
+      generated_at: "2026-12-11T08:00:00Z",
+      buckets: [
+        // PushHard ranks first globally but must not hide an Exhausted window.
+        pillBucket("codex", "default", "5h", 90, "push_hard"),
+        pillBucket("codex", "default", "7d", 0, "exhausted"),
+        // Equal warnings: the tighter window wins, not the looser one.
+        pillBucket("zai", "default", "5h", 40, "throttle"),
+        pillBucket("zai", "default", "7d", 20, "throttle"),
+        // Equal state and remaining: the shorter window wins.
+        pillBucket("kimi", "default", "7d", 50, "on_pace", { window_minutes: 10080 }),
+        pillBucket("kimi", "default", "5h", 50, "on_pace", { window_minutes: 300 }),
+        // Throttle beats PushHard; an unknown percentage loses to a known one.
+        pillBucket("agy", "default", "5h", 95, "push_hard"),
+        pillBucket("agy", "default", "7d", null, "throttle"),
+        pillBucket("agy", "default", "1d", 60, "throttle"),
+      ],
+    },
+    nowMs,
+  );
+  // The global ordering other code relies on is unchanged.
+  assert.equal(snap.buckets[0].pacing.state, "push_hard");
+
+  const labels = formatSidebarPills(snap, 8, nowMs).map((p) => `${p.label} ${p.pctText}`);
+  assert.deepEqual(labels, ["agy 1d 60%", "codex 7d 0%", "zai 7d 20%", "kimi 5h 50%"]);
+});
+
+test("ompService splits at the last dash; upstreams may contain dashes, suffixes never do", () => {
+  assert.equal(ompService("github-copilot-3"), "github-copilot");
+  assert.equal(ompService("anthropic-h1a2b3c4d"), "anthropic");
+  assert.equal(ompService("openai-codex-91"), "openai-codex");
+  assert.equal(ompService("google-antigravity-work_2"), "google-antigravity");
+  assert.equal(ompService("anthropic"), null);
+  assert.equal(shortProviderLabel(pillBucket("omp", "github-copilot-3", "5h", 50, "on_pace")), "copilot");
+  assert.equal(shortProviderLabel(pillBucket("omp", "anthropic-h1a2b3c4d", "5h", 50, "on_pace")), "claude");
+});
+
+test("naturalCompare orders numeric runs by value without Intl", () => {
+  assert.ok(naturalCompare("2", "10") < 0);
+  assert.ok(naturalCompare("anthropic-2", "anthropic-10") < 0);
+  assert.deepEqual(["anthropic-10", "anthropic-9", "anthropic-1"].sort(naturalCompare), [
+    "anthropic-1",
+    "anthropic-9",
+    "anthropic-10",
+  ]);
+  // Equal value: the shorter run first, in either argument order.
+  assert.ok(naturalCompare("1", "01") < 0);
+  assert.ok(naturalCompare("01", "1") > 0);
+  assert.deepEqual(["x-01", "x-1"].sort(naturalCompare), ["x-1", "x-01"]);
+  assert.equal(naturalCompare("a-1", "a-1"), 0);
+  assert.ok(naturalCompare("h1a", "h1b") < 0);
+  // Digits longer than Number precision still compare by value.
+  assert.ok(naturalCompare("90071992547409919", "90071992547409920") < 0);
+
+  // Letters follow numeric order: anthropic-2 is A, anthropic-10 is B.
+  const peers = [
+    pillBucket("omp", "anthropic-10", "5h", 50, "on_pace"),
+    pillBucket("omp", "anthropic-2", "5h", 50, "on_pace"),
+  ];
+  assert.equal(shortProviderLabel(peers[1], peers), "claude A");
+  assert.equal(shortProviderLabel(peers[0], peers), "claude B");
+});
+
+test("an OMP login is prefixed omp: only when a native bucket would share its label", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const native = pillBucket("claude", "default", "5h", 70, "on_pace");
+  const omp = pillBucket("omp", "anthropic-7", "5h", 60, "on_pace");
+  const snap = parseQuotaSnapshot({ generated_at: "2026-12-11T08:00:00Z", buckets: [native, omp] }, nowMs);
+  assert.deepEqual(
+    formatSidebarPills(snap, 8, nowMs).map((p) => p.label),
+    ["claude 5h", "omp:claude 5h"],
+  );
+  // Without a native Claude bucket the OMP login keeps the plain service name.
+  assert.equal(shortProviderLabel(omp, [omp]), "claude");
+  // A native bucket of another service does not trigger the prefix.
+  assert.equal(shortProviderLabel(omp, [omp, pillBucket("codex", "default", "5h", 1, "on_pace")]), "claude");
+  // agy (native antigravity) vs OMP google-antigravity also collide.
+  const ompAgy = pillBucket("omp", "google-antigravity-1", "5h", 50, "on_pace");
+  assert.equal(shortProviderLabel(ompAgy, [ompAgy, pillBucket("antigravity", "default", "5h", 1, "on_pace")]), "omp:agy");
 });
