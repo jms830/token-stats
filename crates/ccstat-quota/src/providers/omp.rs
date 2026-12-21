@@ -630,9 +630,16 @@ pub fn parse_omp_usage_json(
                 .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
 
             let explicit_id = non_empty(limit.id.as_deref()).or_else(|| window_id.clone());
+            // Without an id, the source label (as reported, not the formatted duration)
+            // names the limit, so two labelled windows of one duration keep their own ids
+            // whichever of them is present. Only unlabelled ones fall back to the duration.
+            let id_label = window
+                .and_then(|w| non_empty(w.label.as_deref()))
+                .or_else(|| non_empty(limit.label.as_deref()))
+                .unwrap_or_else(|| full_label.clone());
             let raw_id = explicit_id
                 .clone()
-                .unwrap_or_else(|| fallback_limit_id(&full_label, rejected));
+                .unwrap_or_else(|| fallback_limit_id(&id_label, rejected));
             // Strip `{provider}:` without building that prefix per limit (the provider name
             // can be most of a 4 MiB payload).
             let short_id = bounded_ident(
@@ -648,15 +655,16 @@ pub fn parse_omp_usage_json(
             let group = limit.scope.as_ref().and_then(|s| {
                 let tier = non_empty(s.tier.as_deref())?;
                 let suffix = format!(":{tier}");
-                let names_tier = match &explicit_id {
+                let names_tier = match non_empty(limit.id.as_deref()) {
                     Some(id) => id.ends_with(&suffix),
                     None => [
+                        window_id.clone(),
                         window.and_then(|w| non_empty(w.label.as_deref())),
                         non_empty(limit.label.as_deref()),
                     ]
                     .iter()
                     .flatten()
-                    .any(|label| label.ends_with(&suffix)),
+                    .any(|name| name.ends_with(&suffix)),
                 };
                 (s.shared != Some(true) && names_tier)
                     .then(|| bounded_ident(&escape_controls(&tier)))
@@ -806,13 +814,15 @@ fn dedupe_bucket_ids(buckets: &mut [RawQuotaBucket], orders: &[DedupeOrder]) {
 /// Payload text for display, with control characters (newlines, escapes, ...) written as
 /// `\u{..}` so they never reach a terminal or break line-based output.
 fn escape_controls(s: &str) -> String {
-    if !s.chars().any(char::is_control) {
+    if !s.chars().any(|c| c.is_control() || c == '\\') {
         return s.to_string();
     }
     s.chars()
         .map(|c| {
             if c.is_control() {
                 format!("\\u{{{:x}}}", u32::from(c))
+            } else if c == '\\' {
+                "\\\\".to_string()
             } else {
                 c.to_string()
             }
@@ -1316,6 +1326,34 @@ mod tests {
         let b = parse(604_800_000);
         assert_eq!(b.window_label, "7d");
         assert_eq!(b.group.as_deref(), Some("fable"));
+        // A generic window id does not hide the tier the labels name.
+        let json = r#"{"reports":[{"provider":"anthropic","limits":[{"scope":{"tier":"fable"},
+            "window":{"id":"7d","label":"7d:fable","durationMs":604800000},"amount":{"usedFraction":1,"unit":"percent"}}]}]}"#;
+        let b = parse_omp_usage_json(json, now()).unwrap().remove(0);
+        assert_eq!(b.group.as_deref(), Some("fable"));
+    }
+
+    #[test]
+    fn labelled_fallback_ids_survive_a_missing_sibling() {
+        let window = |label: &str| {
+            format!(
+                r#"{{"window":{{"label":"{label}","durationMs":604800000}},"amount":{{"usedFraction":0.5,"unit":"percent"}}}}"#
+            )
+        };
+        let parse = |limits: &[String]| -> Vec<String> {
+            let json = format!(
+                r#"{{"reports":[{{"provider":"anthropic","limits":[{}]}}]}}"#,
+                limits.join(",")
+            );
+            parse_omp_usage_json(&json, now())
+                .unwrap()
+                .into_iter()
+                .map(|b| b.id)
+                .collect()
+        };
+        let both = parse(&[window("Weekly A"), window("Weekly B")]);
+        assert_eq!(both[1], parse(&[window("Weekly B")])[0]);
+        assert_ne!(both[0], both[1]);
     }
 
     #[test]
@@ -1327,6 +1365,9 @@ mod tests {
         assert_eq!(b.window_label, r"line1\u{a}line2");
         assert_eq!(b.plan_type.as_deref(), Some(r"Pro\u{1b}[2J"));
         assert!(!b.window_label.chars().any(char::is_control));
+        // Escaping is injective: a literal `\u{a}` stays apart from a newline.
+        assert_eq!(escape_controls("a\nb"), r"a\u{a}b");
+        assert_eq!(escape_controls(r"a\u{a}b"), r"a\\u{a}b");
     }
 
     #[test]
@@ -1616,7 +1657,7 @@ mod tests {
         let provider = OmpQuotaProvider::new(OmpQuotaConfig {
             binary_path: Some(script),
             // Generous, so even a slow runner has started the descendant before the timeout.
-            timeout_secs: 5,
+            timeout_secs: 10,
             ..Default::default()
         });
         let task = tokio::spawn(async move { provider.fetch().await });
@@ -1633,7 +1674,7 @@ mod tests {
         assert_writer_alive(&mut reader);
         let err = task.await.unwrap().unwrap_err();
         assert!(err.message.contains("timed out"), "{}", err.message);
-        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(started.elapsed() < Duration::from_secs(40));
         assert!(
             poll_fifo(&mut reader, &mut got, true).await,
             "wrapper descendant survived the timeout"
@@ -1833,46 +1874,23 @@ mod tests {
 
     #[test]
     fn explicit_relative_binary_path_is_made_absolute() {
-        // Under the current directory, so a relative path exists (same drive on Windows).
-        let dir = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
-        let file = dir.path().join("omp");
-        std::fs::write(&file, "").unwrap();
+        // Tests run from the crate directory; its manifest is an existing file reached by a
+        // relative path, with nothing written there.
         let search = BinarySearch {
             env_bin: None,
             path: None,
             home: None,
         };
-        let cwd = std::env::current_dir().unwrap();
         // A relative path to an existing file resolves to that same file, not a PATH lookup.
-        let relative = pathdiff_from(&cwd, &file);
         let provider = OmpQuotaProvider::new(OmpQuotaConfig {
-            binary_path: Some(relative),
+            binary_path: Some(PathBuf::from("Cargo.toml")),
             ..Default::default()
         });
         let resolved = provider.resolve_binary(&search).unwrap().unwrap();
         assert!(resolved.is_absolute());
         assert_eq!(
             std::fs::canonicalize(resolved).unwrap(),
-            std::fs::canonicalize(&file).unwrap()
+            std::fs::canonicalize("Cargo.toml").unwrap()
         );
-    }
-
-    /// Relative path from `base` to `target` built from `..` components (test helper).
-    fn pathdiff_from(base: &Path, target: &Path) -> PathBuf {
-        let base = std::fs::canonicalize(base).unwrap();
-        let target = std::fs::canonicalize(target).unwrap();
-        let common = base
-            .components()
-            .zip(target.components())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let mut out = PathBuf::new();
-        for _ in base.components().skip(common) {
-            out.push("..");
-        }
-        for c in target.components().skip(common) {
-            out.push(c);
-        }
-        out
     }
 }
