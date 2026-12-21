@@ -537,6 +537,7 @@ pub fn parse_omp_usage_json(
 
     let mut ordinals: HashMap<String, usize> = HashMap::new();
     let mut buckets = Vec::new();
+    let mut orders = Vec::new();
     let mut capped = false;
 
     'reports: for report in parsed.reports {
@@ -615,21 +616,20 @@ pub fn parse_omp_usage_json(
             // cannot make an implausible window count as weekly downstream. The mark fits
             // inside the display cap.
             let rejected = duration_ms.is_some() && window_minutes.is_none();
+            let shown = escape_controls(&full_label);
             let window_label = if rejected {
                 format!(
                     "{}{REJECTED_MARK}",
-                    truncate_chars(&full_label, MAX_TEXT_CHARS - REJECTED_MARK.len())
+                    truncate_chars(&shown, MAX_TEXT_CHARS - REJECTED_MARK.len())
                 )
             } else {
-                truncate_chars(&full_label, MAX_TEXT_CHARS)
+                truncate_chars(&shown, MAX_TEXT_CHARS)
             };
             let resets_at = window
                 .and_then(|w| w.resets_at)
                 .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
 
             let explicit_id = non_empty(limit.id.as_deref()).or_else(|| window_id.clone());
-            // The window's identity before any mark; the tier check below reads it.
-            let source_id = explicit_id.as_deref().unwrap_or(&full_label);
             let raw_id = explicit_id
                 .clone()
                 .unwrap_or_else(|| fallback_limit_id(&full_label, rejected));
@@ -643,12 +643,33 @@ pub fn parse_omp_usage_json(
             );
 
             // A tier-scoped window whose id names the tier (e.g. `anthropic:7d:fable`) is a
-            // per-model cap, not whole-account exhaustion.
+            // per-model cap, not whole-account exhaustion. Without an id, the source labels
+            // as reported are checked, before duration formatting or marks replace them.
             let group = limit.scope.as_ref().and_then(|s| {
                 let tier = non_empty(s.tier.as_deref())?;
-                (s.shared != Some(true) && source_id.ends_with(&format!(":{tier}")))
-                    .then(|| bounded_ident(&tier))
+                let suffix = format!(":{tier}");
+                let names_tier = match &explicit_id {
+                    Some(id) => id.ends_with(&suffix),
+                    None => [
+                        window.and_then(|w| non_empty(w.label.as_deref())),
+                        non_empty(limit.label.as_deref()),
+                    ]
+                    .iter()
+                    .flatten()
+                    .any(|label| label.ends_with(&suffix)),
+                };
+                (s.shared != Some(true) && names_tier)
+                    .then(|| bounded_ident(&escape_controls(&tier)))
             });
+            let order = DedupeOrder {
+                fallback: explicit_id.is_none(),
+                fingerprint: stable_fingerprint(&limit),
+                phase: window
+                    .and_then(|w| w.resets_at)
+                    .zip(window_minutes.and(duration_ms))
+                    .and_then(|(at, ms)| i64::try_from(ms).ok().map(|ms| at.rem_euclid(ms))),
+                resets_at: window.and_then(|w| w.resets_at),
+            };
 
             let credits_balance = amount
                 .unit
@@ -661,6 +682,7 @@ pub fn parse_omp_usage_json(
                 })
                 .flatten();
 
+            orders.push(order);
             buckets.push(RawQuotaBucket {
                 id: format!("omp:{account}:{short_id}"),
                 provider: provider_name.clone(),
@@ -678,7 +700,7 @@ pub fn parse_omp_usage_json(
         }
     }
 
-    dedupe_bucket_ids(&mut buckets);
+    dedupe_bucket_ids(&mut buckets, &orders);
 
     if capped {
         // Value-free: only the cap, never payload text.
@@ -707,25 +729,95 @@ fn fallback_limit_id(full_label: &str, rejected: bool) -> String {
     }
 }
 
-/// Bucket ids key alert cooldown state, so they must be unique within one run. Windows that
-/// still share an id (two idless windows with the same label, or an explicit id equal to a
-/// fallback one) keep it for the first occurrence; later ones get `~2`, `~3`, ... in payload
-/// order, skipping any spelling another bucket already uses.
-fn dedupe_bucket_ids(buckets: &mut [RawQuotaBucket]) {
-    let mut taken: HashSet<String> = buckets.iter().map(|b| b.id.clone()).collect();
-    let mut seen: HashSet<String> = HashSet::with_capacity(buckets.len());
-    for bucket in buckets.iter_mut() {
-        if seen.insert(bucket.id.clone()) {
+/// How buckets that share an id are ordered before they are told apart, using only what
+/// stays the same from one fetch to the next, so a reordered payload keeps every id.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct DedupeOrder {
+    /// Buckets with an explicit id keep it ahead of fallback ones (`false` sorts first).
+    fallback: bool,
+    /// Hash of the limit's non-volatile fields (labels, duration, scope, unit).
+    fingerprint: u64,
+    /// `resetsAt` modulo the window duration: unchanged when a fixed window rolls over.
+    phase: Option<i64>,
+    resets_at: Option<i64>,
+}
+
+/// Hash of the fields of a limit that do not change between fetches: not its usage amounts
+/// or reset time.
+fn stable_fingerprint(limit: &OmpLimit) -> u64 {
+    let window = limit.window.as_ref();
+    let scope = limit.scope.as_ref();
+    let stable = format!(
+        "{:?}",
+        (
+            limit.label.as_deref(),
+            window.and_then(|w| w.label.as_deref()),
+            window.and_then(|w| w.duration_ms),
+            scope.and_then(|s| s.tier.as_deref()),
+            scope.and_then(|s| s.shared),
+            limit.amount.as_ref().and_then(|a| a.unit.as_deref()),
+        )
+    );
+    fnv1a64(stable.as_bytes())
+}
+
+/// Bucket ids key alert cooldown state, so they must be unique within one run. Buckets that
+/// still share an id (idless windows with the same label, or an explicit id equal to a
+/// fallback one) are ordered by [`DedupeOrder`], then payload position. The first keeps the
+/// id; the others get `~2`, `~3`, ... in that order, skipping any spelling another bucket
+/// already uses. Windows identical in every stable field and in reset phase can still trade
+/// ids when one's reset time moves past the other's.
+fn dedupe_bucket_ids(buckets: &mut [RawQuotaBucket], orders: &[DedupeOrder]) {
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut first_seen: Vec<&str> = Vec::new();
+    for (i, bucket) in buckets.iter().enumerate() {
+        let members = groups.entry(bucket.id.as_str()).or_default();
+        if members.is_empty() {
+            first_seen.push(bucket.id.as_str());
+        }
+        members.push(i);
+    }
+    let mut taken: HashSet<String> = groups.keys().map(|id| id.to_string()).collect();
+    let mut renames: Vec<(usize, String)> = Vec::new();
+    for id in first_seen {
+        let mut members = groups[id].clone();
+        if members.len() < 2 {
             continue;
         }
-        let unique = (2usize..)
-            .map(|n| format!("{}~{n}", bucket.id))
-            .find(|candidate| !taken.contains(candidate))
-            .expect("an unused suffix exists");
-        taken.insert(unique.clone());
-        seen.insert(unique.clone());
-        bucket.id = unique;
+        members.sort_by(|&a, &b| orders[a].cmp(&orders[b]).then(a.cmp(&b)));
+        let mut n = 2usize;
+        for &i in &members[1..] {
+            let unique = loop {
+                let candidate = format!("{id}~{n}");
+                n += 1;
+                if !taken.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            taken.insert(unique.clone());
+            renames.push((i, unique));
+        }
     }
+    for (i, id) in renames {
+        buckets[i].id = id;
+    }
+}
+
+/// Payload text for display, with control characters (newlines, escapes, ...) written as
+/// `\u{..}` so they never reach a terminal or break line-based output.
+fn escape_controls(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return s.to_string();
+    }
+    s.chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\u{{{:x}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn non_empty(s: Option<&str>) -> Option<String> {
@@ -734,11 +826,12 @@ fn non_empty(s: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Like [`non_empty`], truncated to [`MAX_TEXT_CHARS`] characters (on a char boundary).
+/// Like [`non_empty`], for display: control characters escaped, then truncated to
+/// [`MAX_TEXT_CHARS`] characters (on a char boundary).
 fn bounded_text(s: Option<&str>) -> Option<String> {
     s.map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, MAX_TEXT_CHARS))
+        .map(|s| truncate_chars(&escape_controls(s), MAX_TEXT_CHARS))
 }
 
 /// Length of the `_h` + 16 hex digits tail that marks a hashed identity.
@@ -1138,11 +1231,32 @@ mod tests {
         let week = |resets: u64| {
             format!(r#"{{"window":{{"durationMs":604800000,"resetsAt":{resets}}},{amount}}}"#)
         };
-        // Two idless weekly windows with different resets no longer share cooldown state.
+        // Two idless weekly windows with different resets no longer share cooldown state, and
+        // each keeps its id when the payload order flips or a window rolls over a week later.
+        let hour = 3_600_000u64;
+        let week_ms = 604_800_000u64;
+        let (a, b) = (10 * hour, 11 * hour);
         assert_eq!(
-            parse(&format!("{},{}", week(1), week(2))),
+            parse(&format!("{},{}", week(a), week(b))),
             ["omp:anthropic-o1:7d", "omp:anthropic-o1:7d~2"]
         );
+        assert_eq!(
+            parse(&format!("{},{}", week(b), week(a))),
+            ["omp:anthropic-o1:7d~2", "omp:anthropic-o1:7d"]
+        );
+        assert_eq!(
+            parse(&format!("{},{}", week(b), week(a + week_ms))),
+            ["omp:anthropic-o1:7d~2", "omp:anthropic-o1:7d"]
+        );
+        // Windows that differ in a stable field are told apart by it, not by reset time.
+        let labelled = |label: &str, resets: u64| {
+            format!(
+                r#"{{"window":{{"label":"{label}","durationMs":604800000,"resetsAt":{resets}}},{amount}}}"#
+            )
+        };
+        let ab = parse(&format!("{},{}", labelled("x", b), labelled("y", a)));
+        let ba = parse(&format!("{},{}", labelled("y", b), labelled("x", a)));
+        assert_eq!(ab, [ba[1].clone(), ba[0].clone()]);
 
         // A rejected `7d` and a literal `7d (?)` label without a duration get different ids,
         // whatever their order.
@@ -1171,15 +1285,48 @@ mod tests {
                 "omp:anthropic-o1:x~2"
             ]
         );
+
+        // An explicit id keeps its spelling when an id-less window falls back to the same one,
+        // whichever comes first.
+        let idless = format!(r#"{{"window":{{"durationMs":604800000}},{amount}}}"#);
+        assert_eq!(
+            parse(&format!("{idless},{}", explicit("7d"))),
+            ["omp:anthropic-o1:7d~2", "omp:anthropic-o1:7d"]
+        );
+        assert_eq!(
+            parse(&format!("{},{idless}", explicit("7d"))),
+            ["omp:anthropic-o1:7d", "omp:anthropic-o1:7d~2"]
+        );
     }
 
     #[test]
-    fn rejected_tier_window_keeps_its_tier_group() {
-        let json = r#"{"reports":[{"provider":"anthropic","limits":[{"scope":{"tier":"fable"},
-            "window":{"label":"7d:fable","durationMs":1},"amount":{"usedFraction":1,"unit":"percent"}}]}]}"#;
-        let b = &parse_omp_usage_json(json, now()).unwrap()[0];
+    fn idless_tier_window_keeps_its_tier_group() {
+        let parse = |duration_ms: u64| {
+            let json = format!(
+                r#"{{"reports":[{{"provider":"anthropic","limits":[{{"scope":{{"tier":"fable"}},
+                "window":{{"label":"7d:fable","durationMs":{duration_ms}}},"amount":{{"usedFraction":1,"unit":"percent"}}}}]}}]}}"#
+            );
+            parse_omp_usage_json(&json, now()).unwrap().remove(0)
+        };
+        // Rejected duration: the label is marked.
+        let b = parse(1);
         assert_eq!(b.window_label, "7d:fable (?)");
         assert_eq!(b.group.as_deref(), Some("fable"));
+        // Valid duration: the label is reformatted as `7d`.
+        let b = parse(604_800_000);
+        assert_eq!(b.window_label, "7d");
+        assert_eq!(b.group.as_deref(), Some("fable"));
+    }
+
+    #[test]
+    fn control_characters_are_escaped_in_display_text() {
+        let json = r#"{"reports":[{"provider":"anthropic","metadata":{"plan":"Pro\u001b[2J"},
+            "limits":[{"id":"anthropic:x","scope":{"tier":"a\nb"},"window":{"label":"line1\nline2"},
+            "amount":{"usedFraction":0.5,"unit":"percent"}}]}]}"#;
+        let b = &parse_omp_usage_json(json, now()).unwrap()[0];
+        assert_eq!(b.window_label, r"line1\u{a}line2");
+        assert_eq!(b.plan_type.as_deref(), Some(r"Pro\u{1b}[2J"));
+        assert!(!b.window_label.chars().any(char::is_control));
     }
 
     #[test]
@@ -1450,6 +1597,7 @@ mod tests {
             poll_fifo(&mut reader, &mut got, false).await,
             "descendant never started"
         );
+        assert_writer_alive(&mut reader);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(
@@ -1465,22 +1613,27 @@ mod tests {
         // Killing only the direct child would leave the backgrounded descendant running.
         let (script, mut reader) = fifo_wrapper(dir.path());
         let started = std::time::Instant::now();
-        let err = OmpQuotaProvider::new(OmpQuotaConfig {
+        let provider = OmpQuotaProvider::new(OmpQuotaConfig {
             binary_path: Some(script),
             // Generous, so even a slow runner has started the descendant before the timeout.
-            timeout_secs: 3,
+            timeout_secs: 5,
             ..Default::default()
-        })
-        .fetch()
-        .await
-        .unwrap_err();
-        assert!(err.message.contains("timed out"), "{}", err.message);
-        assert!(started.elapsed() < Duration::from_secs(15));
+        });
+        let task = tokio::spawn(async move { provider.fetch().await });
         let mut got = Vec::new();
         assert!(
             poll_fifo(&mut reader, &mut got, false).await,
             "wrapper descendant never started"
         );
+        // The cleanup under test has not happened yet: the descendant is still running.
+        assert!(
+            !task.is_finished(),
+            "timed out before the descendant started"
+        );
+        assert_writer_alive(&mut reader);
+        let err = task.await.unwrap().unwrap_err();
+        assert!(err.message.contains("timed out"), "{}", err.message);
+        assert!(started.elapsed() < Duration::from_secs(20));
         assert!(
             poll_fifo(&mut reader, &mut got, true).await,
             "wrapper descendant survived the timeout"
@@ -1515,6 +1668,18 @@ mod tests {
             ),
         );
         (script, reader)
+    }
+
+    /// The descendant still holds the FIFO's write end (a read would block, not hit EOF).
+    #[cfg(unix)]
+    fn assert_writer_alive(reader: &mut std::fs::File) {
+        use std::io::Read;
+        match reader.read(&mut [0u8; 16]) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(0) => panic!("descendant exited before the cleanup under test"),
+            Ok(_) => panic!("unexpected data on the readiness FIFO"),
+            Err(e) => panic!("reading the readiness FIFO failed: {e}"),
+        }
     }
 
     /// Polls the FIFO for up to 20 s. Without `want_eof`, true once `ready` arrived; with it,
@@ -1668,7 +1833,8 @@ mod tests {
 
     #[test]
     fn explicit_relative_binary_path_is_made_absolute() {
-        let dir = TempDir::new().unwrap();
+        // Under the current directory, so a relative path exists (same drive on Windows).
+        let dir = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
         let file = dir.path().join("omp");
         std::fs::write(&file, "").unwrap();
         let search = BinarySearch {

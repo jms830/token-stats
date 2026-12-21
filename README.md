@@ -292,11 +292,11 @@ The oh-my-pi provider is opt-in (`[quota.omp] enabled = true`). Each oh-my-pi lo
 
 | `credentialId` | Suffix |
 |---|---|
-| Non-negative integer | The number in decimal (`98`) |
+| Number written as digits only, up to 18446744073709551615 (`u64::MAX`) | The number in decimal (`98`) |
 | String of at most 64 ASCII letters, digits, and `_`, not shaped like another row's suffix | The string unchanged (`work_1`) |
 | Any other string (empty, longer than 64 characters, containing `-`, spaces, non-ASCII, ..., or shaped like another row's suffix: a number, `o` + digits, or `h`/`n` + 16 hex digits) | `h` + the 16 lowercase hex digits of the 64-bit FNV-1a hash of the string, so `a-b` and `ab` stay distinct |
-| Any other number (negative or fractional) | `n` + the same 16-digit hash of its JSON text, so the number `-5` never matches the string `"-5"` |
-| Missing | `o` + the position of the login among that upstream's logins with limits (`o1`, `o2`, ...), so it never collides with a numeric id. Positions shift if an earlier login of the same upstream gains or loses limits |
+| Any other number (negative, fractional, exponent form such as `1e2`, or past `u64::MAX`) | `n` + the same 16-digit hash of the number exactly as written in the JSON, so the number `-5` never matches the string `"-5"` and `18446744073709551616` never matches `18446744073709551617` |
+| Missing, `null`, `true`/`false`, an object or an array | `o` + the position of the login among that upstream's logins with limits (`o1`, `o2`, ...), so it never collides with a numeric id. Positions shift if an earlier login of the same upstream gains or loses limits |
 
 The rows never overlap: a string id that looks like a number, an ordinal, or a hash is itself hashed.
 
