@@ -23,6 +23,7 @@ import {
 } from "herdr";
 import {
   actionLabel,
+  alertDeliveryPlan,
   buildKickoffPrompt,
   classifySummary,
   evaluateDesktopAlerts,
@@ -181,7 +182,12 @@ export default class TokenmaxxMod extends View {
   }
 
   applyAlerts(snapshot, { force = false } = {}) {
-    if (!this.isToastOwner() && !force) {
+    const plan = alertDeliveryPlan({
+      toastOwner: this.isToastOwner(),
+      dockBadge: props()?.dockBadge,
+      force,
+    });
+    if (!plan.evaluate) {
       return;
     }
 
@@ -190,13 +196,18 @@ export default class TokenmaxxMod extends View {
       nowMs: Date.now(),
       force,
     });
-    this.lastAlertState = evaluation.nextState;
-    savePersistedAlertState(evaluation.nextState);
 
-    if (props()?.dockBadge === true && evaluation.dockBadge !== this.lastDockBadge) {
+    if (plan.badge && evaluation.dockBadge !== this.lastDockBadge) {
       this.lastDockBadge = evaluation.dockBadge;
       setBadge(evaluation.dockBadge);
     }
+
+    // A badge-only card must not consume the toast owner's cooldown state.
+    if (!plan.toast) {
+      return;
+    }
+    this.lastAlertState = evaluation.nextState;
+    savePersistedAlertState(evaluation.nextState);
 
     if (evaluation.toast) {
       notify(evaluation.toast);
