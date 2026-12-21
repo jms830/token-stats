@@ -29,7 +29,14 @@ const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on stderr we buffer; only its length is ever reported.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Longest window duration accepted from OMP; anything larger is treated as unknown.
-const MAX_WINDOW_MINUTES: u64 = 366 * 24 * 60;
+const MAX_WINDOW_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+/// Most buckets one `omp usage` run may produce. Report-level strings are copied into every
+/// bucket, so without a cap a payload under [`MAX_STDOUT_BYTES`] could expand to gigabytes.
+const MAX_BUCKETS: usize = 512;
+/// Longest free-text field (upstream, plan, labels, tier, limit id) copied into a bucket, in chars.
+const MAX_TEXT_CHARS: usize = 128;
+/// Longest string `credentialId` kept verbatim as a suffix; longer ids are hashed.
+const MAX_CREDENTIAL_ID_CHARS: usize = 64;
 
 /// Collects per-account subscription quota windows from the local `omp` CLI.
 #[derive(Debug, Clone)]
@@ -46,21 +53,20 @@ impl OmpQuotaProvider {
     /// Locate the `omp` binary. `Ok(None)` means OMP is simply not installed.
     ///
     /// An explicitly configured path (config or `CCSTAT_OMP_BIN`) that does not exist is an
-    /// error, since the user asked for that binary specifically. Explicit paths are made
+    /// error, since the user asked for that binary specifically. The error never echoes the
+    /// path, because it flows into MCP output and the snapshot cache. Explicit paths are made
     /// absolute (relative to the current directory) so the file we check is the file we run;
     /// a bare name like `omp` would otherwise be checked in the cwd but resolved on `PATH`.
     ///
     /// Discovered candidates (`PATH`, `~/.local/bin`, `~/.bun/bin`) must be regular files and,
-    /// on Unix, carry an executable bit; anything else is skipped.
+    /// on Unix, be executable by the current user (`access(X_OK)`); anything else is skipped
+    /// and the search continues with the next location.
     fn resolve_binary(&self, search: &BinarySearch) -> Result<Option<PathBuf>, ProviderQuotaError> {
         if let Some(explicit) = &self.config.binary_path {
             if explicit.is_file() {
                 return Ok(Some(absolutize(explicit)));
             }
-            return Err(missing_binary_error(format!(
-                "OMP binary not found at {}",
-                explicit.display()
-            )));
+            return Err(missing_binary_error("configured OMP binary not found"));
         }
 
         if let Some(env_bin) = search.env_bin.as_deref().map(str::trim)
@@ -70,10 +76,9 @@ impl OmpQuotaProvider {
             if candidate.is_file() {
                 return Ok(Some(absolutize(&candidate)));
             }
-            return Err(missing_binary_error(format!(
-                "OMP binary from CCSTAT_OMP_BIN not found at {}",
-                candidate.display()
-            )));
+            return Err(missing_binary_error(
+                "OMP binary from CCSTAT_OMP_BIN not found",
+            ));
         }
 
         if let Some(path_os) = &search.path {
@@ -115,14 +120,20 @@ impl OmpQuotaProvider {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Own process group, so a timeout or overflow can kill wrapper descendants (e.g. a shell
+        // script's `sleep`) instead of only the direct child.
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd.spawn().map_err(|err| ProviderQuotaError {
             provider: provider.clone(),
-            message: format!("Failed to execute `{}`: {err}", binary.display()),
+            // Value-free: the I/O error kind only, never the binary path.
+            message: format!("Failed to execute the OMP binary ({})", err.kind()),
             retryable: err.kind() != std::io::ErrorKind::NotFound,
         })?;
+        let child_pid = child.id();
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            let _ = child.kill().await;
+            kill_tree(&mut child, child_pid).await;
             return Err(capture_error(provider, "OMP CLI pipes were not available"));
         };
 
@@ -143,11 +154,11 @@ impl OmpQuotaProvider {
         let (status, stdout, stderr_len) = match outcome {
             Ok(Ok(done)) => done,
             Ok(Err(failure)) => {
-                let _ = child.kill().await;
+                kill_tree(&mut child, child_pid).await;
                 return Err(capture_error(provider, &failure.message()));
             }
             Err(_) => {
-                let _ = child.kill().await;
+                kill_tree(&mut child, child_pid).await;
                 return Err(ProviderQuotaError {
                     provider,
                     message: format!("`omp usage --json` timed out after {timeout_secs}s"),
@@ -192,12 +203,33 @@ impl BinarySearch {
     }
 }
 
-fn missing_binary_error(message: String) -> ProviderQuotaError {
+fn missing_binary_error(message: &str) -> ProviderQuotaError {
     ProviderQuotaError {
         provider: QuotaProviderKind::Omp.as_str().to_string(),
-        message,
+        message: message.to_string(),
         retryable: false,
     }
+}
+
+/// Kill the child and, on Unix, every process in its process group, then reap the child.
+///
+/// Only called before the child has been waited on, so its pid (which is also the group id,
+/// see `process_group(0)`) cannot have been reused.
+async fn kill_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pgid) = pid.and_then(|p| libc::pid_t::try_from(p).ok())
+        && pgid > 1
+    {
+        // SAFETY: killpg only sends a signal; pgid is a positive group id we created, never 0
+        // (our own group) or 1.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    // Kills the direct child if it is still running (no-op otherwise) and reaps it.
+    let _ = child.kill().await;
 }
 
 fn find_omp_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -213,7 +245,7 @@ fn find_omp_in_dir(dir: &Path) -> Option<PathBuf> {
         .map(|candidate| absolutize(&candidate))
 }
 
-/// A regular file with at least one executable bit (Unix); existence as a file elsewhere.
+/// A regular file the current user may execute (Unix); existence as a file elsewhere.
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -223,8 +255,12 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
     }
     #[cfg(not(unix))]
     {
@@ -379,6 +415,10 @@ struct OmpScope {
 /// tagged with that model as `group`. Limits that carry no real quota (a non-percent window
 /// with a zero limit, such as an unfunded spend cap) are skipped rather than reported as
 /// exhausted.
+///
+/// Output is bounded: at most [`MAX_BUCKETS`] buckets are produced (the rest are dropped with a
+/// value-free warning) and every free-text field copied into a bucket is truncated to
+/// [`MAX_TEXT_CHARS`] characters.
 pub fn parse_omp_usage_json(
     stdout: &str,
     now: DateTime<Utc>,
@@ -408,9 +448,10 @@ pub fn parse_omp_usage_json(
 
     let mut ordinals: HashMap<String, usize> = HashMap::new();
     let mut buckets = Vec::new();
+    let mut capped = false;
 
-    for report in parsed.reports {
-        let upstream = sanitize_token(&report.provider);
+    'reports: for report in parsed.reports {
+        let upstream = truncate_chars(&sanitize_token(&report.provider), MAX_TEXT_CHARS);
         if upstream.is_empty() || report.limits.is_empty() {
             continue;
         }
@@ -429,10 +470,13 @@ pub fn parse_omp_usage_json(
         ]
         .into_iter()
         .flatten()
-        .map(|s| s.trim().to_string())
-        .find(|s| !s.is_empty());
+        .find_map(|s| bounded_text(Some(&s)));
 
         for limit in report.limits {
+            if buckets.len() >= MAX_BUCKETS {
+                capped = true;
+                break 'reports;
+            }
             let Some(amount) = limit.amount.as_ref() else {
                 continue;
             };
@@ -463,17 +507,18 @@ pub fn parse_omp_usage_json(
 
             let window = limit.window.as_ref();
             let window_id = window.and_then(|w| non_empty(w.id.as_deref()));
-            // Implausible durations (> 366 days) are treated as an unknown window rather than
-            // fed into pacing math.
+            // Implausible durations (> 366 days, compared in raw milliseconds before rounding
+            // down) are treated as an unknown window rather than fed into pacing math.
             let window_minutes = window
                 .and_then(|w| w.duration_ms)
+                .filter(|ms| *ms <= MAX_WINDOW_MS)
                 .map(|ms| ms / 60_000)
-                .filter(|m| (1..=MAX_WINDOW_MINUTES).contains(m));
+                .filter(|m| *m >= 1);
             let window_label = window_minutes
                 .map(format_window_label)
-                .or_else(|| window.and_then(|w| non_empty(w.label.as_deref())))
-                .or_else(|| window_id.clone())
-                .or_else(|| non_empty(limit.label.as_deref()))
+                .or_else(|| window.and_then(|w| bounded_text(w.label.as_deref())))
+                .or_else(|| bounded_text(window_id.as_deref()))
+                .or_else(|| bounded_text(limit.label.as_deref()))
                 .unwrap_or_else(|| "window".to_string());
             let resets_at = window
                 .and_then(|w| w.resets_at)
@@ -482,15 +527,19 @@ pub fn parse_omp_usage_json(
             let raw_id = non_empty(limit.id.as_deref())
                 .or_else(|| window_id.clone())
                 .unwrap_or_else(|| window_label.clone());
-            let short_id = raw_id
-                .strip_prefix(&format!("{}:", report.provider))
-                .unwrap_or(&raw_id);
+            let short_id = truncate_chars(
+                raw_id
+                    .strip_prefix(&format!("{}:", report.provider))
+                    .unwrap_or(&raw_id),
+                MAX_TEXT_CHARS,
+            );
 
             // A tier-scoped window whose id names the tier (e.g. `anthropic:7d:fable`) is a
             // per-model cap, not whole-account exhaustion.
             let group = limit.scope.as_ref().and_then(|s| {
                 let tier = non_empty(s.tier.as_deref())?;
-                (s.shared != Some(true) && raw_id.ends_with(&format!(":{tier}"))).then_some(tier)
+                (s.shared != Some(true) && raw_id.ends_with(&format!(":{tier}")))
+                    .then(|| truncate_chars(&tier, MAX_TEXT_CHARS))
             });
 
             let credits_balance = amount
@@ -521,6 +570,13 @@ pub fn parse_omp_usage_json(
         }
     }
 
+    if capped {
+        // Value-free: only the cap, never payload text.
+        tracing::warn!(
+            "OMP usage output exceeded {MAX_BUCKETS} quota windows; the rest were dropped"
+        );
+    }
+
     Ok(buckets)
 }
 
@@ -528,6 +584,21 @@ fn non_empty(s: Option<&str>) -> Option<String> {
     s.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Like [`non_empty`], truncated to [`MAX_TEXT_CHARS`] characters (on a char boundary).
+fn bounded_text(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, MAX_TEXT_CHARS))
+}
+
+/// The first `max` characters of `s`, never splitting a UTF-8 character.
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => s[..end].to_string(),
+        None => s.to_string(),
+    }
 }
 
 /// Keep only characters safe for an account label.
@@ -545,13 +616,16 @@ fn sanitize_token(raw: &str) -> String {
 /// upstream by splitting at the **last** dash.
 ///
 /// - Non-negative integer `credentialId` -> its decimal string (`98` -> `98`).
-/// - String `credentialId` -> kept as-is when it is non-empty and consists only of ASCII
-///   alphanumerics and `_`. Otherwise (empty, or any character that would need to be stripped,
-///   including `-`, whitespace, or non-ASCII) -> `h` + the first 8 lowercase hex digits of the
-///   64-bit FNV-1a hash of the raw string's UTF-8 bytes. Hashing instead of stripping keeps ids
-///   such as `a-b` and `ab` distinct.
+/// - String `credentialId` -> kept as-is when it is non-empty, at most 64 characters long, and
+///   consists only of ASCII alphanumerics and `_`. Otherwise (empty, too long, or any character
+///   that would need to be stripped, including `-`, whitespace, or non-ASCII) -> `h` + the
+///   first 8 lowercase hex digits of the 64-bit FNV-1a hash of the raw string's UTF-8 bytes.
+///   Hashing instead of stripping keeps ids such as `a-b` and `ab` distinct.
 /// - Any other number (negative or fractional) -> the same hashed form of its JSON text.
-/// - Missing/`null`/other JSON types -> the 1-based ordinal of the login within its upstream.
+/// - Missing/`null`/other JSON types -> `o` + the 1-based ordinal of the login among that
+///   upstream's logins that have limits (`o1`, `o2`, ...). The `o` prefix keeps it from
+///   colliding with a numeric `credentialId`. Ordinals are positional: if an earlier login of
+///   the same upstream gains or loses limits, later ordinal-labelled logins are renumbered.
 fn credential_suffix(credential_id: Option<&Value>, ordinal: usize) -> String {
     match credential_id {
         Some(Value::Number(n)) => match n.as_u64() {
@@ -563,13 +637,13 @@ fn credential_suffix(credential_id: Option<&Value>, ordinal: usize) -> String {
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
-            if kept.is_empty() || kept != *raw {
+            if kept.is_empty() || kept != *raw || kept.len() > MAX_CREDENTIAL_ID_CHARS {
                 hashed_suffix(raw)
             } else {
                 kept
             }
         }
-        _ => ordinal.to_string(),
+        _ => format!("o{ordinal}"),
     }
 }
 
@@ -738,7 +812,77 @@ mod tests {
         ]}"#;
         let buckets = parse_omp_usage_json(json, now()).unwrap();
         let accounts: Vec<_> = buckets.iter().map(|b| b.account.as_str()).collect();
-        assert_eq!(accounts, ["anthropic-1", "anthropic-2"]);
+        assert_eq!(accounts, ["anthropic-o1", "anthropic-o2"]);
+    }
+
+    #[test]
+    fn ordinal_suffix_cannot_collide_with_numeric_credential_id() {
+        // The first login has no id (ordinal 1, the second would be 2); the next uses id 2.
+        let json = r#"{"reports":[
+          {"provider":"anthropic","limits":[{"id":"anthropic:5h","window":{"id":"5h"},"amount":{"usedFraction":0.5,"unit":"percent"}}]},
+          {"provider":"anthropic","metadata":{"credentialId":2},"limits":[{"id":"anthropic:5h","window":{"id":"5h"},"amount":{"usedFraction":0.2,"unit":"percent"}}]},
+          {"provider":"anthropic","limits":[{"id":"anthropic:5h","window":{"id":"5h"},"amount":{"usedFraction":0.3,"unit":"percent"}}]}
+        ]}"#;
+        let buckets = parse_omp_usage_json(json, now()).unwrap();
+        let accounts: Vec<_> = buckets.iter().map(|b| b.account.as_str()).collect();
+        assert_eq!(accounts, ["anthropic-o1", "anthropic-2", "anthropic-o3"]);
+        let ids: std::collections::HashSet<_> = buckets.iter().map(|b| &b.id).collect();
+        assert_eq!(ids.len(), buckets.len());
+    }
+
+    #[test]
+    fn output_is_capped_and_text_truncated() {
+        let long = "L".repeat(10_000);
+        let limits: Vec<String> = (0..(MAX_BUCKETS + 100))
+            .map(|i| {
+                format!(
+                    r#"{{"id":"p:{i}{long}","label":"{long}","window":{{"label":"{long}"}},"amount":{{"usedFraction":0.1,"unit":"percent"}},"scope":{{"tier":"{long}"}}}}"#
+                )
+            })
+            .collect();
+        let json = format!(
+            r#"{{"reports":[{{"provider":"{long}","metadata":{{"plan":"{long}"}},"limits":[{}]}}]}}"#,
+            limits.join(",")
+        );
+        let buckets = parse_omp_usage_json(&json, now()).unwrap();
+        assert_eq!(buckets.len(), MAX_BUCKETS);
+        for b in &buckets {
+            assert!(
+                b.account.chars().count() <= MAX_TEXT_CHARS + 16,
+                "{}",
+                b.account.len()
+            );
+            assert!(b.window_label.chars().count() <= MAX_TEXT_CHARS);
+            assert!(
+                b.plan_type
+                    .as_ref()
+                    .is_none_or(|p| p.chars().count() <= MAX_TEXT_CHARS)
+            );
+            assert!(
+                b.group
+                    .as_ref()
+                    .is_none_or(|g| g.chars().count() <= MAX_TEXT_CHARS)
+            );
+            assert!(b.id.len() < 4 * MAX_TEXT_CHARS, "{}", b.id.len());
+        }
+        // Truncation never splits a multi-byte character.
+        assert_eq!(truncate_chars("ééé", 2), "éé");
+        assert_eq!(truncate_chars("ab", 5), "ab");
+    }
+
+    #[test]
+    fn window_bound_is_checked_before_rounding() {
+        let parse = |ms: u64| {
+            let json = format!(
+                r#"{{"reports":[{{"provider":"anthropic","limits":[{{"id":"anthropic:x",
+                "window":{{"id":"x","durationMs":{ms}}},"amount":{{"usedFraction":0.5,"unit":"percent"}}}}]}}]}}"#
+            );
+            parse_omp_usage_json(&json, now()).unwrap()[0].window_minutes
+        };
+        assert_eq!(parse(MAX_WINDOW_MS), Some(MAX_WINDOW_MS / 60_000));
+        // Rounds down to the maximum minute count, but the raw duration is over the bound.
+        assert_eq!(parse(MAX_WINDOW_MS + 59_999), None);
+        assert_eq!(parse(59_999), None);
     }
 
     #[test]
@@ -748,8 +892,16 @@ mod tests {
 
         assert_eq!(s(json!(98)), "98");
         assert_eq!(s(json!("abc_123")), "abc_123");
-        assert_eq!(credential_suffix(None, 7), "7");
-        assert_eq!(s(Value::Null), "7");
+        assert_eq!(credential_suffix(None, 7), "o7");
+        assert_eq!(s(Value::Null), "o7");
+        assert_eq!(s(json!(true)), "o7");
+
+        // Over-long word ids are hashed rather than copied into every label.
+        let long = "a".repeat(MAX_CREDENTIAL_ID_CHARS + 1);
+        let hashed = s(json!(long));
+        assert!(hashed.starts_with('h') && hashed.len() == 9, "{hashed}");
+        let max = "a".repeat(MAX_CREDENTIAL_ID_CHARS);
+        assert_eq!(s(json!(max.clone())), max);
 
         // Pin the hash: FNV-1a 64 of "a" is af63dc4c8601ec8c; of "" is the offset basis.
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
@@ -817,6 +969,7 @@ mod tests {
             (i64::MAX as u64).to_string(),
             // ~1000 years: inside chrono's TimeDelta range but beyond any real quota window.
             (1000u64 * 366 * 86_400_000).to_string(),
+            (MAX_WINDOW_MS + 1).to_string(),
         ];
         for duration in huge {
             let json = format!(
@@ -873,6 +1026,37 @@ mod tests {
         let err = provider.fetch().await.unwrap_err();
         assert_eq!(err.provider, "omp");
         assert!(!err.retryable);
+        // Value-free: the configured path never appears in the error.
+        let dir_text = dir.path().to_string_lossy().to_string();
+        assert!(!err.message.contains("nope"), "{}", err.message);
+        assert!(!err.message.contains(&dir_text), "{}", err.message);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_wrapper_descendants() {
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("survived");
+        // A wrapper that backgrounds a grandchild which would write the marker after the
+        // timeout, then blocks. Killing only the direct child would leave the grandchild.
+        let script = write_script(
+            dir.path(),
+            "omp-wrapper",
+            &format!("(sleep 3; touch '{}') &\nsleep 30", marker.display()),
+        );
+        let started = std::time::Instant::now();
+        let err = OmpQuotaProvider::new(OmpQuotaConfig {
+            binary_path: Some(script),
+            timeout_secs: 1,
+            ..Default::default()
+        })
+        .fetch()
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("timed out"), "{}", err.message);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "wrapper descendant survived the timeout");
     }
 
     #[cfg(unix)]

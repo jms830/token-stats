@@ -278,11 +278,13 @@ The oh-my-pi provider is opt-in (`[quota.omp] enabled = true`). Each oh-my-pi lo
 | `credentialId` | Suffix |
 |---|---|
 | Non-negative integer | The number in decimal (`98`) |
-| String of only ASCII letters, digits, and `_` | The string unchanged (`work_1`) |
-| Any other string (empty, or containing `-`, spaces, non-ASCII, ...) or other number | `h` + the first 8 lowercase hex digits of the 64-bit FNV-1a hash of the raw value (`a-b` and `ab` stay distinct) |
-| Missing | Position of the login among that upstream's logins (`1`, `2`, ...) |
+| String of at most 64 ASCII letters, digits, and `_` | The string unchanged (`work_1`) |
+| Any other string (empty, longer than 64 characters, or containing `-`, spaces, non-ASCII, ...) or other number | `h` + the first 8 lowercase hex digits of the 64-bit FNV-1a hash of the raw value (`a-b` and `ab` stay distinct) |
+| Missing | `o` + the position of the login among that upstream's logins with limits (`o1`, `o2`, ...), so it never collides with a numeric id. Positions shift if an earlier login of the same upstream gains or loses limits |
 
-When PATH and home-directory discovery look for `omp`, they accept only regular files with an executable bit (Unix). Errors from `omp` report its exit status and byte counts, never its stderr or payload text.
+When PATH and home-directory discovery look for `omp`, they accept only regular files the current user can execute (Unix). `omp` runs in its own process group, so a timeout or oversized output kills any processes it started too. Errors from `omp` report its exit status and byte counts, never its stderr, payload text, or the configured binary path. One run yields at most 512 quota rows, and text copied from its output (upstream, plan, labels, tiers) is truncated to 128 characters.
+
+Turning `[quota.omp] enabled` off hides OMP rows from the next `ccstat quota` run, including rows served from the snapshot cache. The snapshot file on disk keeps the old OMP rows until the next unfiltered fresh fetch overwrites it (after the cache TTL), so tools that read that file directly may show them until then; run `ccstat quota --no-cache` to rewrite it immediately.
 
 ---
 
