@@ -18,10 +18,13 @@
 //! (usage recorded before Hermes kept per-model rows), per column, on the
 //! session's start day.
 //!
-//! The actual cost is used when positive, then the estimate. A per-model row
-//! Hermes marks `included` (a subscription route) is a known zero. A session's
-//! `cost_status` is only that of its latest call, so on the residual it marks
-//! a known zero only when no positive cost remains.
+//! A positive recorded cost always counts: the actual cost, else the estimate
+//! (an `included` call can still carry paid mixture-of-agents advisor spend).
+//! Without one, a per-model row Hermes marks `included` (a subscription) is a
+//! known zero. A session's `cost_status` is only its latest call's, so the
+//! residual is a known zero only when the session's stored billing route,
+//! which is the route of its earliest usage, is `subscription_included`;
+//! otherwise its cost is left for ccstat to price.
 //!
 //! Databases are opened read-only and never written to, and each is read in a
 //! single snapshot. A missing home, a missing database or a database without
@@ -138,9 +141,12 @@ fn hermes_home() -> Option<PathBuf> {
     }
     .or_else(dirs::home_dir);
     if let Some(home) = var("HERMES_HOME") {
-        return Some(expand_home(&home, user_home.as_deref(), |name| {
-            std::env::var(name).ok()
-        }));
+        return Some(expand_home(
+            &home,
+            user_home.as_deref(),
+            cfg!(windows),
+            |name| std::env::var(name).ok(),
+        ));
     }
     let suffix = std::env::var("HERMES_DATA_DIR_SUFFIX").unwrap_or_default();
     if cfg!(windows) {
@@ -158,51 +164,129 @@ fn hermes_home() -> Option<PathBuf> {
     user_home.map(|h| h.join(format!(".hermes{suffix}")))
 }
 
-/// Expands `HERMES_HOME` as Hermes (Python's `expandvars` + `expanduser`)
-/// does: `$NAME` and `${NAME}` references, plus `%NAME%` on Windows, are
-/// replaced (left as written when undefined), then a leading `~`.
+/// Expands `HERMES_HOME` as Hermes does with Python's `expandvars` then
+/// `expanduser`, following the rules of the platform (`windows`). Undefined
+/// variables are left as written. `~user` forms other than the current user's
+/// `~` are left literal, as no account database is consulted.
 fn expand_home(
     raw: &str,
     user_home: Option<&Path>,
+    windows: bool,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> PathBuf {
-    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let markers: &[char] = if cfg!(windows) { &['$', '%'] } else { &['$'] };
-    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some(i) = rest.find(markers) {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        let (name, len) = if rest[i..].starts_with('%') {
-            match after.find('%') {
-                Some(end) if end > 0 && after[..end].chars().all(is_name) => {
-                    (&after[..end], end + 1)
-                }
-                _ => ("", 0),
-            }
-        } else if let Some(braced) = after.strip_prefix('{') {
-            match braced.find('}') {
-                Some(end) if end > 0 => (&braced[..end], end + 2),
-                _ => ("", 0),
-            }
-        } else {
-            let end = after.find(|c: char| !is_name(c)).unwrap_or(after.len());
-            (&after[..end], end)
-        };
-        match lookup(name).filter(|_| !name.is_empty()) {
-            Some(value) => out.push_str(&value),
-            None => out.push_str(&rest[i..i + 1 + len]),
-        }
-        rest = &after[len..];
-    }
-    out.push_str(rest);
+    let out = if windows {
+        expand_vars_nt(raw, &lookup)
+    } else {
+        expand_vars_posix(raw, &lookup)
+    };
+    let separators: &[char] = if windows { &['/', '\\'] } else { &['/'] };
     match (out.strip_prefix('~'), user_home) {
         (Some(tail), Some(home)) if tail.is_empty() || tail.starts_with(separators) => {
             home.join(tail.trim_start_matches(separators))
         }
         _ => PathBuf::from(out),
     }
+}
+
+/// `posixpath.expandvars`: `$name` (word characters) and `${name}`.
+fn expand_vars_posix(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, len) = if let Some(braced) = after.strip_prefix('{') {
+            match braced.find('}') {
+                Some(end) => (&braced[..end], end + 2),
+                None => ("", 0),
+            }
+        } else {
+            let end = after.find(|c: char| !is_word(c)).unwrap_or(after.len());
+            (&after[..end], end)
+        };
+        match (len > 0 && !name.is_empty())
+            .then(|| lookup(name))
+            .flatten()
+        {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(&rest[i..i + 1 + len]),
+        }
+        rest = &after[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `ntpath.expandvars`: `%name%`, `$name`, `${name}`, `%%` and `$$` escapes,
+/// and no expansion inside single quotes.
+fn expand_vars_nt(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let is_var = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        match c {
+            '\'' => match after.find('\'') {
+                Some(end) => {
+                    out.push_str(&rest[..end + 2]);
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push_str(rest);
+                    rest = "";
+                }
+            },
+            '%' if after.starts_with('%') => {
+                out.push('%');
+                rest = &after[1..];
+            }
+            '%' => match after.find('%') {
+                Some(end) => {
+                    match lookup(&after[..end]) {
+                        Some(value) => out.push_str(&value),
+                        None => out.push_str(&rest[..end + 2]),
+                    }
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push_str(rest);
+                    rest = "";
+                }
+            },
+            '$' if after.starts_with('$') => {
+                out.push('$');
+                rest = &after[1..];
+            }
+            '$' if after.starts_with('{') => match after[1..].find('}') {
+                Some(end) => {
+                    match lookup(&after[1..end + 1]) {
+                        Some(value) => out.push_str(&value),
+                        None => out.push_str(&rest[..end + 3]),
+                    }
+                    rest = &after[end + 2..];
+                }
+                None => {
+                    out.push_str(rest);
+                    rest = "";
+                }
+            },
+            '$' => {
+                let end = after.find(|c: char| !is_var(c)).unwrap_or(after.len());
+                let name = &after[..end];
+                match lookup(name) {
+                    Some(value) if !name.is_empty() => out.push_str(&value),
+                    _ => out.push_str(&rest[..end + 1]),
+                }
+                rest = &after[end..];
+            }
+            _ => {
+                out.push(c);
+                rest = after;
+            }
+        }
+    }
+    out
 }
 
 /// Root database first, then profile databases in name order.
@@ -282,12 +366,16 @@ fn read_database(path: &Path) -> rusqlite::Result<Vec<(String, UsageEntry)>> {
     } else {
         "NULL"
     };
-    let status = |cols: &HashSet<String>, alias: &str| {
-        if cols.contains("cost_status") {
-            format!("{alias}.cost_status")
-        } else {
-            "NULL".to_string()
-        }
+    // Column 11 is 'included' when the row's usage is known to be free.
+    let usage_status = if usage.contains("cost_status") {
+        "u.cost_status"
+    } else {
+        "NULL"
+    };
+    let session_status = if sessions.contains("billing_mode") {
+        "CASE WHEN s.billing_mode = 'subscription_included' THEN 'included' END"
+    } else {
+        "NULL"
     };
     let profile = profile_name(path);
     let mut out = Vec::new();
@@ -306,9 +394,9 @@ fn read_database(path: &Path) -> rusqlite::Result<Vec<(String, UsageEntry)>> {
             "SELECT u.session_id, u.model, {counters}, {first_seen}, {cwd}, {status} \
              FROM session_model_usage u JOIN sessions s ON s.id = u.session_id",
             counters = counters.join(", "),
-            status = status(&usage, "u"),
+            status = usage_status,
         );
-        collect_rows(&tx, &sql, &profile, Status::PerRow, &mut out)?;
+        collect_rows(&tx, &sql, &profile, &mut out)?;
     }
 
     // What each session's own totals hold beyond its main-loop rows, per
@@ -358,31 +446,21 @@ fn read_database(path: &Path) -> rusqlite::Result<Vec<(String, UsageEntry)>> {
         reasoning = residual("reasoning_tokens"),
         estimated = residual("estimated_cost_usd"),
         actual = residual("actual_cost_usd"),
-        status = status(&sessions, "s"),
+        status = session_status,
     );
-    collect_rows(&tx, &sql, &profile, Status::Latest, &mut out)?;
+    collect_rows(&tx, &sql, &profile, &mut out)?;
 
     Ok(out)
-}
-
-/// What a row's `cost_status` describes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
-    /// All of the row's usage: a per-model row has one billing route.
-    PerRow,
-    /// Only the latest call: a session's status, applied to its residual.
-    Latest,
 }
 
 fn collect_rows(
     conn: &Connection,
     sql: &str,
     profile: &str,
-    status: Status,
     out: &mut Vec<(String, UsageEntry)>,
 ) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([], |row| map_row(row, profile, status))?;
+    let rows = stmt.query_map([], |row| map_row(row, profile))?;
     for row in rows {
         if let Some(item) = row? {
             out.push(item);
@@ -396,7 +474,6 @@ fn collect_rows(
 fn map_row(
     row: &rusqlite::Row<'_>,
     profile: &str,
-    status_scope: Status,
 ) -> rusqlite::Result<Option<(String, UsageEntry)>> {
     let session_id: String = row.get(0)?;
     let model: Option<String> = row.get(1)?;
@@ -410,13 +487,10 @@ fn map_row(
     let actual: f64 = row.get(8)?;
     let status: Option<String> = row.get(11)?;
     let included = status.as_deref() == Some("included");
-    let positive = [actual, estimated].into_iter().find(|c| *c > MIN_COST);
-    let total_cost = match status_scope {
-        Status::PerRow if included => Some(0.0),
-        // A session's status is its latest call's; a positive residual cost
-        // from earlier calls is kept.
-        _ => positive.or(included.then_some(0.0)),
-    };
+    let total_cost = [actual, estimated]
+        .into_iter()
+        .find(|c| *c > MIN_COST)
+        .or(included.then_some(0.0));
     // A row with neither tokens nor a cost (e.g. a session fully covered by its
     // per-model rows) adds nothing.
     if tokens.total() == 0
@@ -472,7 +546,7 @@ mod tests {
             parent_session_id TEXT, started_at REAL NOT NULL,
             input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
             cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0,
-            reasoning_tokens INTEGER DEFAULT 0, cwd TEXT,
+            reasoning_tokens INTEGER DEFAULT 0, cwd TEXT, billing_mode TEXT,
             estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT
         );
         CREATE TABLE session_model_usage (
@@ -697,11 +771,25 @@ mod tests {
             e.into_iter().map(|(_, c)| c).collect()
         };
         assert_eq!(costs, [Some(0.0), Some(1.0)]);
-        // With no cost left over, the residual is a known zero.
+        // With no cost left over, the latest call's status says nothing about
+        // the earlier usage: its cost stays unknown, for ccstat to price.
         conn.execute("UPDATE sessions SET actual_cost_usd = 0", [])
             .unwrap();
-        let entries = load(home.path()).await;
-        assert!(entries.iter().all(|e| e.total_cost == Some(0.0)));
+        let residual = |entries: Vec<UsageEntry>| {
+            entries
+                .into_iter()
+                .find(|e| e.tokens.input_tokens == 60)
+                .unwrap()
+                .total_cost
+        };
+        assert_eq!(residual(load(home.path()).await), None);
+        // A session whose stored route is a subscription was included from the start.
+        conn.execute(
+            "UPDATE sessions SET billing_mode = 'subscription_included'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(residual(load(home.path()).await), Some(0.0));
     }
 
     #[tokio::test]
@@ -747,35 +835,33 @@ mod tests {
     #[test]
     fn hermes_home_expands_like_hermes() {
         let home = Path::new("/u/me");
-        let env = |name: &str| (name == "WORK").then(|| "/data".to_string());
-        assert_eq!(
-            expand_home("~/hermes-work", Some(home), env),
-            home.join("hermes-work")
-        );
-        assert_eq!(expand_home("~", Some(home), env), home.to_path_buf());
-        assert_eq!(
-            expand_home("$WORK/h", Some(home), env),
-            PathBuf::from("/data/h")
-        );
-        assert_eq!(
-            expand_home("${WORK}/h", Some(home), env),
-            PathBuf::from("/data/h")
-        );
-        assert_eq!(
-            expand_home("$NOPE/h", Some(home), env),
-            PathBuf::from("$NOPE/h")
-        );
-        assert_eq!(
-            expand_home("~other/h", Some(home), env),
-            PathBuf::from("~other/h")
-        );
-        assert_eq!(expand_home("~/h", None, env), PathBuf::from("~/h"));
-        let percent = expand_home("%WORK%/h", Some(home), env);
-        if cfg!(windows) {
-            assert_eq!(percent, PathBuf::from("/data/h"));
-        } else {
-            assert_eq!(percent, PathBuf::from("%WORK%/h"));
-        }
+        let env = |name: &str| {
+            matches!(name, "WORK" | "WORK-DIR" | "W\u{e9}").then(|| "/data".to_string())
+        };
+        let posix = |raw: &str| expand_home(raw, Some(home), false, env);
+        assert_eq!(posix("~/hermes-work"), home.join("hermes-work"));
+        assert_eq!(posix("~"), home.to_path_buf());
+        assert_eq!(posix("$WORK/h"), PathBuf::from("/data/h"));
+        assert_eq!(posix("${WORK}/h"), PathBuf::from("/data/h"));
+        assert_eq!(posix("$W\u{e9}/h"), PathBuf::from("/data/h"));
+        assert_eq!(posix("$NOPE/h$"), PathBuf::from("$NOPE/h$"));
+        assert_eq!(posix("${}/${WORK"), PathBuf::from("${}/${WORK"));
+        assert_eq!(posix("%WORK%/h"), PathBuf::from("%WORK%/h"));
+        assert_eq!(posix("~other/h"), PathBuf::from("~other/h"));
+        assert_eq!(posix("~\\h"), PathBuf::from("~\\h"));
+        assert_eq!(expand_home("~/h", None, false, env), PathBuf::from("~/h"));
+
+        let nt = |raw: &str| expand_home(raw, Some(home), true, env);
+        assert_eq!(nt("%WORK%/h"), PathBuf::from("/data/h"));
+        assert_eq!(nt("%WORK-DIR%/h"), PathBuf::from("/data/h"));
+        assert_eq!(nt("$WORK-DIR/h"), PathBuf::from("/data/h"));
+        assert_eq!(nt("%NOPE%/h"), PathBuf::from("%NOPE%/h"));
+        // An unmatched `%` keeps the rest literal.
+        assert_eq!(nt("%$WORK"), PathBuf::from("%$WORK"));
+        assert_eq!(nt("100%%/$$WORK"), PathBuf::from("100%/$WORK"));
+        assert_eq!(nt("'$WORK'/${WORK}"), PathBuf::from("'$WORK'//data"));
+        assert_eq!(nt("${WORK"), PathBuf::from("${WORK"));
+        assert_eq!(nt("~\\h"), home.join("h"));
     }
 
     #[tokio::test]
@@ -789,16 +875,21 @@ mod tests {
             [],
         )
         .unwrap();
+        // Paid advisor spend on an included call still counts.
         let entries = load(home.path()).await;
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].total_cost, Some(0.0));
+        assert_eq!(entries[0].total_cost, Some(1.5));
+
+        conn.execute("UPDATE session_model_usage SET estimated_cost_usd = 0", [])
+            .unwrap();
+        assert_eq!(load(home.path()).await[0].total_cost, Some(0.0));
 
         conn.execute(
             "UPDATE session_model_usage SET cost_status = 'estimated'",
             [],
         )
         .unwrap();
-        assert_eq!(load(home.path()).await[0].total_cost, Some(1.5));
+        assert_eq!(load(home.path()).await[0].total_cost, None);
     }
 
     #[tokio::test]
