@@ -181,6 +181,53 @@ pub fn compute_pacing(
     }
 }
 
+/// Shorter windows in the same subscription pool cannot use quota while its
+/// weekly limit is full. Scoped model pools and estimates are independent.
+pub(crate) fn apply_weekly_limits(buckets: &mut [QuotaBucket]) {
+    let full_weeks: Vec<_> = buckets
+        .iter()
+        .filter(|bucket| {
+            bucket.is_weekly()
+                && !bucket.is_estimate()
+                && bucket.pacing.state == PacingState::Exhausted
+                && bucket.remaining_pct == 0.0
+        })
+        .map(|bucket| {
+            (
+                bucket.provider.clone(),
+                bucket.account.clone(),
+                bucket.group.clone(),
+                bucket.resets_at,
+            )
+        })
+        .collect();
+
+    for bucket in buckets.iter_mut().filter(|bucket| {
+        bucket
+            .window_minutes
+            .is_some_and(|minutes| minutes < 10_080)
+            && !bucket.is_estimate()
+            && !matches!(
+                bucket.pacing.state,
+                PacingState::Exhausted | PacingState::Stale
+            )
+    }) {
+        let Some((_, _, _, reset)) = full_weeks.iter().find(|(provider, account, group, _)| {
+            *provider == bucket.provider && *account == bucket.account && *group == bucket.group
+        }) else {
+            continue;
+        };
+        let reset = reset
+            .map(|at| format!(" until {}", at.format("%a %b %-d, %H:%M UTC")))
+            .unwrap_or_default();
+        bucket.pacing.state = PacingState::Blocked;
+        bucket.pacing.suggested_action = SuggestedAction::SwitchProvider;
+        bucket.pacing.surplus_pct = None;
+        bucket.pacing.burn_multiplier_needed = None;
+        bucket.pacing.recommendation = format!("Weekly quota exhausted{reset}");
+    }
+}
+
 /// Build prioritized tokenmaxx alerts from buckets in actionable states.
 ///
 /// Heuristic estimate buckets ([`QuotaBucket::is_estimate`]) are skipped: a guessed
@@ -195,10 +242,14 @@ pub fn build_alerts(buckets: &[QuotaBucket], now: DateTime<Utc>) -> Vec<Tokenmax
                 .map(format_duration_short)
                 .unwrap_or_else(|| "unknown".to_string());
             let headline = format!(
-                "[{}] {} {} ({:.0}% left, resets in {})",
+                "[{}] {} {}{} ({:.0}% left, resets in {})",
                 b.pacing.state.short_tag(),
                 b.provider,
                 b.window_label,
+                b.group
+                    .as_deref()
+                    .map(|group| format!(" · {group}"))
+                    .unwrap_or_default(),
                 b.remaining_pct,
                 resets_str
             );

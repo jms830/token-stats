@@ -3,7 +3,7 @@
   "block": {
     "id": "tokenmaxx-meter",
     "type": "block",
-    "size": { "px": 54 },
+    "size": { "px": 78 },
     "content": {
       "mod": "tokenmaxx",
       "props": {

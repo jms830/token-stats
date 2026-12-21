@@ -82,7 +82,7 @@ pub fn render_quota_mcp_app_html(snapshot: &QuotaSnapshot) -> String {
   .pill.push_hard {{ color: var(--c-push); border-color: var(--c-push); }}
   .pill.upgrade_tier {{ color: var(--c-upgrade); border-color: var(--c-upgrade); }}
   .pill.on_pace {{ color: var(--c-ok); }}
-  .pill.throttle, .pill.exhausted {{ color: var(--c-warn); border-color: var(--c-warn); }}
+  .pill.throttle, .pill.exhausted, .pill.blocked {{ color: var(--c-warn); border-color: var(--c-warn); }}
   .sub {{ font-size: 11.5px; color: var(--text-dim); margin-top: 2px; }}
   .actions {{ display: flex; gap: 6px; flex-wrap: wrap; }}
   button, a.btn {{
@@ -161,6 +161,7 @@ pub fn render_quota_mcp_app_html(snapshot: &QuotaSnapshot) -> String {
       case "on_pace": return "OK";
       case "throttle": return "THROTTLE";
       case "exhausted": return "EMPTY";
+      case "blocked": return "BLOCKED";
       case "stale": return "STALE";
       default: return "?";
     }}
@@ -172,6 +173,7 @@ pub fn render_quota_mcp_app_html(snapshot: &QuotaSnapshot) -> String {
       case "upgrade_tier": return "var(--c-upgrade)";
       case "on_pace": return "var(--c-ok)";
       case "throttle":
+      case "blocked":
       case "exhausted": return "var(--c-warn)";
       default: return "var(--c-muted)";
     }}
@@ -204,7 +206,7 @@ pub fn render_quota_mcp_app_html(snapshot: &QuotaSnapshot) -> String {
     const list = active.length > 0 ? active : buckets.slice(0, 2);
     if (list.length === 0) return "Inspect quota via ccstat_quota before starting a flagship session.";
     const lines = list.slice(0, 3).map((b) =>
-      `- ${{b.provider}} (${{b.account}}/${{b.window_label}}): ${{Math.round(b.remaining_pct)}}% left, resets in ${{formatCountdown(b.resets_at, b.resets_in_secs)}} — ${{b.pacing?.recommendation || b.pacing?.suggested_action || "push"}}`
+      `- ${{b.provider}} (${{b.account}}/${{b.window_label}}${{b.group ? ` · ${{b.group}}` : ""}}): ${{Math.round(b.remaining_pct)}}% left, resets in ${{formatCountdown(b.resets_at, b.resets_in_secs)}} — ${{b.pacing?.recommendation || b.pacing?.suggested_action || "push"}}`
     );
     return `Tokenmaxx window active — use highest-tier / fast mode on approved tasks before reset:\\n${{lines.join("\\n")}}`;
   }}
@@ -293,14 +295,22 @@ pub fn render_quota_mcp_app_html(snapshot: &QuotaSnapshot) -> String {
           const pct = Math.round(Math.max(0, Math.min(100, Number(b.remaining_pct) || 0)));
           const st = b?.pacing?.state || "unknown";
           const color = stateColor(st);
-          const reset = formatCountdown(b.resets_at, b.resets_in_secs);
+          const weekly = b.window_minutes === 10080 || b.window_label === "7d";
+          const win = weekly ? "Weekly (7d)" : b.window_label;
+          const resetDate = Date.parse(b.resets_at);
+          const reset = weekly && Number.isFinite(resetDate)
+            ? new Intl.DateTimeFormat(undefined, {{
+                weekday: "short", month: "short", day: "numeric",
+                hour: "numeric", minute: "2-digit", timeZoneName: "short",
+              }}).format(resetDate)
+            : formatCountdown(b.resets_at, b.resets_in_secs);
           const prov = !b.account || b.account === "default" || b.account === b.provider ? b.provider : `${{b.provider}}:${{b.account}}`;
           const grp = b.group ? ` · ${{b.group}}` : "";
           const surplus = typeof b.pacing?.surplus_pct === "number" ? ` · +${{Math.round(b.pacing.surplus_pct)}}% surplus` : "";
           return `
             <div class="card">
               <div class="card-top">
-                <div><div class="prov">${{esc(prov)}}${{esc(grp)}}</div><div class="win">${{esc(b.window_label)}}${{b.plan_type ? ` (${{esc(b.plan_type)}})` : ""}}</div></div>
+                <div><div class="prov">${{esc(prov)}}${{esc(grp)}}</div><div class="win">${{esc(win)}}${{b.plan_type ? ` (${{esc(b.plan_type)}})` : ""}}</div></div>
                 <span class="pill ${{esc(st)}}">${{esc(stateTag(st))}}</span>
               </div>
               <div class="bar-track"><div class="bar-fill" style="width:${{pct}}%;background:${{color}}"></div></div>

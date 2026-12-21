@@ -211,8 +211,29 @@ impl McpServer {
             .await
             .map_err(|err| RpcError::internal(format!("Quota collection failed: {err}")))?;
 
-        let structured = serde_json::to_value(&snapshot)
+        let mut weekly: Vec<_> = snapshot
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.is_weekly())
+            .collect();
+        weekly.sort_by_key(|bucket| bucket.remaining_pct != 0.0);
+        let weekly_limits: Vec<_> = weekly
+            .into_iter()
+            .map(|bucket| {
+                json!({
+                    "provider": bucket.provider,
+                    "account": bucket.account,
+                    "group": bucket.group,
+                    "used_pct": bucket.used_pct,
+                    "remaining_pct": bucket.remaining_pct,
+                    "resets_at": bucket.resets_at,
+                    "state": bucket.pacing.state,
+                })
+            })
+            .collect();
+        let mut structured = serde_json::to_value(&snapshot)
             .map_err(|err| RpcError::internal(format!("Serialization error: {err}")))?;
+        structured["weekly_limits"] = json!(weekly_limits);
         Ok(call_tool_ok(structured))
     }
 
@@ -401,7 +422,7 @@ fn handle_tools_list() -> Value {
         "tools": [
             {
                 "name": "ccstat_quota",
-                "description": "Collect normalized subscription quota windows, remaining percentages, reset countdowns, credits, and tokenmaxx pacing recommendations across codex, antigravity, zai, cliproxy, claude, and omp.",
+                "description": "Report subscription quota across Codex, Antigravity, Z.ai, CLIProxyAPI, Claude, and oh-my-pi (omp, opt-in). Read weekly_limits for each account and model pool's weekly usage, remaining quota, and reset time. See buckets for session windows, other limits, credits, and pacing.",
                 "_meta": mcp_ui_tool_meta(),
                 "inputSchema": {
                     "type": "object",
@@ -561,6 +582,97 @@ mod tests {
     }
 
     struct MockUsageProvider;
+
+    struct MockClaudeLimits;
+
+    #[async_trait]
+    impl QuotaProvider for MockClaudeLimits {
+        fn kind(&self) -> QuotaProviderKind {
+            QuotaProviderKind::Claude
+        }
+
+        async fn fetch(&self) -> std::result::Result<Vec<RawQuotaBucket>, ProviderQuotaError> {
+            let now = Utc::now();
+            Ok([
+                ("team", "5h", None, 300, 14.0, Duration::minutes(30)),
+                ("team", "7d", None, 10_080, 100.0, Duration::days(3)),
+                (
+                    "team",
+                    "7d-fable",
+                    Some("fable"),
+                    10_080,
+                    4.0,
+                    Duration::days(3),
+                ),
+                ("other", "5h", None, 300, 14.0, Duration::minutes(30)),
+            ]
+            .into_iter()
+            .map(
+                |(account, key, group, minutes, used_pct, until_reset)| RawQuotaBucket {
+                    id: format!("claude:{account}:{key}"),
+                    provider: "claude".to_string(),
+                    account: account.to_string(),
+                    group: group.map(str::to_string),
+                    window_label: if minutes == 300 { "5h" } else { "7d" }.to_string(),
+                    window_minutes: Some(minutes),
+                    used_pct,
+                    resets_at: Some(now + until_reset),
+                    credits_balance: None,
+                    plan_type: None,
+                    source: "test_claude".to_string(),
+                    observed_at: now,
+                },
+            )
+            .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_quota_reports_weekly_limits_and_blocks_conflicting_session_alerts() {
+        let dir = TempDir::new().unwrap();
+        let cfg = QuotaConfig {
+            cache_path: Some(dir.path().join("quota.json")),
+            ..Default::default()
+        };
+        let engine = QuotaEngine::with_providers(cfg, vec![Box::new(MockClaudeLimits)]);
+        let server = McpServer::with_components(engine, Arc::new(MockUsageProvider));
+        let replies = roundtrip_messages(
+            &server,
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ccstat_quota","arguments":{"no_cache":true}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ccstat_quota"}}"#,
+            ],
+        )
+        .await;
+        assert_eq!(
+            replies[1]["result"]["structuredContent"]["from_cache"],
+            true
+        );
+
+        for reply in replies {
+            let quota = &reply["result"]["structuredContent"];
+            let weekly = quota["weekly_limits"].as_array().unwrap();
+            assert_eq!(weekly.len(), 2);
+            assert_eq!(weekly[0]["account"], "team");
+            assert_eq!(weekly[0]["remaining_pct"].as_f64(), Some(0.0));
+            assert_eq!(weekly[0]["state"], "exhausted");
+            assert!(weekly[0]["resets_at"].is_string());
+            assert_eq!(weekly[1]["group"], "fable");
+            assert_eq!(weekly[1]["remaining_pct"].as_f64(), Some(96.0));
+
+            let buckets = quota["buckets"].as_array().unwrap();
+            let team_session = buckets
+                .iter()
+                .find(|b| b["id"] == "claude:team:5h")
+                .unwrap();
+            assert_eq!(team_session["remaining_pct"].as_f64(), Some(86.0));
+            assert_eq!(team_session["pacing"]["state"], "blocked");
+            let alerts = quota["alerts"].as_array().unwrap();
+            assert!(alerts.iter().any(|a| a["bucket_id"] == "claude:team:7d"));
+            assert!(alerts.iter().any(|a| a["bucket_id"] == "claude:other:5h"));
+            assert!(!alerts.iter().any(|a| a["bucket_id"] == "claude:team:5h"));
+        }
+    }
 
     #[async_trait]
     impl UsageSummaryProvider for MockUsageProvider {
