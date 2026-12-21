@@ -132,26 +132,113 @@ export function formatPctText(value) {
   return pct === null ? "n/a" : `${Math.round(pct)}%`;
 }
 
-/** Short display label for a provider bucket. */
-export function shortProviderLabel(bucket) {
+// OMP accounts are `<upstream>-<credentialId>` (see the omp provider); name them by service.
+const OMP_SERVICE_NAMES = {
+  anthropic: "claude",
+  "openai-codex": "codex",
+  "github-copilot": "copilot",
+  "google-antigravity": "agy",
+};
+
+/**
+ * Upstream service of an OMP account. Contract with the OMP quota provider:
+ * accounts are `{upstream}-{suffix}`, where the upstream may contain dashes
+ * (`github-copilot`, `openai-codex`) but the suffix never does (a numeric id,
+ * an alphanumeric/underscore id, `h` + 8 hex hash, or an ordinal). So the
+ * split at the last dash is exact: `github-copilot-3` -> `github-copilot`,
+ * `anthropic-h1a2b3c4d` -> `anthropic`.
+ */
+export function ompService(account) {
+  const m = /^(.+)-([^-]+)$/.exec(String(account || ""));
+  return m ? m[1] : null;
+}
+
+function nativeProviderBase(prov) {
+  return prov === "antigravity" ? "agy" : prov === "cliproxy" ? "cpa" : prov;
+}
+
+/**
+ * Deterministic natural-order compare that does not depend on `Intl` (QuickJS
+ * ignores `localeCompare`'s `numeric` option). Digit runs compare by numeric
+ * value, then the shorter run first (`1` < `01`); other runs compare with `<`;
+ * the exact strings break any remaining tie.
+ */
+export function naturalCompare(a, b) {
+  const sa = String(a);
+  const sb = String(b);
+  const ra = sa.match(/\d+|\D+/g) || [];
+  const rb = sb.match(/\d+|\D+/g) || [];
+  const n = Math.min(ra.length, rb.length);
+  for (let i = 0; i < n; i++) {
+    const x = ra[i];
+    const y = rb[i];
+    const xNum = /^\d/.test(x);
+    const yNum = /^\d/.test(y);
+    if (xNum && yNum) {
+      // Compare by value without Number(), so long ids keep full precision.
+      const xv = x.replace(/^0+(?=\d)/, "");
+      const yv = y.replace(/^0+(?=\d)/, "");
+      if (xv.length !== yv.length) return xv.length - yv.length;
+      if (xv !== yv) return xv < yv ? -1 : 1;
+      if (x.length !== y.length) return x.length - y.length;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  if (ra.length !== rb.length) return ra.length - rb.length;
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/**
+ * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
+ * so two OMP logins of one service read `claude A` / `claude B` (ordered by account),
+ * and an OMP login reads `omp:claude` when a native `claude` bucket is also present.
+ */
+/** Spreadsheet-style account letters: 0 -> A, 25 -> Z, 26 -> AA, 27 -> AB. */
+export function accountLetters(index) {
+  let n = Math.floor(index) + 1;
+  let out = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+export function shortProviderLabel(bucket, peers = null) {
   const prov = String(bucket?.provider || "quota");
-  const base =
-    prov === "antigravity"
-      ? "agy"
-      : prov === "cliproxy"
-        ? "cpa"
-        : prov;
-  const acct =
-    bucket?.account &&
-    bucket.account !== "default" &&
-    bucket.account !== bucket.provider
-      ? `:${bucket.account}`
-      : "";
+  const service = prov === "omp" ? ompService(bucket?.account) : null;
+  let base;
+  let acct = "";
+  if (service) {
+    const peerList = Array.isArray(peers) ? peers : [];
+    base = OMP_SERVICE_NAMES[service] ?? service;
+    if (peerList.some((p) => p?.provider && p.provider !== "omp" && nativeProviderBase(String(p.provider)) === base)) {
+      base = `omp:${base}`;
+    }
+    const accounts = [
+      ...new Set(
+        peerList
+          .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
+          .map((p) => String(p.account)),
+      ),
+    ].sort(naturalCompare);
+    const idx = accounts.indexOf(String(bucket.account));
+    if (accounts.length > 1 && idx >= 0) acct = ` ${accountLetters(idx)}`;
+  } else {
+    base = nativeProviderBase(prov);
+    acct =
+      bucket?.account && bucket.account !== "default" && bucket.account !== bucket.provider
+        ? `:${bucket.account}`
+        : "";
+  }
   if (isEstimateBucket(bucket)) return `${base}${acct}/est`;
   // Model-scoped Claude windows (e.g. the Fable weekly limit) get their own tag so
   // they don't read as a second copy of the all-models window.
+  const scoped = prov === "claude" || service === "anthropic";
   const scope =
-    prov === "claude" && bucket?.group && bucket.group !== bucket.account
+    scoped && bucket?.group && bucket.group !== bucket.account
       ? `/${String(bucket.group).split(" · ").pop()}`
       : "";
   return `${base}${acct}${scope}`;
@@ -231,21 +318,21 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
   if (pushBuckets.length > 0) {
     const p0 = pushBuckets[0];
     const pReset = formatCountdown(p0.resets_in_secs, p0.resets_at ?? null, nowMs);
-    headline = `PUSH! ${shortProviderLabel(p0)} ${p0.window_label} (${formatPctText(p0.remaining_pct)} · ${pReset})`;
+    headline = `PUSH! ${shortProviderLabel(p0, buckets)} ${p0.window_label} (${formatPctText(p0.remaining_pct)} · ${pReset})`;
     badge = `PUSH! (${pushBuckets.length})`;
     level = "warning";
   } else if (warningBuckets.length > 0) {
     const w0 = warningBuckets[0];
-    headline = `${stateShortTag(w0.pacing.state)} ${shortProviderLabel(w0)} ${w0.window_label} (${formatPctText(w0.remaining_pct)})`;
+    headline = `${stateShortTag(w0.pacing.state)} ${shortProviderLabel(w0, buckets)} ${w0.window_label} (${formatPctText(w0.remaining_pct)})`;
     badge = stateShortTag(w0.pacing.state);
     level = "error";
   } else if (upgradeBuckets.length > 0) {
     const u0 = upgradeBuckets[0];
-    headline = `UPGRADE ${shortProviderLabel(u0)} ${u0.window_label} (${formatPctText(u0.remaining_pct)} · ${formatCountdown(u0.resets_in_secs, u0.resets_at ?? null, nowMs)})`;
+    headline = `UPGRADE ${shortProviderLabel(u0, buckets)} ${u0.window_label} (${formatPctText(u0.remaining_pct)} · ${formatCountdown(u0.resets_in_secs, u0.resets_at ?? null, nowMs)})`;
     badge = "UPGRADE";
     level = "info";
   } else if (top) {
-    headline = `Tokenmaxx OK · ${shortProviderLabel(top)} ${top.window_label} ${topPct} (${topReset})`;
+    headline = `Tokenmaxx OK · ${shortProviderLabel(top, buckets)} ${top.window_label} ${topPct} (${topReset})`;
     badge = "OK";
     level = "success";
   }
@@ -264,16 +351,69 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
   };
 }
 
-/** Format compact provider pills for sidebar display. */
+// Pill priority for one account's representative window: blocking states first.
+function pillStateRank(state) {
+  switch (state) {
+    case "exhausted":
+      return 5;
+    case "throttle":
+      return 4;
+    case "push_hard":
+      return 3;
+    case "upgrade_tier":
+      return 2;
+    case "on_pace":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+const WINDOW_UNIT_MINUTES = { m: 1, h: 60, d: 1440, w: 10080 };
+
+function windowMinutes(bucket) {
+  if (typeof bucket?.window_minutes === "number" && Number.isFinite(bucket.window_minutes)) {
+    return bucket.window_minutes;
+  }
+  const m = /^(\d+)([mhdw])$/.exec(String(bucket?.window_label || ""));
+  return m ? Number(m[1]) * WINDOW_UNIT_MINUTES[m[2]] : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Whether `a` should represent its account's pill over `b`: the more blocking
+ * state (exhausted > throttle > push_hard > upgrade_tier > on_pace), then the
+ * lowest known remaining percent, then the shorter window.
+ */
+function isBetterPillBucket(a, b) {
+  const rankDiff = pillStateRank(a?.pacing?.state) - pillStateRank(b?.pacing?.state);
+  if (rankDiff !== 0) return rankDiff > 0;
+  const ap = a?.remaining_pct ?? Number.POSITIVE_INFINITY;
+  const bp = b?.remaining_pct ?? Number.POSITIVE_INFINITY;
+  if (ap !== bp) return ap < bp;
+  return windowMinutes(a) < windowMinutes(b);
+}
+
+/**
+ * Compact sidebar pills: one per account, so a second window of one account never hides
+ * another account. Accounts keep the order of their first bucket in `parseQuotaSnapshot`
+ * order; each pill shows that account's most binding window (see `isBetterPillBucket`).
+ */
 export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
-  return buckets.slice(0, Math.max(1, maxItems)).map((b) => {
+  const byAccount = new Map();
+  for (const b of buckets) {
+    const key = `${b?.provider}|${b?.account ?? ""}`;
+    const current = byAccount.get(key);
+    if (!current || isBetterPillBucket(b, current)) byAccount.set(key, b);
+  }
+  const perAccount = [...byAccount.values()];
+  return perAccount.slice(0, Math.max(1, maxItems)).map((b) => {
     const state = b?.pacing?.state || "unknown";
     const known = clampPctOrNull(b?.remaining_pct);
     const pct = known === null ? null : Math.round(known);
     return {
       id: b?.id || `${b?.provider}-${b?.window_label}`,
-      label: `${shortProviderLabel(b)} ${b?.window_label || ""}`.trim(),
+      label: `${shortProviderLabel(b, buckets)} ${b?.window_label || ""}`.trim(),
       pct,
       pctText: formatPctText(known),
       resetText: formatCountdown(b?.resets_in_secs, b?.resets_at ?? null, nowMs),
@@ -417,7 +557,7 @@ export function evaluateDesktopAlerts(
 
   const title =
     newAlerts.length === 1
-      ? `Tokenmaxx ${stateShortTag(top.state)}: ${shortProviderLabel(top)} ${top.window_label} (${formatPctText(top.remaining_pct)} left)`
+      ? `Tokenmaxx ${stateShortTag(top.state)}: ${shortProviderLabel(top, snapshot?.buckets)} ${top.window_label} (${formatPctText(top.remaining_pct)} left)`
       : `Tokenmaxx ${stateShortTag(top.state)}: ${newAlerts.length} quota alerts ready`;
 
   const body =
@@ -427,7 +567,7 @@ export function evaluateDesktopAlerts(
           .slice(0, 3)
           .map(
             (a) =>
-              `${stateShortTag(a.state)} ${shortProviderLabel(a)} ${a.window_label} (${formatPctText(a.remaining_pct)})`,
+              `${stateShortTag(a.state)} ${shortProviderLabel(a, snapshot?.buckets)} ${a.window_label} (${formatPctText(a.remaining_pct)})`,
           )
           .join(" · ");
 

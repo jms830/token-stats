@@ -34,6 +34,7 @@ import {
   parseQuotaSnapshot,
   stateColorKey,
   stateShortTag,
+  shortProviderLabel,
 } from "./quota-logic.js";
 
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
@@ -232,7 +233,7 @@ export default class TokenmaxxMod extends View {
   renderSidebarCard(t) {
     const nowMs = Date.now();
     const summary = classifySummary(this.snapshot, nowMs);
-    const pills = formatSidebarPills(this.snapshot, 3, nowMs);
+    const pills = formatSidebarPills(this.snapshot, 8, nowMs);
     const top = summary.topBuckets[0] ?? null;
     const dotColor = this.error
       ? t.blocked
@@ -296,7 +297,9 @@ export default class TokenmaxxMod extends View {
       )
       .child(
         h_flex()
-          .gap(8)
+          .flex_wrap()
+          .gap_x(8)
+          .gap_y(1)
           .items_center()
           .overflow_hidden()
           .when(pills.length > 0, (el) =>
@@ -335,11 +338,12 @@ export default class TokenmaxxMod extends View {
     const fillW = Math.max(0, Math.min(trackW, Math.round((pct / 100) * trackW)));
     const reset = formatCountdown(bucket.resets_in_secs, bucket.resets_at ?? null, nowMs);
     const estimate = isEstimateBucket(bucket);
-    const providerLabel =
-      (!bucket.account || bucket.account === "default" || bucket.account === bucket.provider
-        ? bucket.provider
-        : `${bucket.provider}:${bucket.account}`) + (estimate ? "/est" : "");
-    const groupText = bucket.group && bucket.group !== "local-est" ? ` · ${bucket.group}` : "";
+    const providerLabel = shortProviderLabel(bucket, this.snapshot?.buckets);
+    // Scoped labels (`claude B/fable`, `claude/est`) already name their group.
+    const groupText =
+      bucket.group && bucket.group !== "local-est" && !providerLabel.includes("/")
+        ? ` · ${bucket.group}`
+        : "";
 
     return h_flex()
       .id(`tm-row-${idx}`)
