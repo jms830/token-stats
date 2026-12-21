@@ -136,6 +136,21 @@ impl PricingFetcher {
             return Some(pricing);
         }
 
+        // OMP names keep the serving provider ("[omp] github-copilot/gpt-4o"):
+        // prefer that provider's exact rate, else price the bare model.
+        if let Some(qualified) = model_name.strip_prefix("[omp] ")
+            && let Some((_, bare)) = qualified.split_once('/')
+        {
+            if let Some(pricing) = pricing_map.get(qualified) {
+                debug!(
+                    "Found provider-specific pricing for {} → {}",
+                    model_name, qualified
+                );
+                return Some(pricing);
+            }
+            return Self::find_model_pricing(pricing_map, bare);
+        }
+
         // Strip provider prefixes like "[pi] " that are added by multi-provider aggregation
         let stripped = model_name
             .strip_prefix("[pi] ")
@@ -201,6 +216,20 @@ impl PricingFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_omp_provider_qualified_pricing() {
+        let pricing_map = PricingFetcher::parse_embedded_pricing().unwrap();
+        let price = |name| {
+            PricingFetcher::find_model_pricing(&pricing_map, name)
+                .and_then(|p| p.input_cost_per_token)
+        };
+        // Copilot serves gpt-4o at no per-token cost; bare gpt-4o is paid.
+        assert_eq!(price("[omp] github-copilot/gpt-4o"), Some(0.0));
+        assert!(price("[omp] gpt-4o").unwrap() > 0.0);
+        // A provider without its own catalog entry falls back to the bare model.
+        assert_eq!(price("[omp] some-proxy/gpt-4o"), price("gpt-4o"));
+    }
 
     #[tokio::test]
     async fn test_pricing_fetcher_creation() {

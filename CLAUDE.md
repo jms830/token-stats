@@ -176,6 +176,8 @@ ccstat hermes daily             # Hermes Agent provider (needs --features hermes
 | weekly | yes | no | yes | no | no | no | no |
 | monthly | yes | yes | yes | yes | yes | yes | yes |
 | session | yes | yes | yes | yes | yes | yes | yes |
+| yearly | yes | yes | yes | yes | yes | yes | yes |
+| all-time | yes | yes | yes | yes | yes | yes | yes |
 | blocks | yes | no | no | no | no | no | no |
 | statusline | yes | no | no | no | no | no | no |
 
@@ -185,8 +187,13 @@ ccstat hermes daily             # Hermes Agent provider (needs --features hermes
 - `OPENCODE_DATA_DIR` - Override OpenCode data directory (default: `~/.local/share/opencode`)
 - `AMP_DATA_DIR` - Override Amp data directory (default: `~/.local/share/amp`)
 - `PI_AGENT_DIR` - Override Pi Agent directory (default: `~/.pi/agent`)
-- `OMP_AGENT_DIR` - Override oh-my-pi agent directory (default: `~/.omp/agent`)
+- `OMP_AGENT_DIR` - Override oh-my-pi agent directory (default: `~/.omp/agent`); ccstat reads `$OMP_AGENT_DIR/sessions`. OMP's own relocation settings (`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, named profiles, XDG paths) are not read: `PI_CODING_AGENT_DIR` is also upstream Pi's override, so honoring it here would relabel Pi sessions as OMP. If you relocated OMP, set `OMP_AGENT_DIR` to the same agent directory.
 - `HERMES_HOME` - Override Hermes home directory (default: `~/.hermes`; reads `state.db` and `profiles/*/state.db`). Only with `--features hermes`
+
+### oh-my-pi notes
+- OMP routes one model through several providers, so OMP model names keep the provider (`[omp] github-copilot/gpt-4o`). Calculated costs use the provider-specific price when the catalog has one and fall back to the bare model; positive recorded costs still win in `auto` mode.
+- Auxiliary OMP calls journaled as top-level `model_usage` entries (title generation, compaction, ...) are counted alongside assistant messages.
+- In `ccstat all`, if the Pi and OMP sessions directories resolve to the same directory (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`), OMP is skipped with a warning so usage is not counted twice.
 
 ## Important Notes
 - Current version: 0.6.2
