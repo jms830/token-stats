@@ -34,6 +34,7 @@ import {
   isEstimateBucket,
   parseQuotaSnapshot,
   resolveQuotaTarget,
+  dialogTargetSource,
   stateColorKey,
   stateShortTag,
 } from "./quota-logic.js";
@@ -73,9 +74,10 @@ export default class TokenmaxxMod extends View {
 
     // The palette opens the dialog without layout props; it reads the sidebar's
     // target ({ machine, ccstatBin }) from here, once, when it opens.
+    // The entry is stamped and re-stamped every tick, so a palette dialog
+    // ignores a target left behind by a sidebar that is no longer mounted.
     if (this.isSidebarMode()) {
-      const p = props() ?? {};
-      setShared(TARGET_KEY, { machine: p.machine ?? null, ccstatBin: p.ccstatBin ?? null });
+      this.publishTarget();
     } else {
       this.target();
     }
@@ -83,6 +85,9 @@ export default class TokenmaxxMod extends View {
     this.lastAlertState = loadPersistedAlertState();
 
     cx.timer.every(30_000, (tickCx) => {
+      if (this.isSidebarMode()) {
+        this.publishTarget();
+      }
       if (window()?.visible === false) {
         return;
       }
@@ -120,6 +125,15 @@ export default class TokenmaxxMod extends View {
     return Boolean(p.toastOwner === true || p.view === "sidebar");
   }
 
+  publishTarget() {
+    const p = props() ?? {};
+    setShared(TARGET_KEY, {
+      machine: p.machine ?? null,
+      ccstatBin: p.ccstatBin ?? null,
+      seenAt: Date.now(),
+    });
+  }
+
   // Where ccstat runs: `{ machine, ccstatBin, error }` (see resolveQuotaTarget).
   // A sidebar card follows its own props. A dialog resolves its target once, when
   // it opens, and keeps it: one opened by a card carries that card's machine (even
@@ -130,7 +144,9 @@ export default class TokenmaxxMod extends View {
       return resolveQuotaTarget(p);
     }
     if (!this.dialogTarget) {
-      this.dialogTarget = resolveQuotaTarget("machine" in p ? p : shared(TARGET_KEY));
+      this.dialogTarget = resolveQuotaTarget(
+        dialogTargetSource(p, shared(TARGET_KEY), Date.now()),
+      );
     }
     return this.dialogTarget;
   }

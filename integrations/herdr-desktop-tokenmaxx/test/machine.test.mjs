@@ -9,7 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { resolveQuotaTarget } from "../quota-logic.js";
+import { dialogTargetSource, resolveQuotaTarget, SHARED_TARGET_MAX_AGE_MS } from "../quota-logic.js";
 
 const MOD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -122,7 +122,10 @@ test("a palette dialog takes the sidebar's machine and ccstatBin", async () => {
   const { Mod, host, cleanup } = await loadMod();
   try {
     mount(Mod, host, { view: "sidebar", machine: "linux-box", ccstatBin: "/opt/bin/ccstat" });
-    assert.deepEqual(host.shared["tokenmaxx:target"], { machine: "linux-box", ccstatBin: "/opt/bin/ccstat" });
+    const sharedTarget = host.shared["tokenmaxx:target"];
+    assert.equal(sharedTarget.machine, "linux-box");
+    assert.equal(sharedTarget.ccstatBin, "/opt/bin/ccstat");
+    assert.equal(typeof sharedTarget.seenAt, "number");
 
     const dialog = mount(Mod, host, {});
     await refreshOnce(dialog);
@@ -163,7 +166,7 @@ test("a dialog opened from a local card stays local even if another sidebar set 
     const card = mount(Mod, host, { view: "sidebar" });
     card.openDetails();
     assert.equal(host.shared["tokenmaxx:target"].machine, null);
-    host.shared["tokenmaxx:target"] = { machine: "linux-box", ccstatBin: null };
+    host.shared["tokenmaxx:target"] = { machine: "linux-box", ccstatBin: null, seenAt: Date.now() };
 
     const dialog = mount(Mod, host, host.overlay.props);
     await refreshOnce(dialog);
@@ -215,4 +218,49 @@ test("resolveQuotaTarget accepts names and null, defaults ccstatBin", () => {
   });
   assert.equal(resolveQuotaTarget({ machine: 7 }).machine, null);
   assert.match(resolveQuotaTarget({ machine: 7 }).error, /Invalid "machine" prop \(7\)/);
+});
+
+test("a palette dialog ignores a target left by a sidebar that stopped re-stamping it", async () => {
+  const { Mod, host, cleanup } = await loadMod();
+  try {
+    // e.g. the sidebar's layout was closed, or the value survived an app restart.
+    host.shared["tokenmaxx:target"] = {
+      machine: "linux-box",
+      ccstatBin: "/opt/bin/ccstat",
+      seenAt: Date.now() - SHARED_TARGET_MAX_AGE_MS - 1,
+    };
+    const dialog = mount(Mod, host, {});
+    await refreshOnce(dialog);
+    assert.equal(host.execs.length, 1);
+    assert.equal(host.execs[0].options.on, null);
+    assert.equal(host.execs[0].command, "ccstat");
+  } finally {
+    cleanup();
+  }
+});
+
+test("an overlay with its own ccstatBin and no machine runs that binary locally", async () => {
+  const { Mod, host, cleanup } = await loadMod();
+  try {
+    mount(Mod, host, { view: "sidebar", machine: "linux-box", ccstatBin: "/remote/ccstat" });
+    const overlay = mount(Mod, host, { view: "overlay", ccstatBin: "/local/ccstat" });
+    await refreshOnce(overlay);
+    assert.equal(host.execs.length, 1);
+    assert.equal(host.execs[0].options.on, null);
+    assert.equal(host.execs[0].command, "/local/ccstat");
+  } finally {
+    cleanup();
+  }
+});
+
+test("dialogTargetSource prefers own props, then a fresh shared target, else local", () => {
+  const now = 1_000_000;
+  const fresh = { machine: "m", ccstatBin: null, seenAt: now - 1_000 };
+  assert.deepEqual(dialogTargetSource({ ccstatBin: "/b" }, fresh, now), { ccstatBin: "/b" });
+  assert.deepEqual(dialogTargetSource({ machine: null }, fresh, now), { machine: null });
+  assert.equal(dialogTargetSource({}, fresh, now), fresh);
+  assert.deepEqual(dialogTargetSource({}, { machine: "m", seenAt: now - SHARED_TARGET_MAX_AGE_MS - 1 }, now), {});
+  assert.deepEqual(dialogTargetSource({}, { machine: "m" }, now), {});
+  assert.deepEqual(dialogTargetSource({}, { machine: "m", seenAt: now + 60_000 }, now), {});
+  assert.deepEqual(dialogTargetSource(undefined, undefined, now), {});
 });
