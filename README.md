@@ -294,7 +294,8 @@ The oh-my-pi provider is opt-in (`[quota.omp] enabled = true`). Each oh-my-pi lo
 |---|---|
 | Non-negative integer | The number in decimal (`98`) |
 | String of at most 64 ASCII letters, digits, and `_`, not shaped like another row's suffix | The string unchanged (`work_1`) |
-| Any other string (empty, longer than 64 characters, containing `-`, spaces, non-ASCII, ..., or shaped like a number, `o` + digits, or `h` + 8 hex digits) or other number | `h` + the first 8 lowercase hex digits of the 64-bit FNV-1a hash of the value prefixed with its JSON type (`s:` for a string, `n:` for a number), so `a-b` and `ab` stay distinct and the number `-5` never matches the string `"-5"` |
+| Any other string (empty, longer than 64 characters, containing `-`, spaces, non-ASCII, ..., or shaped like another row's suffix: a number, `o` + digits, or `h`/`n` + 16 hex digits) | `h` + the 16 lowercase hex digits of the 64-bit FNV-1a hash of the string, so `a-b` and `ab` stay distinct |
+| Any other number (negative or fractional) | `n` + the same 16-digit hash of its JSON text, so the number `-5` never matches the string `"-5"` |
 | Missing | `o` + the position of the login among that upstream's logins with limits (`o1`, `o2`, ...), so it never collides with a numeric id. Positions shift if an earlier login of the same upstream gains or loses limits |
 
 The rows never overlap: a string id that looks like a number, an ordinal, or a hash is itself hashed.

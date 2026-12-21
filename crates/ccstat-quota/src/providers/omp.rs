@@ -258,10 +258,12 @@ fn signal_group(pid: Option<u32>) {
     let _ = pid;
 }
 
-/// Kills the child's process group on drop unless disarmed, so a cancelled fetch (its future
-/// dropped mid-run) does not leave wrapper descendants behind. Disarmed once the child has been
-/// reaped or `wait()` failed, after which the group id may be reused. Same exclusive-reaper
-/// requirement as [`kill_tree`].
+/// Kills the child's process group (and the child itself) on drop unless disarmed, so a
+/// cancelled fetch (its future dropped mid-run) does not leave wrapper descendants behind.
+/// Disarmed once the child has been reaped or `wait()` failed, after which the group id may be
+/// reused. Same exclusive-reaper requirement as [`kill_tree`]. The killed child is then reaped
+/// by Tokio's orphan queue, which is best effort: a host that shuts its runtime down right
+/// after cancelling a fetch can be left with a zombie until it exits.
 struct GroupGuard {
     pid: Option<u32>,
     armed: std::sync::atomic::AtomicBool,
@@ -285,6 +287,17 @@ impl Drop for GroupGuard {
     fn drop(&mut self) {
         if *self.armed.get_mut() {
             signal_group(self.pid);
+            // The direct child too, in case it moved itself out of its group. Still unreaped
+            // while armed, so its pid cannot have been reused.
+            #[cfg(unix)]
+            if let Some(pid) = self.pid.and_then(|p| libc::pid_t::try_from(p).ok())
+                && pid > 1
+            {
+                // SAFETY: kill only sends a signal to our own unreaped child.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
         }
     }
 }
@@ -596,7 +609,8 @@ pub fn parse_omp_usage_json(
             // A duration was given but rejected: mark the label so a text label such as `7d`
             // cannot make an implausible window count as weekly downstream. The mark fits
             // inside the display cap.
-            let window_label = if duration_ms.is_some() && window_minutes.is_none() {
+            let rejected = duration_ms.is_some() && window_minutes.is_none();
+            let window_label = if rejected {
                 format!(
                     "{}{REJECTED_MARK}",
                     truncate_chars(&full_label, MAX_TEXT_CHARS - REJECTED_MARK.len())
@@ -610,7 +624,15 @@ pub fn parse_omp_usage_json(
 
             let raw_id = non_empty(limit.id.as_deref())
                 .or_else(|| window_id.clone())
-                .unwrap_or(full_label);
+                // Keep the mark in the identity too, so a rejected `7d` window never shares
+                // its id with a real one.
+                .unwrap_or_else(|| {
+                    if rejected {
+                        format!("{full_label}{REJECTED_MARK}")
+                    } else {
+                        full_label
+                    }
+                });
             // Strip `{provider}:` without building that prefix per limit (the provider name
             // can be most of a 4 MiB payload).
             let short_id = bounded_ident(
@@ -738,13 +760,13 @@ fn sanitize_token(raw: &str) -> String {
 /// - Non-negative integer `credentialId` -> its decimal string (`98` -> `98`).
 /// - String `credentialId` -> kept as-is when it is non-empty, at most 64 characters long,
 ///   consists only of ASCII alphanumerics and `_`, and does not have the shape of another
-///   class (all digits, `o` + digits, or `h` + 8 lowercase hex). Otherwise -> `h` + the first
-///   8 lowercase hex digits of the 64-bit FNV-1a hash of `s:` + the raw string. Hashing
-///   instead of stripping keeps ids such as `a-b` and `ab` distinct, and the reserved shapes
-///   keep the classes disjoint (a string `"98"` or `"o2"` never equals a numeric or ordinal
-///   suffix).
-/// - Any other number (negative or fractional) -> the same hashed form of `n:` + its JSON
-///   text, so it never equals the string with the same characters.
+///   class (all digits, `o` + digits, or `h`/`n` + 16 lowercase hex). Otherwise -> `h` + the
+///   16 lowercase hex digits of the 64-bit FNV-1a hash of the raw string. Hashing instead of
+///   stripping keeps ids such as `a-b` and `ab` distinct, and the reserved shapes keep the
+///   classes disjoint (a string `"98"` or `"o2"` never equals a numeric or ordinal suffix).
+/// - Any other number (negative or fractional) -> `n` + the same 16-digit hash of its JSON
+///   text. The JSON type is in the prefix, outside the digest, so a hashed number can never
+///   equal a hashed string.
 /// - Missing/`null`/other JSON types -> `o` + the 1-based ordinal of the login among that
 ///   upstream's logins that have limits (`o1`, `o2`, ...). The `o` prefix keeps it from
 ///   colliding with a numeric `credentialId`. Ordinals are positional: if an earlier login of
@@ -765,7 +787,7 @@ fn credential_suffix(credential_id: Option<&Value>, ordinal: usize) -> String {
                 || kept.len() > MAX_CREDENTIAL_ID_CHARS
                 || has_reserved_suffix_shape(&kept)
             {
-                hashed_suffix('s', raw)
+                hashed_suffix('h', raw)
             } else {
                 kept
             }
@@ -777,18 +799,18 @@ fn credential_suffix(credential_id: Option<&Value>, ordinal: usize) -> String {
 /// Shapes produced by the numeric, ordinal and hashed suffix classes.
 fn has_reserved_suffix_shape(s: &str) -> bool {
     let all_digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let hash16 =
+        |t: &str| t.len() == 16 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     all_digits(s)
         || s.strip_prefix('o').is_some_and(all_digits)
-        || s.strip_prefix('h').is_some_and(|t| {
-            t.len() == 8 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        || s.strip_prefix('h').is_some_and(hash16)
+        || s.strip_prefix('n').is_some_and(hash16)
 }
 
-/// `h` + 8 hex digits of the FNV-1a hash of `{kind}:{text}`, where `kind` is the JSON type
-/// (`n` number, `s` string), so the number `-5` and the string `"-5"` hash differently.
-fn hashed_suffix(kind: char, text: &str) -> String {
-    let hex = format!("{:016x}", fnv1a64(format!("{kind}:{text}").as_bytes()));
-    format!("h{}", &hex[..8])
+/// `prefix` (`h` for a string, `n` for a number) + the 16 hex digits of the FNV-1a hash of
+/// `text`. The JSON type lives in the prefix, outside the digest.
+fn hashed_suffix(prefix: char, text: &str) -> String {
+    format!("{prefix}{:016x}", fnv1a64(text.as_bytes()))
 }
 
 /// 64-bit FNV-1a: deterministic across runs and platforms (unlike `DefaultHasher`).
@@ -1079,6 +1101,17 @@ mod tests {
         // `QuotaBucket::is_weekly` matches 10 080 minutes or the exact label `7d`.
         assert_eq!(b.window_label, "7d (?)");
 
+        // A real and a rejected `7d` window without ids keep distinct bucket ids.
+        let json = format!(
+            r#"{{"reports":[{{"provider":"anthropic","limits":[
+              {{"window":{{"label":"7d","durationMs":604800000}},"amount":{{"usedFraction":0.1,"unit":"percent"}}}},
+              {{"window":{{"label":"7d","durationMs":{}}},"amount":{{"usedFraction":0.2,"unit":"percent"}}}}]}}]}}"#,
+            MAX_WINDOW_MS + 1
+        );
+        let both = parse_omp_usage_json(&json, now()).unwrap();
+        assert_eq!(both.len(), 2);
+        assert_ne!(both[0].id, both[1].id);
+
         // The rejected mark still fits the label cap.
         let label = "L".repeat(MAX_TEXT_CHARS);
         let json = format!(
@@ -1105,37 +1138,48 @@ mod tests {
         // Over-long word ids are hashed rather than copied into every label.
         let long = "a".repeat(MAX_CREDENTIAL_ID_CHARS + 1);
         let hashed = s(json!(long));
-        assert!(hashed.starts_with('h') && hashed.len() == 9, "{hashed}");
+        assert!(hashed.starts_with('h') && hashed.len() == 17, "{hashed}");
         let max = "a".repeat(MAX_CREDENTIAL_ID_CHARS);
         assert_eq!(s(json!(max.clone())), max);
 
         // Classes are disjoint: strings shaped like a numeric, ordinal or hashed suffix are
         // hashed, so they cannot equal one.
-        for reserved in ["98", "o2", "o7", "h0123abcd"] {
+        for reserved in ["98", "o2", "o7", "h0123456789abcdef", "n0123456789abcdef"] {
             let out = s(json!(reserved));
             assert_ne!(out, reserved);
-            assert!(out.starts_with('h') && out.len() == 9, "{out}");
+            assert!(out.starts_with('h') && out.len() == 17, "{out}");
         }
         assert_ne!(s(json!("98")), s(json!(98)));
         assert_ne!(s(json!("o7")), credential_suffix(None, 7));
         // Near-misses stay verbatim.
-        for kept in ["o", "h", "o2x", "habc", "h0123abcz", "work_1"] {
+        for kept in [
+            "o",
+            "h",
+            "o2x",
+            "habc",
+            "h0123abcd",
+            "h0123456789abcdez",
+            "n1",
+            "work_1",
+        ] {
             assert_eq!(s(json!(kept)), kept);
         }
 
         // Pin the hash: FNV-1a 64 of "a" is af63dc4c8601ec8c; of "" is the offset basis.
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
-        let pinned = |t: &[u8]| format!("h{}", &format!("{:016x}", fnv1a64(t))[..8]);
-        assert_eq!(s(json!("")), pinned(b"s:"));
+        assert_eq!(s(json!("")), "hcbf29ce484222325");
         // The JSON type is part of the hash: the number -5 and the string "-5" differ.
-        assert_eq!(s(json!(-5)), pinned(b"n:-5"));
-        assert_eq!(s(json!("-5")), pinned(b"s:-5"));
-        assert_ne!(s(json!(-5)), s(json!("-5")));
+        // The JSON type is the prefix, outside the digest: the number -5 and the string "-5"
+        // share a digest but never a suffix.
+        assert_eq!(s(json!(-5)), format!("n{:016x}", fnv1a64(b"-5")));
+        assert_eq!(s(json!("-5")), format!("h{:016x}", fnv1a64(b"-5")));
+        // A pair whose 32-bit prefixes collided under the old 8-digit form.
+        assert_ne!(s(json!(-143773)), s(json!("22382")));
 
         // Ids that sanitization would alter are hashed, so `a-b` cannot collide with `ab`
         // or `a_b`, and no suffix ever contains a dash.
         let dashed = s(json!("a-b"));
-        assert!(dashed.starts_with('h') && dashed.len() == 9);
+        assert!(dashed.starts_with('h') && dashed.len() == 17);
         assert_ne!(dashed, s(json!("ab")));
         assert_ne!(dashed, s(json!("a_b")));
         assert_eq!(s(json!("a_b")), "a_b");
@@ -1255,6 +1299,42 @@ mod tests {
         let dir_text = dir.path().to_string_lossy().to_string();
         assert!(!err.message.contains("nope"), "{}", err.message);
         assert!(!err.message.contains(&dir_text), "{}", err.message);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_fetch_kills_wrapper_descendants() {
+        let dir = TempDir::new().unwrap();
+        let ready = dir.path().join("ready");
+        let marker = dir.path().join("survived");
+        let script = write_script(
+            dir.path(),
+            "omp-wrapper",
+            &format!(
+                "(touch '{}'; sleep 3; touch '{}') &\nsleep 30",
+                ready.display(),
+                marker.display()
+            ),
+        );
+        let provider = OmpQuotaProvider::new(OmpQuotaConfig {
+            binary_path: Some(script),
+            // Far past the test: only the drop guard can stop the wrapper here.
+            timeout_secs: 60,
+            ..Default::default()
+        });
+        let task = tokio::spawn(async move { provider.fetch().await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "descendant never started"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "wrapper descendant survived cancellation");
     }
 
     #[cfg(unix)]
