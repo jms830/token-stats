@@ -17,6 +17,7 @@ use chrono::DateTime;
 use futures::stream::Stream;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -111,9 +112,15 @@ fn session_location(sessions_dir: &Path, path: &Path) -> (Option<String>, String
         // Lossy, not filtered: a non-UTF-8 component must keep its position.
         .map(|c| c.as_os_str().to_string_lossy().into_owned());
     let project = parts.next();
-    let session_id = parts
-        .next()
-        .map(|s| s.strip_suffix(".jsonl").map(str::to_string).unwrap_or(s))
+    let second = parts.next();
+    // `.jsonl` names a transcript file, so strip it only when the second
+    // component is the file itself, not a directory that holds nested ones.
+    let is_file = parts.next().is_none();
+    let session_id = second
+        .map(|s| match s.strip_suffix(".jsonl") {
+            Some(stem) if is_file => stem.to_string(),
+            _ => s,
+        })
         .unwrap_or_else(|| "unknown".to_string());
     (project, session_id)
 }
@@ -140,8 +147,9 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(s) => Some(s),
-        serde_json::Value::Number(n) => Some(n.to_string()),
+        // Tagged by JSON type, so a numeric 42 and a string "42" stay distinct.
+        serde_json::Value::String(s) => Some(format!("s:{s}")),
+        serde_json::Value::Number(n) => Some(format!("n:{n}")),
         _ => None,
     })
 }
@@ -181,16 +189,52 @@ struct PiCost {
 // Parsing
 // ---------------------------------------------------------------------------
 
-/// Identity of a copied entry: a fork or relocation copies the whole line, so
-/// id and timestamp plus the model and usage payload must all match. Distinct
-/// entries that merely share an id and timestamp are both counted.
+/// Identity of a copied entry: a fork or relocation copies the whole entry, so
+/// id, timestamp and the full message (content, model and usage, compared with
+/// object keys in sorted order) must all match. Distinct entries that merely
+/// share an id and timestamp are both counted.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct DedupeKey {
     id: String,
     timestamp: String,
-    model: Option<String>,
-    tokens: [u64; 4],
-    cost_bits: Option<u64>,
+    message_hash: u64,
+}
+
+/// Hash a JSON value independently of object key order.
+fn hash_canonical<H: Hasher>(value: &serde_json::Value, h: &mut H) {
+    use serde_json::Value;
+    match value {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            2u8.hash(h);
+            n.to_string().hash(h);
+        }
+        Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(items) => {
+            4u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_canonical(item, h);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                key.hash(h);
+                hash_canonical(&map[key], h);
+            }
+        }
+    }
 }
 
 /// Parse one session file. `seen` holds keys of entries already counted, so an
@@ -219,7 +263,15 @@ async fn parse_session_file(
             continue;
         }
 
-        let entry: PiEntry = match serde_json::from_str(&line) {
+        let Ok(raw) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let message_hash = raw.get("message").map(|m| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash_canonical(m, &mut h);
+            h.finish()
+        });
+        let entry: PiEntry = match serde_json::from_value(raw) {
             Ok(e) => e,
             Err(_) => continue,
         };
@@ -253,21 +305,19 @@ async fn parse_session_file(
 
         let total_cost = usage.cost.as_ref().and_then(|c| c.total);
 
-        let key = match (&entry.id, &entry.timestamp) {
-            (Some(id), Some(ts)) => Some(DedupeKey {
+        let key = match (&entry.id, &entry.timestamp, message_hash) {
+            (Some(id), Some(ts), Some(message_hash)) => Some(DedupeKey {
                 id: id.clone(),
                 timestamp: ts.clone(),
-                model: message.model.clone(),
-                tokens: [
-                    usage.input,
-                    usage.output,
-                    usage.cache_read,
-                    usage.cache_write,
-                ],
-                cost_bits: total_cost.map(f64::to_bits),
+                message_hash,
             }),
             _ => None,
         };
+        // Already counted from an earlier file: skip it now rather than
+        // buffering it until the end of this file.
+        if key.as_ref().is_some_and(|k| seen.contains(k)) {
+            continue;
+        }
 
         // Add [pi] prefix to model name
         let model_name = message
@@ -624,6 +674,71 @@ mod tests {
         let entries = load_all(sessions).await;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].project.as_deref(), Some("aa-original"));
+    }
+
+    #[tokio::test]
+    async fn test_same_usage_different_content_both_count() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let line = |text: &str| {
+            format!(
+                r#"{{"id":"a1","timestamp":"2025-01-01T10:00:00Z","message":{{"role":"assistant","model":"m","content":"{text}","usage":{{"input":10,"output":1}}}}}}"#
+            )
+        };
+        write_lines(&sessions.join("p1").join("s1.jsonl"), &[line("hello")]);
+        write_lines(&sessions.join("p2").join("s2.jsonl"), &[line("goodbye")]);
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_reserialized_copy_with_other_key_order_is_deduped() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("aa").join("s1.jsonl"),
+            &[r#"{"id":"a1","timestamp":"2025-01-01T10:00:00Z","message":{"role":"assistant","model":"m","usage":{"input":10,"output":1}}}"#.to_string()],
+        );
+        write_lines(
+            &sessions.join("bb").join("s1.jsonl"),
+            &[r#"{"timestamp":"2025-01-01T10:00:00Z","message":{"usage":{"output":1,"input":10},"model":"m","role":"assistant"},"id":"a1"}"#.to_string()],
+        );
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].project.as_deref(), Some("aa"));
+    }
+
+    #[tokio::test]
+    async fn test_numeric_and_string_ids_do_not_collide() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let usage = r#""message":{"role":"assistant","model":"m","usage":{"input":10,"output":1}}"#;
+        write_lines(
+            &sessions.join("p1").join("s1.jsonl"),
+            &[format!(
+                r#"{{"id":42,"timestamp":"2025-01-01T10:00:00Z",{usage}}}"#
+            )],
+        );
+        write_lines(
+            &sessions.join("p2").join("s2.jsonl"),
+            &[format!(
+                r#"{{"id":"42","timestamp":"2025-01-01T10:00:00Z",{usage}}}"#
+            )],
+        );
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn test_session_suffix_stripped_only_from_file_component() {
+        let root = Path::new("/sessions");
+        let (_, file) = session_location(root, &root.join("proj").join("sample.jsonl"));
+        assert_eq!(file, "sample");
+        let (_, nested) = session_location(
+            root,
+            &root.join("proj").join("sample.jsonl").join("agent.jsonl"),
+        );
+        assert_eq!(nested, "sample.jsonl");
     }
 
     #[cfg(unix)]
