@@ -88,9 +88,9 @@ ccstat --version
 ccstat quota
 ```
 
-**Optional: Hermes Agent usage.** `ccstat hermes daily` (and `ccstat all`) read [Hermes Agent](https://github.com/NousResearch/hermes-agent) usage from its SQLite databases (`~/.hermes/state.db` plus `~/.hermes/profiles/*/state.db`). This is off by default because it bundles SQLite, which needs a C compiler to build. Enable it with `--features hermes`, for example `cargo install --path . --locked --features hermes`. Without Hermes installed, or without the feature, nothing changes for the other providers.
+**Optional: Hermes Agent usage.** `ccstat hermes daily` (and `ccstat all`) read [Hermes Agent](https://github.com/NousResearch/hermes-agent) usage from its SQLite databases (`state.db` plus `profiles/*/state.db` in Hermes' home: `$HERMES_HOME`, else `~/.hermes` on macOS and Linux and `%LOCALAPPDATA%\hermes` on Windows). The databases are opened read-only; SQLite may still create the `-wal`/`-shm` sidecar files next to a database that Hermes keeps in WAL mode, as any reader does. This is off by default because it bundles SQLite, which needs a C compiler to build. Enable it with `--features hermes`, for example `cargo install --path . --locked --features hermes`. Without Hermes installed, or without the feature, nothing changes for the other providers.
 
-Hermes stores cumulative token counters per session and model, not per call. ccstat therefore places each session's usage on the day the session first used that model. A session that runs across several days counts entirely on its first day. So `--since`/`--until` and daily/weekly reports group usage by when the session started, not by when each call happened. Totals over a period that covers whole sessions are exact.
+Hermes stores cumulative token counters per session, model, billing route and task, not per call. ccstat therefore places each of those rows on the day it was first seen; usage a session's own totals hold beyond its rows (recorded before Hermes kept per-model rows) goes on the day the session started. A row that runs across several days counts entirely on its first day. So `--since`/`--until` and daily reports (and weekly ones, through `ccstat all weekly`; there is no `ccstat hermes weekly`) group usage by when a row was first seen, not by when each call happened. Totals over a period that covers whole sessions are exact. Costs Hermes marks `included` (a subscription) count as zero.
 
 `cargo` installs into `~/.cargo/bin`. Make sure that directory is on your `PATH`, or add a link: `ln -sf ~/.cargo/bin/ccstat ~/.local/bin/ccstat`.
 
@@ -241,7 +241,7 @@ claude = "claudeAgent"
 | Codex sessions | `~/.codex/sessions/` | `~/.codex/sessions/` | `%USERPROFILE%\.codex\sessions\` |
 | Pi sessions | `~/.pi/agent/sessions/` | `~/.pi/agent/sessions/` | `%USERPROFILE%\.pi\agent\sessions\` |
 | oh-my-pi sessions | `~/.omp/agent/sessions/` | `~/.omp/agent/sessions/` | `%USERPROFILE%\.omp\agent\sessions\` |
-| Hermes databases (optional, `hermes` feature) | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `%USERPROFILE%\.hermes\state.db`, `%USERPROFILE%\.hermes\profiles\*\state.db` |
+| Hermes databases (optional, `hermes` feature) | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `%LOCALAPPDATA%\hermes\state.db`, `%LOCALAPPDATA%\hermes\profiles\*\state.db` (or the legacy `%USERPROFILE%\.hermes`) |
 
 ### Environment variables
 
