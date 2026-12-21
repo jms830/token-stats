@@ -321,6 +321,17 @@ function normalizeStateMap(prevState) {
 }
 
 /**
+ * Decide which alert outputs one card delivers. Toasts (and the cooldown state
+ * they consume) belong to the toast owner, or to any card when forced; the
+ * dock badge follows `dockBadge` alone, whoever owns the toasts.
+ */
+export function alertDeliveryPlan({ toastOwner = false, dockBadge = false, force = false } = {}) {
+  const toast = toastOwner === true || force === true;
+  const badge = dockBadge === true;
+  return { evaluate: toast || badge, toast, badge };
+}
+
+/**
  * Resolve where ccstat runs from a `{ machine, ccstatBin }` source (layout
  * props, or the target a sidebar shares for palette dialogs).
  *

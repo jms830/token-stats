@@ -5,6 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  alertDeliveryPlan,
   buildKickoffPrompt,
   classifySummary,
   evaluateDesktopAlerts,
@@ -230,4 +231,27 @@ test("model-scoped Claude windows are tagged so they differ from the all-models 
     shortProviderLabel({ provider: "claude", account: "default", group: "local-est", source: "claude_local_5h_block_estimate" }),
     "claude/est",
   );
+});
+
+test("alertDeliveryPlan keeps the dock badge independent of toast ownership", () => {
+  // Regression: `toastOwner: false` + `dockBadge: true` used to drop the badge.
+  assert.deepEqual(alertDeliveryPlan({ toastOwner: false, dockBadge: true }), {
+    evaluate: true,
+    toast: false,
+    badge: true,
+  });
+  assert.deepEqual(alertDeliveryPlan({ toastOwner: true, dockBadge: false }), {
+    evaluate: true,
+    toast: true,
+    badge: false,
+  });
+  // Forced (Test Alert) still toasts on a non-owner.
+  assert.equal(alertDeliveryPlan({ toastOwner: false, force: true }).toast, true);
+  assert.equal(alertDeliveryPlan({ toastOwner: false, dockBadge: false }).evaluate, false);
+  // Only a literal `true` opts into the badge.
+  assert.equal(alertDeliveryPlan({ toastOwner: false, dockBadge: "yes" }).badge, false);
+
+  const mainSrc = fs.readFileSync(path.join(MOD_ROOT, "main.js"), "utf8");
+  assert.match(mainSrc, /alertDeliveryPlan\(/, "main.js must route alert delivery through alertDeliveryPlan");
+  assert.match(mainSrc, /this\.lastDockBadge = undefined;/, "a new card must write (and so clear) the shared dock badge on its first evaluation");
 });
