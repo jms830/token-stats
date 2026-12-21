@@ -139,22 +139,27 @@ impl OmpQuotaProvider {
 
         // Read both pipes concurrently with byte caps so a noisy or hostile `omp` cannot make
         // us buffer unbounded output; the whole exchange shares one deadline.
+        // Set when `wait()` itself failed (e.g. ECHILD because another reaper collected the
+        // child): the pid may already be reused, so its group must not be signalled.
+        let wait_lost = std::sync::atomic::AtomicBool::new(false);
         let run = async {
             let (out, err) = tokio::try_join!(
                 read_capped(stdout, MAX_STDOUT_BYTES, "stdout"),
                 read_capped(stderr, MAX_STDERR_BYTES, "stderr"),
             )?;
-            let status = child
-                .wait()
-                .await
-                .map_err(|_| CaptureFailure::Fixed("failed to wait for OMP CLI"))?;
+            let status = child.wait().await.map_err(|_| {
+                wait_lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                CaptureFailure::Fixed("failed to wait for OMP CLI")
+            })?;
             Ok::<_, CaptureFailure>((status, out, err.len()))
         };
         let outcome = tokio::time::timeout(timeout, run).await;
         let (status, stdout, stderr_len) = match outcome {
             Ok(Ok(done)) => done,
             Ok(Err(failure)) => {
-                kill_tree(&mut child, child_pid).await;
+                if !wait_lost.load(std::sync::atomic::Ordering::Relaxed) {
+                    kill_tree(&mut child, child_pid).await;
+                }
                 return Err(capture_error(provider, &failure.message()));
             }
             Err(_) => {
@@ -213,8 +218,10 @@ fn missing_binary_error(message: &str) -> ProviderQuotaError {
 
 /// Kill the child and, on Unix, every process in its process group, then reap the child.
 ///
-/// Only called before the child has been waited on, so its pid (which is also the group id,
-/// see `process_group(0)`) cannot have been reused.
+/// Only called before the child has been reaped, so its pid (which is also the group id, see
+/// `process_group(0)`) cannot have been reused. This relies on ccstat being the only reaper of
+/// its children: a host that installs its own `SIGCHLD` reaper could collect the child first,
+/// in which case `wait()` fails and the caller skips this function.
 async fn kill_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pgid) = pid.and_then(|p| libc::pid_t::try_from(p).ok())
@@ -245,7 +252,8 @@ fn find_omp_in_dir(dir: &Path) -> Option<PathBuf> {
         .map(|candidate| absolutize(&candidate))
 }
 
-/// A regular file the current user may execute (Unix); existence as a file elsewhere.
+/// A regular file the current user may execute, checked with effective ids where supported
+/// (Unix); existence as a file elsewhere.
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -259,8 +267,21 @@ fn is_executable_file(path: &Path) -> bool {
         let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
+        // Effective ids, which execution uses, where the platform supports it.
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
         // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
-        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+        let ok = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::X_OK,
+                libc::AT_EACCESS,
+            ) == 0
+        };
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
+        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+        let ok = unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 };
+        ok
     }
     #[cfg(not(unix))]
     {
@@ -451,7 +472,7 @@ pub fn parse_omp_usage_json(
     let mut capped = false;
 
     'reports: for report in parsed.reports {
-        let upstream = truncate_chars(&sanitize_token(&report.provider), MAX_TEXT_CHARS);
+        let upstream = bounded_ident(&sanitize_token(&report.provider));
         if upstream.is_empty() || report.limits.is_empty() {
             continue;
         }
@@ -509,8 +530,8 @@ pub fn parse_omp_usage_json(
             let window_id = window.and_then(|w| non_empty(w.id.as_deref()));
             // Implausible durations (> 366 days, compared in raw milliseconds before rounding
             // down) are treated as an unknown window rather than fed into pacing math.
-            let window_minutes = window
-                .and_then(|w| w.duration_ms)
+            let duration_ms = window.and_then(|w| w.duration_ms);
+            let window_minutes = duration_ms
                 .filter(|ms| *ms <= MAX_WINDOW_MS)
                 .map(|ms| ms / 60_000)
                 .filter(|m| *m >= 1);
@@ -520,6 +541,13 @@ pub fn parse_omp_usage_json(
                 .or_else(|| bounded_text(window_id.as_deref()))
                 .or_else(|| bounded_text(limit.label.as_deref()))
                 .unwrap_or_else(|| "window".to_string());
+            // A duration was given but rejected: mark the label so a text label such as `7d`
+            // cannot make an implausible window count as weekly downstream.
+            let window_label = if duration_ms.is_some() && window_minutes.is_none() {
+                format!("{window_label} (?)")
+            } else {
+                window_label
+            };
             let resets_at = window
                 .and_then(|w| w.resets_at)
                 .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
@@ -527,11 +555,13 @@ pub fn parse_omp_usage_json(
             let raw_id = non_empty(limit.id.as_deref())
                 .or_else(|| window_id.clone())
                 .unwrap_or_else(|| window_label.clone());
-            let short_id = truncate_chars(
+            // Strip `{provider}:` without building that prefix per limit (the provider name
+            // can be most of a 4 MiB payload).
+            let short_id = bounded_ident(
                 raw_id
-                    .strip_prefix(&format!("{}:", report.provider))
+                    .strip_prefix(report.provider.as_str())
+                    .and_then(|rest| rest.strip_prefix(':'))
                     .unwrap_or(&raw_id),
-                MAX_TEXT_CHARS,
             );
 
             // A tier-scoped window whose id names the tier (e.g. `anthropic:7d:fable`) is a
@@ -539,7 +569,7 @@ pub fn parse_omp_usage_json(
             let group = limit.scope.as_ref().and_then(|s| {
                 let tier = non_empty(s.tier.as_deref())?;
                 (s.shared != Some(true) && raw_id.ends_with(&format!(":{tier}")))
-                    .then(|| truncate_chars(&tier, MAX_TEXT_CHARS))
+                    .then(|| bounded_ident(&tier))
             });
 
             let credits_balance = amount
@@ -593,6 +623,17 @@ fn bounded_text(s: Option<&str>) -> Option<String> {
         .map(|s| truncate_chars(s, MAX_TEXT_CHARS))
 }
 
+/// An identity field (upstream, limit id, tier) bounded to [`MAX_TEXT_CHARS`] characters.
+/// Longer values keep a prefix plus `_h` and 8 hex digits of the full value's FNV-1a hash,
+/// so two long values that share a prefix stay distinct. Never adds a `-`.
+fn bounded_ident(s: &str) -> String {
+    if s.chars().count() <= MAX_TEXT_CHARS {
+        return s.to_string();
+    }
+    let hex = format!("{:016x}", fnv1a64(s.as_bytes()));
+    format!("{}_h{}", truncate_chars(s, MAX_TEXT_CHARS - 10), &hex[..8])
+}
+
 /// The first `max` characters of `s`, never splitting a UTF-8 character.
 fn truncate_chars(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
@@ -616,11 +657,13 @@ fn sanitize_token(raw: &str) -> String {
 /// upstream by splitting at the **last** dash.
 ///
 /// - Non-negative integer `credentialId` -> its decimal string (`98` -> `98`).
-/// - String `credentialId` -> kept as-is when it is non-empty, at most 64 characters long, and
-///   consists only of ASCII alphanumerics and `_`. Otherwise (empty, too long, or any character
-///   that would need to be stripped, including `-`, whitespace, or non-ASCII) -> `h` + the
-///   first 8 lowercase hex digits of the 64-bit FNV-1a hash of the raw string's UTF-8 bytes.
-///   Hashing instead of stripping keeps ids such as `a-b` and `ab` distinct.
+/// - String `credentialId` -> kept as-is when it is non-empty, at most 64 characters long,
+///   consists only of ASCII alphanumerics and `_`, and does not have the shape of another
+///   class (all digits, `o` + digits, or `h` + 8 lowercase hex). Otherwise -> `h` + the first
+///   8 lowercase hex digits of the 64-bit FNV-1a hash of the raw string's UTF-8 bytes. Hashing
+///   instead of stripping keeps ids such as `a-b` and `ab` distinct, and the reserved shapes
+///   keep the classes disjoint (a string `"98"` or `"o2"` never equals a numeric or ordinal
+///   suffix).
 /// - Any other number (negative or fractional) -> the same hashed form of its JSON text.
 /// - Missing/`null`/other JSON types -> `o` + the 1-based ordinal of the login among that
 ///   upstream's logins that have limits (`o1`, `o2`, ...). The `o` prefix keeps it from
@@ -637,7 +680,11 @@ fn credential_suffix(credential_id: Option<&Value>, ordinal: usize) -> String {
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
-            if kept.is_empty() || kept != *raw || kept.len() > MAX_CREDENTIAL_ID_CHARS {
+            if kept.is_empty()
+                || kept != *raw
+                || kept.len() > MAX_CREDENTIAL_ID_CHARS
+                || has_reserved_suffix_shape(&kept)
+            {
                 hashed_suffix(raw)
             } else {
                 kept
@@ -645,6 +692,16 @@ fn credential_suffix(credential_id: Option<&Value>, ordinal: usize) -> String {
         }
         _ => format!("o{ordinal}"),
     }
+}
+
+/// Shapes produced by the numeric, ordinal and hashed suffix classes.
+fn has_reserved_suffix_shape(s: &str) -> bool {
+    let all_digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    all_digits(s)
+        || s.strip_prefix('o').is_some_and(all_digits)
+        || s.strip_prefix('h').is_some_and(|t| {
+            t.len() == 8 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 fn hashed_suffix(raw: &str) -> String {
@@ -865,6 +922,26 @@ mod tests {
             );
             assert!(b.id.len() < 4 * MAX_TEXT_CHARS, "{}", b.id.len());
         }
+        // Identity fields that share a long prefix keep distinct ids.
+        let a = "x".repeat(300) + "a";
+        let b = "x".repeat(300) + "b";
+        assert_ne!(bounded_ident(&a), bounded_ident(&b));
+        assert_eq!(bounded_ident(&a).chars().count(), MAX_TEXT_CHARS);
+        assert!(!bounded_ident(&a).contains('-'));
+        assert_eq!(bounded_ident("short"), "short");
+        let json = format!(
+            r#"{{"reports":[{{"provider":"p","limits":[
+              {{"id":"p:{a}","amount":{{"usedFraction":0.1,"unit":"percent"}}}},
+              {{"id":"p:{b}","amount":{{"usedFraction":0.2,"unit":"percent"}}}}]}}]}}"#
+        );
+        let ids: Vec<_> = parse_omp_usage_json(&json, now())
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+
         // Truncation never splits a multi-byte character.
         assert_eq!(truncate_chars("ééé", 2), "éé");
         assert_eq!(truncate_chars("ab", 5), "ab");
@@ -883,6 +960,16 @@ mod tests {
         // Rounds down to the maximum minute count, but the raw duration is over the bound.
         assert_eq!(parse(MAX_WINDOW_MS + 59_999), None);
         assert_eq!(parse(59_999), None);
+
+        // A rejected duration does not let a `7d` text label pass as a weekly window.
+        let json = format!(
+            r#"{{"reports":[{{"provider":"anthropic","limits":[{{"id":"anthropic:7d",
+            "window":{{"id":"7d","durationMs":{}}},"amount":{{"usedFraction":1,"unit":"percent"}}}}]}}]}}"#,
+            MAX_WINDOW_MS + 1
+        );
+        let b = &parse_omp_usage_json(&json, now()).unwrap()[0];
+        assert_eq!(b.window_minutes, None);
+        assert_ne!(b.window_label, "7d");
     }
 
     #[test]
@@ -902,6 +989,20 @@ mod tests {
         assert!(hashed.starts_with('h') && hashed.len() == 9, "{hashed}");
         let max = "a".repeat(MAX_CREDENTIAL_ID_CHARS);
         assert_eq!(s(json!(max.clone())), max);
+
+        // Classes are disjoint: strings shaped like a numeric, ordinal or hashed suffix are
+        // hashed, so they cannot equal one.
+        for reserved in ["98", "o2", "o7", "h0123abcd"] {
+            let out = s(json!(reserved));
+            assert_ne!(out, reserved);
+            assert!(out.starts_with('h') && out.len() == 9, "{out}");
+        }
+        assert_ne!(s(json!("98")), s(json!(98)));
+        assert_ne!(s(json!("o7")), credential_suffix(None, 7));
+        // Near-misses stay verbatim.
+        for kept in ["o", "h", "o2x", "habc", "h0123abcz", "work_1"] {
+            assert_eq!(s(json!(kept)), kept);
+        }
 
         // Pin the hash: FNV-1a 64 of "a" is af63dc4c8601ec8c; of "" is the offset basis.
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
@@ -1036,13 +1137,19 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_wrapper_descendants() {
         let dir = TempDir::new().unwrap();
+        let ready = dir.path().join("ready");
         let marker = dir.path().join("survived");
-        // A wrapper that backgrounds a grandchild which would write the marker after the
-        // timeout, then blocks. Killing only the direct child would leave the grandchild.
+        // A wrapper that backgrounds a grandchild which signals readiness, then would write
+        // the marker after the timeout; the wrapper then blocks until it is killed. Killing
+        // only the direct child would leave the grandchild running.
         let script = write_script(
             dir.path(),
             "omp-wrapper",
-            &format!("(sleep 3; touch '{}') &\nsleep 30", marker.display()),
+            &format!(
+                "(touch '{}'; sleep 4; touch '{}') &\nsleep 30",
+                ready.display(),
+                marker.display()
+            ),
         );
         let started = std::time::Instant::now();
         let err = OmpQuotaProvider::new(OmpQuotaConfig {
@@ -1055,7 +1162,9 @@ mod tests {
         .unwrap_err();
         assert!(err.message.contains("timed out"), "{}", err.message);
         assert!(started.elapsed() < Duration::from_secs(10));
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        // The descendant really started before the timeout, so the check below is meaningful.
+        assert!(ready.exists(), "wrapper descendant never started");
+        tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(!marker.exists(), "wrapper descendant survived the timeout");
     }
 

@@ -293,13 +293,17 @@ The oh-my-pi provider is opt-in (`[quota.omp] enabled = true`). Each oh-my-pi lo
 | `credentialId` | Suffix |
 |---|---|
 | Non-negative integer | The number in decimal (`98`) |
-| String of at most 64 ASCII letters, digits, and `_` | The string unchanged (`work_1`) |
-| Any other string (empty, longer than 64 characters, or containing `-`, spaces, non-ASCII, ...) or other number | `h` + the first 8 lowercase hex digits of the 64-bit FNV-1a hash of the raw value (`a-b` and `ab` stay distinct) |
+| String of at most 64 ASCII letters, digits, and `_`, not shaped like another row's suffix | The string unchanged (`work_1`) |
+| Any other string (empty, longer than 64 characters, containing `-`, spaces, non-ASCII, ..., or shaped like a number, `o` + digits, or `h` + 8 hex digits) or other number | `h` + the first 8 lowercase hex digits of the 64-bit FNV-1a hash of the raw value (`a-b` and `ab` stay distinct) |
 | Missing | `o` + the position of the login among that upstream's logins with limits (`o1`, `o2`, ...), so it never collides with a numeric id. Positions shift if an earlier login of the same upstream gains or loses limits |
 
-When PATH and home-directory discovery look for `omp`, they accept only regular files the current user can execute (Unix). `omp` runs in its own process group, so a timeout or oversized output kills any processes it started too. Errors from `omp` report its exit status and byte counts, never its stderr, payload text, or the configured binary path. One run yields at most 512 quota rows, and text copied from its output (upstream, plan, labels, tiers) is truncated to 128 characters.
+The rows never overlap: a string id that looks like a number, an ordinal, or a hash is itself hashed.
 
-Turning `[quota.omp] enabled` off hides OMP rows from the next `ccstat quota` run, including rows served from the snapshot cache. The snapshot file on disk keeps the old OMP rows until the next unfiltered fresh fetch overwrites it (after the cache TTL), so tools that read that file directly may show them until then; run `ccstat quota --no-cache` to rewrite it immediately.
+When PATH and home-directory discovery look for `omp`, they accept only regular files the current user can execute (Unix, checked with effective ids where supported). Errors from `omp` report its exit status and byte counts, never its stderr, payload text, or the configured binary path. One run yields at most 512 quota rows. Text copied from its output is capped at 128 characters; identifying fields (upstream, limit id, tier) that run longer keep a short hash of the full value, so they stay distinct. A window whose reported duration is implausible (over 366 days) gets no length and a ` (?)` label, so it never counts as weekly.
+
+On Unix, `omp` runs in its own process group, and a timeout or oversized output kills that whole group. A process that moves itself into another group or session (for example with `setsid`) escapes the cleanup. ccstat must be the only process that reaps its children; if it is not, the group is not signalled. On Windows only the direct child is killed, so a `.cmd` wrapper can leave processes running.
+
+Turning `[quota.omp] enabled` off hides OMP rows from the next `ccstat quota` run, including rows served from the snapshot cache. The snapshot file on disk keeps the old OMP rows until the next unfiltered fresh fetch overwrites it (after the cache TTL), so tools that read that file directly may show them until then. Run `ccstat quota --no-cache` to rewrite it immediately. That works only while `cache_ttl_secs` is above 0; with caching disabled, nothing rewrites the file, so delete the old snapshot by hand.
 
 ---
 
