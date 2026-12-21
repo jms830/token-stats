@@ -168,9 +168,10 @@ impl CostCalculator {
             CostMode::Auto => {
                 // Use pre-calculated cost only when it's non-zero.
                 // Some providers (e.g. Pi Agent) always report cost=0 in their
-                // JSONL, which would suppress real calculated costs.
+                // JSONL, which would suppress real calculated costs. Providers
+                // that keep "known $0" apart from "missing" are trusted on 0.
                 if let Some(cost) = pre_calculated
-                    && cost > 0.0
+                    && (cost > 0.0 || (cost == 0.0 && recorded_zero_is_known(model_name)))
                 {
                     return Ok(cost);
                 }
@@ -195,6 +196,14 @@ impl CostCalculator {
             }),
         }
     }
+}
+
+/// Whether a recorded cost of exactly 0 is authoritative for this model's
+/// provider. Hermes reports a missing cost as `None` and uses `Some(0.0)` only
+/// for calls it knows were free (subscription-included routes), so its zero is
+/// kept. Other providers write 0 when they do not track cost at all.
+fn recorded_zero_is_known(model_name: &ModelName) -> bool {
+    model_name.as_str().starts_with("[hermes] ")
 }
 
 #[cfg(test)]
@@ -377,5 +386,47 @@ mod tests {
 
         assert!(result.is_ok());
         assert!((result.unwrap() - 1.23).abs() < f64::EPSILON);
+    }
+
+    async fn cost(model: &str, recorded: Option<f64>, mode: CostMode) -> Result<f64> {
+        let fetcher = Arc::new(PricingFetcher::new(true).await);
+        let calculator = CostCalculator::new(fetcher);
+        let tokens = TokenCounts::new(1_000_000, 100_000, 0, 0);
+        calculator
+            .calculate_with_mode(&tokens, &ModelName::new(model), recorded, mode)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_auto_mode_honors_recorded_zero_for_hermes() {
+        // Hermes records subscription-included calls as a known $0; missing
+        // costs arrive as None. Auto must not reprice the known zero.
+        assert_eq!(
+            cost("[hermes] gpt-4o", Some(0.0), CostMode::Auto)
+                .await
+                .unwrap(),
+            0.0
+        );
+        assert!(cost("[hermes] gpt-4o", None, CostMode::Auto).await.unwrap() > 0.0);
+        assert_eq!(
+            cost("[hermes] gpt-4o", Some(0.0), CostMode::Display)
+                .await
+                .unwrap(),
+            0.0
+        );
+        assert!(
+            cost("[hermes] gpt-4o", Some(0.0), CostMode::Calculate)
+                .await
+                .unwrap()
+                > 0.0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_mode_still_prices_recorded_zero_for_other_providers() {
+        // Pi (and others) write cost=0 when they do not track cost.
+        for model in ["[pi] gpt-4o", "gpt-4o", "[omp] gpt-4o"] {
+            assert!(cost(model, Some(0.0), CostMode::Auto).await.unwrap() > 0.0);
+        }
     }
 }

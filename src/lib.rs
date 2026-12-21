@@ -60,6 +60,8 @@ pub use ccstat_terminal::output;
 pub use ccstat_provider_amp as amp_provider;
 pub use ccstat_provider_claude::data_loader;
 pub use ccstat_provider_codex as codex_provider;
+#[cfg(feature = "hermes")]
+pub use ccstat_provider_hermes as hermes_provider;
 pub use ccstat_provider_opencode as opencode_provider;
 pub use ccstat_provider_pi as pi_provider;
 

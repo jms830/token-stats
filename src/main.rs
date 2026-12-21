@@ -515,6 +515,19 @@ async fn dispatch_provider_report(cli: &Cli, provider: Provider, report: &Report
             dispatch_provider_with_loader::<ccstat_provider_pi::OmpDataLoader>(cli, report, "omp")
                 .await
         }
+        #[cfg(feature = "hermes")]
+        Provider::Hermes => {
+            dispatch_provider_with_loader::<ccstat_provider_hermes::DataLoader>(
+                cli, report, "hermes",
+            )
+            .await
+        }
+        #[cfg(not(feature = "hermes"))]
+        Provider::Hermes => Err(CcstatError::Config(
+            "This ccstat was built without Hermes support. Rebuild it with `--features hermes` \
+             (e.g. `cargo install --path . --locked --features hermes`); that needs a C compiler."
+                .into(),
+        )),
         Provider::All => dispatch_all_report(cli, report).await,
     }
 }
@@ -780,6 +793,13 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
         }
     }
 
+    // Hermes is optional: skip it entirely (no warning, no pricing setup) unless
+    // support is compiled in and a Hermes database exists.
+    #[cfg(feature = "hermes")]
+    if ccstat_provider_hermes::has_data() {
+        load_generic!(ccstat_provider_hermes::DataLoader, "hermes");
+    }
+
     // Sort deterministically for stable output
     all_daily.sort_by_key(|d| *d.date.inner());
     all_sessions.sort_by_key(|s| s.start_time);
@@ -813,6 +833,13 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
                 "{}",
                 formatter.format_sessions(&all_sessions, &totals, &tz_config.tz)
             );
+        }
+        Report::Weekly(args) => {
+            let start_of_week = parse_weekday(&args.start_of_week)?;
+            let weekly_data = Aggregator::aggregate_weekly(&all_daily, start_of_week);
+            let totals = Totals::from_weekly(&weekly_data);
+            let formatter = get_formatter(cli.json, cli.full_model_names);
+            println!("{}", formatter.format_weekly(&weekly_data, &totals));
         }
         Report::Yearly => {
             let monthly_data = Aggregator::aggregate_monthly(&all_daily);

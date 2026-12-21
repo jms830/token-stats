@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Optional Hermes Agent provider (`ccstat hermes ...`, included in `ccstat all`) reading `~/.hermes/state.db` and `~/.hermes/profiles/*/state.db`; behind the non-default `hermes` cargo feature
 - `ccstat all` command — aggregate usage across all providers (Claude, Codex, OpenCode, Amp, Pi) into a single unified report
 - Per-model cost breakdown in monthly output showing each model's tokens and cost sorted by cost descending
 - `Provider::All` and `Command::All` CLI variants for multi-provider orchestration

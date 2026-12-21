@@ -89,6 +89,10 @@ ccstat --version
 ccstat quota
 ```
 
+**Optional: Hermes Agent usage.** `ccstat hermes daily` (and `ccstat all`) read [Hermes Agent](https://github.com/NousResearch/hermes-agent) usage from its SQLite databases (`state.db` plus `profiles/*/state.db` in Hermes' home: `$HERMES_HOME`, else `~/.hermes` on macOS and Linux and `%LOCALAPPDATA%\hermes` on Windows). The databases are opened read-only; SQLite may still create the `-wal`/`-shm` sidecar files next to a database that Hermes keeps in WAL mode, as any reader does. This is off by default because it bundles SQLite, which needs a C compiler to build. Enable it with `--features hermes`, for example `cargo install --path . --locked --features hermes`. Without Hermes installed, or without the feature, nothing changes for the other providers.
+
+Hermes stores cumulative token counters per session, model, billing route and task, not per call. ccstat therefore places each of those rows on the day it was first seen; usage a session's own totals hold beyond its main-loop rows (recorded before Hermes kept per-model rows) goes on the day the session started. Auxiliary calls (title generation, compression, vision, background review) are kept off Hermes' session totals, so their rows add on top. A row that runs across several days counts entirely on its first day. So `--since`/`--until` and daily reports (and weekly ones, through `ccstat all weekly`; there is no `ccstat hermes weekly`) group usage by when a row was first seen, not by when each call happened. Totals over a period that covers whole sessions are exact for the task names ccstat knows run in the main loop (none, `voice_chat`, and the mixture-of-agents tasks); a future main-loop task would be counted twice. In the default `--mode auto`, a recorded cost always counts, even on a call Hermes marks `included` (paid mixture-of-agents advisors), and a row Hermes marks `included` (a subscription) with no recorded cost counts as zero. Session usage beyond the per-model rows keeps any cost Hermes recorded for it; otherwise ccstat prices it by model, since Hermes records no billing status for that usage on its own. `--mode calculate` prices every row from its tokens.
+
 `cargo` installs into `~/.cargo/bin`. Make sure that directory is on your `PATH`, or add a link: `ln -sf ~/.cargo/bin/ccstat ~/.local/bin/ccstat`.
 
 **Windows (PowerShell)**
@@ -243,6 +247,7 @@ claude = "claudeAgent"
 | Codex sessions | `~/.codex/sessions/` | `~/.codex/sessions/` | `%USERPROFILE%\.codex\sessions\` |
 | Pi sessions | `~/.pi/agent/sessions/` | `~/.pi/agent/sessions/` | `%USERPROFILE%\.pi\agent\sessions\` |
 | oh-my-pi sessions | `~/.omp/agent/sessions/` | `~/.omp/agent/sessions/` | `%USERPROFILE%\.omp\agent\sessions\` |
+| Hermes databases (optional, `hermes` feature) | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `%LOCALAPPDATA%\hermes\state.db`, `%LOCALAPPDATA%\hermes\profiles\*\state.db` (or the legacy `%USERPROFILE%\.hermes`) |
 
 ### Environment variables
 
@@ -253,7 +258,7 @@ claude = "claudeAgent"
 | `CCSTAT_OMP_BIN` | Exact path to the `omp` binary for the opt-in oh-my-pi provider (relative paths resolve against the cwd) |
 | `CCSTAT_BIN` | Path to `ccstat` for the Pi, Herdr, and T3 plugins. Without it they look on `PATH`; the Pi plugin also checks `~/.cargo/bin` and `~/.local/bin` |
 | `T3_TOKENMAXX_WEBHOOK_URL` / `T3_TOKENMAXX_WEBHOOK_SECRET` | Target and signing secret for the T3 alert helper |
-| `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR`, `OMP_AGENT_DIR` | Override where provider data is read from (same as upstream, plus `OMP_AGENT_DIR` for oh-my-pi; OMP's `PI_CODING_AGENT_DIR` is not read, so set `OMP_AGENT_DIR` if you relocated OMP) |
+| `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR`, `OMP_AGENT_DIR`, `HERMES_HOME` | Override where provider data is read from (same as upstream, plus `OMP_AGENT_DIR` for oh-my-pi; OMP's `PI_CODING_AGENT_DIR` is not read, so set `OMP_AGENT_DIR` if you relocated OMP; `HERMES_HOME` only matters with the `hermes` feature) |
 | `RUST_LOG` | Log level, e.g. `RUST_LOG=ccstat=debug` |
 
 `ccstat mcp` and `ccstat serve` write logs only to stderr. Credentials are never printed, cached, or included in webhook payloads.

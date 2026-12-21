@@ -1,7 +1,7 @@
 # Claude Code Project Instructions
 
 ## Project Overview
-This is the `ccstat` project - a CLI tool to analyze AI coding tool usage data from local log files. It supports multiple providers: Claude, Codex, OpenCode, Amp, Pi, and oh-my-pi (OMP).
+This is the `ccstat` project - a CLI tool to analyze AI coding tool usage data from local log files. It supports multiple providers: Claude, Codex, OpenCode, Amp, Pi, and oh-my-pi (OMP), plus Hermes Agent when built with `--features hermes`.
 
 ## Build and Test Commands
 
@@ -38,6 +38,7 @@ cargo run -- opencode monthly               # OpenCode monthly usage
 cargo run -- amp session                    # Amp session analysis
 cargo run -- pi daily                       # Pi Agent daily usage
 cargo run -- omp daily                      # oh-my-pi daily usage
+cargo run --features hermes -- hermes daily  # Hermes Agent daily usage (optional feature)
 
 # Global options can be used without a command (defaults to daily)
 cargo run -- --json                         # Daily report in JSON
@@ -92,6 +93,7 @@ This is a Cargo workspace. The root `Cargo.toml` defines workspace members and s
   - `ccstat-provider-opencode/` - OpenCode data loader
   - `ccstat-provider-amp/` - Amp data loader
   - `ccstat-provider-pi/` - Pi Agent data loader (also exports `OmpDataLoader` for oh-my-pi)
+  - `ccstat-provider-hermes/` - Hermes Agent data loader (SQLite; optional `hermes` feature, bundled SQLite)
   - `ccstat-mcp/` - MCP server implementation (stub)
 
 ## Command-Line Options
@@ -153,7 +155,7 @@ Starts an MCP server. Currently a stub that returns "not implemented".
 
 ## Multi-Provider Support
 
-ccstat supports 6 providers. The provider is an optional first subcommand (defaults to `claude`):
+ccstat supports 7 providers (Hermes needs the `hermes` build feature). The provider is an optional first subcommand (defaults to `claude`):
 
 ```bash
 ccstat daily                    # Implicit Claude provider
@@ -163,19 +165,20 @@ ccstat opencode monthly         # OpenCode provider
 ccstat amp session              # Amp provider
 ccstat pi daily                 # Pi Agent provider
 ccstat omp daily                # oh-my-pi provider (same session format as Pi)
+ccstat hermes daily             # Hermes Agent provider (needs --features hermes)
 ```
 
 ### Provider-Report Matrix
-| Report | Claude | Codex | OpenCode | Amp | Pi | OMP |
-|--------|--------|-------|----------|-----|-----|-----|
-| daily | yes | yes | yes | yes | yes | yes |
-| weekly | yes | no | yes | no | no | no |
-| monthly | yes | yes | yes | yes | yes | yes |
-| session | yes | yes | yes | yes | yes | yes |
-| yearly | yes | yes | yes | yes | yes | yes |
-| all-time | yes | yes | yes | yes | yes | yes |
-| blocks | yes | no | no | no | no | no |
-| statusline | yes | no | no | no | no | no |
+| Report | Claude | Codex | OpenCode | Amp | Pi | OMP | Hermes |
+|--------|--------|-------|----------|-----|-----|-----|--------|
+| daily | yes | yes | yes | yes | yes | yes | yes |
+| weekly | yes | no | yes | no | no | no | no |
+| monthly | yes | yes | yes | yes | yes | yes | yes |
+| session | yes | yes | yes | yes | yes | yes | yes |
+| yearly | yes | yes | yes | yes | yes | yes | yes |
+| all-time | yes | yes | yes | yes | yes | yes | yes |
+| blocks | yes | no | no | no | no | no | no |
+| statusline | yes | no | no | no | no | no | no |
 
 ### Provider Environment Variables
 - `CLAUDE_DATA_PATH` - Override Claude data directory
@@ -184,6 +187,7 @@ ccstat omp daily                # oh-my-pi provider (same session format as Pi)
 - `AMP_DATA_DIR` - Override Amp data directory (default: `~/.local/share/amp`)
 - `PI_AGENT_DIR` - Override Pi Agent directory (default: `~/.pi/agent`)
 - `OMP_AGENT_DIR` - Override oh-my-pi agent directory (default: `~/.omp/agent`); ccstat reads `$OMP_AGENT_DIR/sessions`. OMP's own relocation settings (`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, named profiles, XDG paths) are not read: `PI_CODING_AGENT_DIR` is also upstream Pi's override, so honoring it here would relabel Pi sessions as OMP. If you relocated OMP, set `OMP_AGENT_DIR` to the same agent directory.
+- `HERMES_HOME` - Override Hermes home directory (default: `~/.hermes`, or `%LOCALAPPDATA%\hermes` on Windows, plus Hermes' `HERMES_DATA_DIR_SUFFIX`; reads `state.db` and `profiles/*/state.db`). Only with `--features hermes`
 
 ### oh-my-pi notes
 - OMP routes one model through several providers, so OMP model names keep the provider (`[omp] github-copilot/gpt-4o`). Calculated costs use the provider-specific price when the catalog has one and fall back to the bare model; positive recorded costs still win in `auto` mode.

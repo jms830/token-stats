@@ -159,6 +159,7 @@ impl PricingFetcher {
             .or_else(|| model_name.strip_prefix("[codex] "))
             .or_else(|| model_name.strip_prefix("[opencode] "))
             .or_else(|| model_name.strip_prefix("[amp] "))
+            .or_else(|| model_name.strip_prefix("[hermes] "))
             .or_else(|| model_name.strip_prefix("[all] "))
             .unwrap_or(model_name);
 
