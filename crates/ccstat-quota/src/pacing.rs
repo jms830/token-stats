@@ -196,6 +196,7 @@ pub(crate) fn apply_weekly_limits(buckets: &mut [QuotaBucket]) {
             (
                 bucket.provider.clone(),
                 bucket.account.clone(),
+                bucket.account_key.clone(),
                 bucket.group.clone(),
                 bucket.resets_at,
             )
@@ -212,9 +213,16 @@ pub(crate) fn apply_weekly_limits(buckets: &mut [QuotaBucket]) {
                 PacingState::Exhausted | PacingState::Stale
             )
     }) {
-        let Some((_, _, _, reset)) = full_weeks.iter().find(|(provider, account, group, _)| {
-            *provider == bucket.provider && *account == bucket.account && *group == bucket.group
-        }) else {
+        // Same login, or the same account seen through another provider (an OMP 5h row
+        // whose 7d twin came from native Claude, say).
+        let Some((.., reset)) = full_weeks
+            .iter()
+            .find(|(provider, account, key, group, _)| {
+                let same_login = *provider == bucket.provider && *account == bucket.account;
+                let same_account = key.is_some() && *key == bucket.account_key;
+                (same_login || same_account) && *group == bucket.group
+            })
+        else {
             continue;
         };
         let reset = reset
@@ -319,6 +327,10 @@ mod tests {
             plan_type: None,
             source: "test".to_string(),
             fetched_at: now,
+            account_name: None,
+            account_short: None,
+            account_order: None,
+            account_key: None,
             pacing,
         }
     }

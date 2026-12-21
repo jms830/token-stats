@@ -264,6 +264,7 @@ fn scan_codex_sessions(
                 plan_type: plan_type.clone(),
                 source: "local_codex_jsonl".to_string(),
                 observed_at: entry.observed_at,
+                account_key: None,
             });
         }
     }

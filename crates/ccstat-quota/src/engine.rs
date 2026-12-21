@@ -1,5 +1,6 @@
 //! Quota collection orchestrator combining providers, pacing math, and caching.
 
+use crate::account::{ResolvedAccounts, resolve_accounts};
 use crate::alerts::{AlertStore, dispatch_alert_webhook};
 use crate::cache::QuotaCache;
 use crate::config::QuotaConfig;
@@ -86,14 +87,25 @@ impl QuotaEngine {
         now: DateTime<Utc>,
     ) -> Result<QuotaSnapshot> {
         if !no_cache
-            && let Some(mut cached) = self.cache.read_fresh(now, self.config.cache_ttl_secs)
+            && let Some((mut cached, withheld)) = self
+                .cache
+                .read_fresh_with_withheld(now, self.config.cache_ttl_secs)
         {
-            // A snapshot cached while OMP was enabled must not keep showing its rows after the
-            // user turns OMP off.
-            if !self.config.omp.enabled {
-                drop_provider(&mut cached, QuotaProviderKind::Omp);
-            }
-            for bucket in &mut cached.buckets {
+            // The cache holds every reading, withheld ones included, so selecting providers
+            // and applying the current account config come before dedupe: `--provider claude`
+            // still gets the Claude rows an OMP twin replaced in the full view, and an account
+            // un-hidden since the refresh shows up. A snapshot cached while OMP was enabled must
+            // not keep showing its rows after the user turns OMP off.
+            let omp = QuotaProviderKind::Omp.as_str();
+            let wanted = |provider: &str| {
+                (self.config.omp.enabled || provider != omp)
+                    && filter.is_none_or(|kind| kind.as_str() == provider)
+            };
+            let mut buckets = std::mem::take(&mut cached.buckets);
+            buckets.extend(withheld);
+            buckets.retain(|b| wanted(&b.provider));
+            cached.provider_errors.retain(|e| wanted(&e.provider));
+            for bucket in &mut buckets {
                 bucket.pacing = compute_pacing(
                     bucket.used_pct,
                     bucket.window_minutes,
@@ -104,12 +116,12 @@ impl QuotaEngine {
                     &self.config.thresholds,
                 );
             }
-            apply_weekly_limits(&mut cached.buckets);
-            cached.alerts = build_alerts(&cached.buckets, cached.generated_at);
-            return Ok(match filter {
-                Some(kind) => filter_snapshot(cached, kind),
-                None => cached,
-            });
+            let mut buckets = resolve_accounts(buckets, &self.config.accounts, now).buckets;
+            sort_buckets(&mut buckets);
+            apply_weekly_limits(&mut buckets);
+            cached.alerts = build_alerts(&buckets, cached.generated_at);
+            cached.buckets = buckets;
+            return Ok(cached);
         }
 
         let selected: Vec<&dyn QuotaProvider> = self
@@ -157,6 +169,10 @@ impl QuotaEngine {
                     resets_in_secs,
                     credits_balance: raw.credits_balance,
                     plan_type: raw.plan_type,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: raw.account_key,
                     source: raw.source,
                     fetched_at: raw.observed_at,
                     pacing,
@@ -164,17 +180,11 @@ impl QuotaEngine {
             }
         }
 
-        buckets.sort_by(|a, b| {
-            a.provider
-                .cmp(&b.provider)
-                .then_with(|| a.account.cmp(&b.account))
-                .then_with(|| {
-                    a.window_minutes
-                        .unwrap_or(u64::MAX)
-                        .cmp(&b.window_minutes.unwrap_or(u64::MAX))
-                })
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        let ResolvedAccounts {
+            mut buckets,
+            withheld,
+        } = resolve_accounts(buckets, &self.config.accounts, now);
+        sort_buckets(&mut buckets);
 
         apply_weekly_limits(&mut buckets);
         let alerts = build_alerts(&buckets, now);
@@ -191,7 +201,7 @@ impl QuotaEngine {
         // Persist full unfiltered runs to cache so downstream statuslines/bars stay instantaneous.
         if filter.is_none()
             && self.config.cache_ttl_secs > 0
-            && let Err(e) = self.cache.write(&snapshot)
+            && let Err(e) = self.cache.write_with_withheld(&snapshot, &withheld)
         {
             tracing::warn!("Failed to write quota cache: {e}");
         }
@@ -257,19 +267,19 @@ impl QuotaEngine {
     }
 }
 
-fn drop_provider(snapshot: &mut QuotaSnapshot, kind: QuotaProviderKind) {
-    let target = kind.as_str();
-    snapshot.buckets.retain(|b| b.provider != target);
-    snapshot.alerts.retain(|a| a.provider != target);
-    snapshot.provider_errors.retain(|e| e.provider != target);
-}
-
-fn filter_snapshot(mut snapshot: QuotaSnapshot, kind: QuotaProviderKind) -> QuotaSnapshot {
-    let target = kind.as_str();
-    snapshot.buckets.retain(|b| b.provider == target);
-    snapshot.alerts.retain(|a| a.provider == target);
-    snapshot.provider_errors.retain(|e| e.provider == target);
-    snapshot
+/// Stable display order: provider, account, shortest window first, then id.
+fn sort_buckets(buckets: &mut [QuotaBucket]) {
+    buckets.sort_by(|a, b| {
+        a.provider
+            .cmp(&b.provider)
+            .then_with(|| a.account.cmp(&b.account))
+            .then_with(|| {
+                a.window_minutes
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.window_minutes.unwrap_or(u64::MAX))
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 #[cfg(test)]
@@ -306,6 +316,7 @@ mod tests {
                 plan_type: None,
                 source: "mock".to_string(),
                 observed_at: self.resets_at - Duration::hours(1),
+                account_key: None,
             }])
         }
     }
@@ -325,6 +336,217 @@ mod tests {
                 retryable: true,
             })
         }
+    }
+
+    struct KeyedProvider {
+        kind: QuotaProviderKind,
+        account: &'static str,
+        org: &'static str,
+        /// (window label, minutes, used %)
+        windows: Vec<(&'static str, u64, f64)>,
+    }
+
+    impl KeyedProvider {
+        fn new(kind: QuotaProviderKind, account: &'static str, org: &'static str) -> Self {
+            Self {
+                kind,
+                account,
+                org,
+                windows: vec![("5h", 300, 10.0)],
+            }
+        }
+    }
+
+    fn keyed_now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap()
+    }
+
+    #[async_trait::async_trait]
+    impl QuotaProvider for KeyedProvider {
+        fn kind(&self) -> QuotaProviderKind {
+            self.kind
+        }
+
+        async fn fetch(&self) -> std::result::Result<Vec<RawQuotaBucket>, ProviderQuotaError> {
+            Ok(self
+                .windows
+                .iter()
+                .map(|&(label, minutes, used_pct)| RawQuotaBucket {
+                    id: format!("{}:{}:{label}", self.kind.as_str(), self.account),
+                    provider: self.kind.as_str().to_string(),
+                    account: self.account.to_string(),
+                    group: None,
+                    window_label: label.to_string(),
+                    window_minutes: Some(minutes),
+                    used_pct,
+                    resets_at: Some(keyed_now() + Duration::minutes(minutes as i64 / 2)),
+                    credits_balance: None,
+                    plan_type: None,
+                    source: "mock".to_string(),
+                    observed_at: keyed_now(),
+                    account_key: crate::account::account_key_from_org(
+                        "anthropic",
+                        self.org,
+                        Some("me@x.io"),
+                    ),
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_engine_dedupes_hides_and_names_accounts() {
+        let dir = TempDir::new().unwrap();
+        let shared =
+            crate::account::account_key_from_org("anthropic", "org-shared", Some("me@x.io"))
+                .unwrap();
+        let mut accounts = std::collections::BTreeMap::new();
+        accounts.insert(
+            shared.clone(),
+            crate::account::AccountConfig {
+                name: Some("Shared Org".to_string()),
+                short: Some("S".to_string()),
+                order: Some(3),
+                ..Default::default()
+            },
+        );
+        accounts.insert(
+            "omp:anthropic-99".to_string(),
+            crate::account::AccountConfig {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let cfg = QuotaConfig {
+            cache_path: Some(dir.path().join("cache.json")),
+            accounts,
+            ..QuotaConfig::default()
+        };
+        let engine = QuotaEngine::with_providers(
+            cfg,
+            vec![
+                Box::new(KeyedProvider::new(
+                    QuotaProviderKind::Claude,
+                    "default",
+                    "org-shared",
+                )),
+                Box::new(KeyedProvider::new(
+                    QuotaProviderKind::Omp,
+                    "anthropic-98",
+                    "org-shared",
+                )),
+                Box::new(KeyedProvider::new(
+                    QuotaProviderKind::Omp,
+                    "anthropic-99",
+                    "org-other",
+                )),
+            ],
+        );
+        let snap = engine.collect_at(None, true, keyed_now()).await.unwrap();
+        assert_eq!(snap.buckets.len(), 1, "{:?}", snap.buckets);
+        let b = &snap.buckets[0];
+        assert_eq!(b.provider, "omp");
+        assert_eq!(b.account, "anthropic-98");
+        assert_eq!(b.account_name.as_deref(), Some("Shared Org"));
+        assert_eq!(b.account_short.as_deref(), Some("S"));
+        assert_eq!(b.account_order, Some(3));
+        assert_eq!(b.account_key.as_deref(), Some(shared.as_str()));
+    }
+
+    #[tokio::test]
+    async fn test_cached_duplicates_serve_single_provider_and_omp_off_reads() {
+        let dir = TempDir::new().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let providers = || -> Vec<Box<dyn QuotaProvider>> {
+            vec![
+                Box::new(KeyedProvider::new(
+                    QuotaProviderKind::Claude,
+                    "default",
+                    "org-shared",
+                )),
+                Box::new(KeyedProvider::new(
+                    QuotaProviderKind::Omp,
+                    "anthropic-98",
+                    "org-shared",
+                )),
+            ]
+        };
+        let mut cfg = QuotaConfig {
+            cache_path: Some(cache_path.clone()),
+            ..QuotaConfig::default()
+        };
+        cfg.omp.enabled = true;
+        let engine = QuotaEngine::with_providers(cfg.clone(), providers());
+        let now = keyed_now();
+        let full = engine.collect_at(None, true, now).await.unwrap();
+        let ids: Vec<_> = full.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["omp:anthropic-98:5h"]);
+
+        // `--provider claude` from the cache still has the Claude row the OMP twin replaced.
+        let claude = engine
+            .collect_at(Some(QuotaProviderKind::Claude), false, now)
+            .await
+            .unwrap();
+        assert!(claude.from_cache);
+        let ids: Vec<_> = claude.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["claude:default:5h"]);
+
+        // The full view from the cache is deduped the same way as the live one.
+        let cached = engine.collect_at(None, false, now).await.unwrap();
+        let ids: Vec<_> = cached.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["omp:anthropic-98:5h"]);
+
+        // With OMP turned off, the cached Claude reading comes back.
+        let mut omp_off = cfg.clone();
+        omp_off.omp.enabled = false;
+        let engine = QuotaEngine::with_providers(omp_off, providers());
+        let snap = engine.collect_at(None, false, now).await.unwrap();
+        assert!(snap.from_cache);
+        let ids: Vec<_> = snap.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["claude:default:5h"]);
+
+        // An account hidden at refresh time comes back from the cache once un-hidden.
+        let mut hiding = cfg.clone();
+        hiding.accounts.insert(
+            "omp:anthropic-98".to_string(),
+            crate::account::AccountConfig {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let engine = QuotaEngine::with_providers(hiding, providers());
+        let hidden = engine.collect_at(None, true, now).await.unwrap();
+        let ids: Vec<_> = hidden.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["claude:default:5h"]);
+        let engine = QuotaEngine::with_providers(cfg, providers());
+        let omp = engine
+            .collect_at(Some(QuotaProviderKind::Omp), false, now)
+            .await
+            .unwrap();
+        assert!(omp.from_cache);
+        let ids: Vec<_> = omp.buckets.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["omp:anthropic-98:5h"]);
+    }
+
+    #[tokio::test]
+    async fn test_full_week_from_one_provider_blocks_the_other_providers_5h_row() {
+        let dir = TempDir::new().unwrap();
+        let cfg = QuotaConfig {
+            cache_path: Some(dir.path().join("cache.json")),
+            ..QuotaConfig::default()
+        };
+        let mut claude = KeyedProvider::new(QuotaProviderKind::Claude, "default", "org-shared");
+        claude.windows = vec![("7d", 10_080, 100.0)];
+        let omp = KeyedProvider::new(QuotaProviderKind::Omp, "anthropic-98", "org-shared");
+        let engine = QuotaEngine::with_providers(cfg, vec![Box::new(claude), Box::new(omp)]);
+        let snap = engine.collect_at(None, true, keyed_now()).await.unwrap();
+        let five = snap
+            .buckets
+            .iter()
+            .find(|b| b.window_label == "5h")
+            .unwrap();
+        assert_eq!(five.provider, "omp");
+        assert_eq!(five.pacing.state, PacingState::Blocked, "{:?}", five.pacing);
     }
 
     #[tokio::test]

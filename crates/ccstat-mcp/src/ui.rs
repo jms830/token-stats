@@ -453,6 +453,10 @@ mod tests {
                 plan_type: Some("pro".to_string()),
                 source: "mock".to_string(),
                 fetched_at: now,
+                account_name: None,
+                account_short: None,
+                account_order: None,
+                account_key: None,
                 pacing: PacingMetrics {
                     time_elapsed_pct: Some(90.0),
                     time_remaining_pct: Some(10.0),

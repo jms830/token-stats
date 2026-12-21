@@ -778,6 +778,7 @@ fn parse_codex_wham_usage_json(
             plan_type: plan.clone(),
             source: source.to_string(),
             observed_at: now,
+            account_key: None,
         });
     }
 

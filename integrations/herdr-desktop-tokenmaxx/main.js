@@ -35,6 +35,8 @@ import {
   formatSidebarPills,
   isEstimateBucket,
   parseQuotaSnapshot,
+  sortByAccountOrder,
+  snapshotOutlivedReset,
   resolveQuotaTarget,
   dialogTargetSource,
   targetLabel,
@@ -234,7 +236,7 @@ export default class TokenmaxxMod extends View {
             const cachedRaw = await readTextFile(cachePath);
             if (cachedRaw) {
               const candidate = parseQuotaSnapshot(cachedRaw, nowMs);
-              if (candidate.is_fresh) {
+              if (candidate.is_fresh && !snapshotOutlivedReset(candidate, nowMs)) {
                 parsed = candidate;
                 break;
               }
@@ -744,7 +746,7 @@ export default class TokenmaxxMod extends View {
     const p = props() ?? {};
     const nowMs = Date.now();
     const summary = classifySummary(this.snapshot, nowMs);
-    const buckets = this.snapshot?.buckets ?? [];
+    const buckets = sortByAccountOrder(this.snapshot?.buckets ?? []);
     const errors = this.snapshot?.provider_errors ?? [];
     const hasPush = summary.pushBuckets.length > 0 || summary.upgradeBuckets.length > 0;
     const promptText =

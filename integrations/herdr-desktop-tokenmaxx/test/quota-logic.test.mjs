@@ -12,6 +12,7 @@ import {
   formatCountdown,
   formatPctText,
   formatSidebarPills,
+  snapshotOutlivedReset,
   isEstimateBucket,
   naturalCompare,
   ompService,
@@ -270,6 +271,40 @@ test("sidebar pills show every account once, naming OMP logins claude A/B and co
   assert.equal(shortProviderLabel(b("anthropic-98", "5h", 1, "on_pace"), [b("anthropic-98", "5h", 1, "on_pace")]), "claude");
 });
 
+test("account_name/account_short beat the A/B letters; null keeps old labels", () => {
+  const omp = (account) => ({ provider: "omp", account, window_label: "5h" });
+  const peers = [omp("anthropic-98"), omp("anthropic-99")];
+  assert.equal(shortProviderLabel(omp("anthropic-98"), peers), "claude A");
+  assert.equal(shortProviderLabel({ ...omp("anthropic-98"), account_name: null, account_short: null }, peers), "claude A");
+  const named = { ...omp("anthropic-98"), account_name: "Work 1", account_short: "1" };
+  assert.equal(shortProviderLabel(named, peers), "claude Work 1");
+  assert.equal(shortProviderLabel(named, peers, { compact: true }), "claude 1");
+  assert.equal(shortProviderLabel({ ...named, account_short: null }, peers, { compact: true }), "claude Work 1");
+  assert.equal(shortProviderLabel({ ...named, group: "fable" }, peers), "claude Work 1/fable");
+  // Non-OMP providers keep `provider:account`, or use the name when one is set.
+  assert.equal(shortProviderLabel({ provider: "cliproxy", account: "x" }), "cpa:x");
+  assert.equal(shortProviderLabel({ provider: "cliproxy", account: "x", account_name: "Hub" }), "cpa:Hub");
+});
+
+test("account_order sorts pills ahead of unordered accounts, ties keep current order", () => {
+  const mk = (id, order) => ({
+    id,
+    provider: "omp",
+    account: id,
+    window_label: "5h",
+    remaining_pct: 50,
+    account_order: order,
+    pacing: { state: "on_pace" },
+  });
+  const snap = { buckets: [mk("a", null), mk("b", 2), mk("c", 1), mk("d", null), mk("e", 2)] };
+  assert.deepEqual(
+    formatSidebarPills(snap, 5).map((p) => p.id),
+    ["c", "b", "e", "a", "d"],
+  );
+  const unordered = { buckets: [mk("x", null), mk("y", null)] };
+  assert.deepEqual(formatSidebarPills(unordered, 5).map((p) => p.id), ["x", "y"]);
+});
+
 function pillBucket(provider, account, window_label, remaining_pct, state, extra = {}) {
   return {
     id: `${provider}:${account}:${window_label}${extra.group ? `:${extra.group}` : ""}`,
@@ -399,4 +434,38 @@ test("alertDeliveryPlan keeps the dock badge independent of toast ownership", ()
   const mainSrc = fs.readFileSync(path.join(MOD_ROOT, "main.js"), "utf8");
   assert.match(mainSrc, /alertDeliveryPlan\(/, "main.js must route alert delivery through alertDeliveryPlan");
   assert.match(mainSrc, /this\.lastDockBadge = undefined;/, "a new card must write (and so clear) the shared dock badge on its first evaluation");
+});
+
+test("one account seen through native Claude and OMP gets one pill", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const bucket = (provider, account, window_label, remaining_pct, state) => ({
+    id: `${provider}:${account}:${window_label}`,
+    provider,
+    account,
+    account_key: "org:aaaaaaaaaaaa",
+    window_label,
+    remaining_pct,
+    pacing: { state },
+  });
+  const pills = formatSidebarPills(
+    {
+      buckets: [
+        bucket("omp", "anthropic-98", "5h", 60, "on_pace"),
+        bucket("claude", "default", "7d", 0, "exhausted"),
+      ],
+    },
+    8,
+    nowMs,
+  );
+  assert.equal(pills.length, 1);
+  assert.equal(pills[0].id, "claude:default:7d");
+});
+
+test("a cached snapshot whose window already reset is re-read", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const snap = (resets_at) => ({ buckets: [{ id: "omp:anthropic-98:5h", resets_at }] });
+  assert.equal(snapshotOutlivedReset(snap("2026-12-11T07:59:00Z"), nowMs), true);
+  assert.equal(snapshotOutlivedReset(snap("2026-12-11T09:00:00Z"), nowMs), false);
+  assert.equal(snapshotOutlivedReset(snap(null), nowMs), false);
+  assert.equal(snapshotOutlivedReset(null, nowMs), false);
 });

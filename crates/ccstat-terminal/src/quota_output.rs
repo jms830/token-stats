@@ -264,14 +264,26 @@ fn format_statusline_provider(bucket: &QuotaBucket) -> String {
     if bucket.provider == "claude" && bucket.group.as_deref() == Some("local-est") {
         return "claude/est".to_string();
     }
+    // The configured badge, else the configured name, else the account label.
+    let configured = bucket
+        .account_short
+        .as_deref()
+        .or(bucket.account_name.as_deref());
     if bucket.provider == "cliproxy" && !bucket.account.trim().is_empty() {
-        return format!("cpa:{}", bucket.account);
+        return format!("cpa:{}", configured.unwrap_or(&bucket.account));
     }
-    format_provider_cell(bucket)
+    provider_cell(bucket, configured)
 }
 
+/// Table cell: the configured account name when there is one, else the account label.
 fn format_provider_cell(bucket: &QuotaBucket) -> String {
-    let base = if bucket.account.is_empty()
+    provider_cell(bucket, bucket.account_name.as_deref())
+}
+
+fn provider_cell(bucket: &QuotaBucket, configured: Option<&str>) -> String {
+    let base = if let Some(label) = configured {
+        format!("{}:{label}", bucket.provider)
+    } else if bucket.account.is_empty()
         || bucket.account == bucket.provider
         || bucket.account == "default"
     {
@@ -357,6 +369,10 @@ mod tests {
                     plan_type: Some("pro".to_string()),
                     source: "local_codex_jsonl".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: Some(94.0),
                         time_remaining_pct: Some(6.0),
@@ -384,6 +400,10 @@ mod tests {
                     plan_type: None,
                     source: "zai_api".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: Some(40.0),
                         time_remaining_pct: Some(60.0),
@@ -517,6 +537,10 @@ mod tests {
                     plan_type: None,
                     source: "antigravity_agy_cli".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: Some(80.0),
                         time_remaining_pct: Some(20.0),
@@ -542,6 +566,10 @@ mod tests {
                     plan_type: None,
                     source: "antigravity_agy_cli".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: None,
                         time_remaining_pct: None,
@@ -596,6 +624,10 @@ mod tests {
                     plan_type: Some("pro".to_string()),
                     source: "zai_coding_plan_api".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: Some(80.0),
                         time_remaining_pct: Some(20.0),
@@ -621,6 +653,10 @@ mod tests {
                     plan_type: Some("pro".to_string()),
                     source: "zai_coding_plan_api".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: Some(14.0),
                         time_remaining_pct: Some(86.0),
@@ -646,6 +682,10 @@ mod tests {
                     plan_type: Some("pro".to_string()),
                     source: "zai_coding_plan_api".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: Some(33.0),
                         time_remaining_pct: Some(67.0),
@@ -701,6 +741,10 @@ mod tests {
                     plan_type: None,
                     source: "cliproxy_management_v0".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: Some(80.0),
                         time_remaining_pct: Some(20.0),
@@ -726,6 +770,10 @@ mod tests {
                     plan_type: Some("est".to_string()),
                     source: "claude_local_5h_block_estimate".to_string(),
                     fetched_at: now,
+                    account_name: None,
+                    account_short: None,
+                    account_order: None,
+                    account_key: None,
                     pacing: PacingMetrics {
                         time_elapsed_pct: Some(40.0),
                         time_remaining_pct: Some(60.0),
@@ -753,6 +801,28 @@ mod tests {
         let json_str = format_quota_json(&snap);
         let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();
         assert_eq!(decoded, snap);
+    }
+
+    #[test]
+    fn test_configured_account_name_and_badge_labels() {
+        let snap = sample_snapshot();
+        let mut b = snap.buckets[0].clone();
+        b.provider = "omp".to_string();
+        b.account = "anthropic-98".to_string();
+        b.group = None;
+        assert_eq!(format_provider_cell(&b), "omp:anthropic-98");
+        b.account_name = Some("Work".to_string());
+        assert_eq!(format_provider_cell(&b), "omp:Work");
+        assert_eq!(format_statusline_provider(&b), "omp:Work");
+        b.account_short = Some("W".to_string());
+        assert_eq!(format_provider_cell(&b), "omp:Work");
+        assert_eq!(format_statusline_provider(&b), "omp:W");
+        b.provider = "cliproxy".to_string();
+        b.account = "acct-1".to_string();
+        assert_eq!(format_statusline_provider(&b), "cpa:W");
+        b.account_short = None;
+        b.account_name = None;
+        assert_eq!(format_statusline_provider(&b), "cpa:acct-1");
     }
 
     #[test]

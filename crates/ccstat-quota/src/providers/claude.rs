@@ -20,6 +20,8 @@ const CLAUDE_LOCAL_BLOCK_SOURCE: &str = "claude_local_5h_block_estimate";
 const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
 const CLAUDE_USER_AGENT: &str = "claude-code/2.1.0";
 const CLAUDE_OAUTH_LAST_GOOD_SOURCE: &str = "claude_oauth_api_last_good";
+/// Upstream service name in account keys; matches OMP's `anthropic` reports.
+const CLAUDE_SERVICE: &str = "anthropic";
 /// macOS Keychain service name Claude Code stores its login under.
 pub const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
@@ -96,6 +98,50 @@ impl ClaudeQuotaProvider {
         (self.env_lookup)(name)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
+    }
+
+    /// `account_key` of the Claude Code login, from `oauthAccount.organizationUuid` and
+    /// `emailAddress` in `~/.claude.json` (what `omp usage` reports as `orgId` and `email`
+    /// for its `anthropic` logins).
+    ///
+    /// Only trusted when the token came from Claude Code's own login store; an
+    /// env/config-supplied token may belong to a different org, so those get no key.
+    fn claude_code_account_key(&self) -> Option<String> {
+        let overridden = self.config.credentials_path.is_some()
+            || self.config.oauth_token.is_some()
+            || self.config.oauth_token_env.is_some()
+            || self
+                .lookup_non_empty_env("CLAUDE_CODE_OAUTH_TOKEN")
+                .is_some();
+        if overridden {
+            return None;
+        }
+        let path = self.home_dir.as_ref()?.join(".claude.json");
+        let contents = std::fs::read_to_string(path).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&contents).ok()?;
+        let account = value.get("oauthAccount")?;
+        let org = account.get("organizationUuid")?.as_str()?;
+        let email = account.get("emailAddress").and_then(|v| v.as_str());
+        crate::account::account_key_from_org(CLAUDE_SERVICE, org, email)
+    }
+
+    /// Stamp `key` on live OAuth buckets.
+    fn apply_account_key(buckets: &mut [RawQuotaBucket], key: Option<&str>) {
+        for b in buckets {
+            b.account_key = key.map(str::to_string);
+        }
+    }
+
+    /// The last good reading, only when it was read under the same identity as now.
+    ///
+    /// Each entry carries the key it was read under. A different key, or a key on one side
+    /// only (a login whose owner can't be verified now, or a reading saved before keys
+    /// existed), means it may be another account's quota, so it is not reused.
+    fn last_good_for(&self, now: DateTime<Utc>, current: Option<&str>) -> Vec<RawQuotaBucket> {
+        self.read_last_good(now)
+            .into_iter()
+            .filter(|b| b.account_key.as_deref() == current)
+            .collect()
     }
 
     fn should_attempt_oauth(&self) -> bool {
@@ -349,6 +395,9 @@ impl QuotaProvider for ClaudeQuotaProvider {
 
         let explicit = self.should_attempt_oauth();
         if explicit || self.config.auto_oauth {
+            // The login's identity, read before the token is picked and checked again after
+            // the fetch; a login switch in between leaves the reading unkeyed.
+            let key_before = self.claude_code_account_key();
             // Token discovery may shell out to `security` on macOS; keep it off the runtime.
             let this = self.clone();
             let resolved = tokio::task::spawn_blocking(move || this.resolve_oauth_token(now))
@@ -363,7 +412,11 @@ impl QuotaProvider for ClaudeQuotaProvider {
 
             match resolved {
                 Ok(Some(token)) => match self.fetch_oauth_direct(now, &token).await {
-                    Ok(buckets) if !buckets.is_empty() => {
+                    Ok(mut buckets) if !buckets.is_empty() => {
+                        let account_key = key_before
+                            .clone()
+                            .filter(|key| self.claude_code_account_key().as_ref() == Some(key));
+                        Self::apply_account_key(&mut buckets, account_key.as_deref());
                         self.write_last_good(&buckets);
                         outcome.buckets = buckets;
                         return outcome;
@@ -385,8 +438,10 @@ impl QuotaProvider for ClaudeQuotaProvider {
                 Err(err) => outcome.errors.push(err),
             }
 
-            if !outcome.errors.is_empty() {
-                let last_good = self.read_last_good(now);
+            // A login that changed while the request was in flight must not inherit the old
+            // login's saved reading.
+            if !outcome.errors.is_empty() && self.claude_code_account_key() == key_before {
+                let last_good = self.last_good_for(now, key_before.as_deref());
                 if !last_good.is_empty() {
                     outcome.buckets = last_good;
                     return outcome;
@@ -889,6 +944,7 @@ pub fn parse_claude_oauth_usage_json(
             plan_type: plan.clone(),
             source: source.to_string(),
             observed_at: now,
+            account_key: None,
         });
     }
 
@@ -1082,6 +1138,7 @@ pub fn scan_local_claude_5h_block(
         plan_type: Some("est".to_string()),
         source: CLAUDE_LOCAL_BLOCK_SOURCE.to_string(),
         observed_at: now,
+        account_key: None,
     }]
 }
 
@@ -1091,6 +1148,94 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn claude_code_account_key_hashes_org_uuid_and_skips_overridden_tokens() {
+        let home = TempDir::new().unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            r#"{"oauthAccount":{"organizationUuid":"org-fake-uuid-1","emailAddress":"Fake@Example.com"}}"#,
+        )
+        .unwrap();
+        let provider = ClaudeQuotaProvider::with_env_and_clock(
+            ClaudeQuotaConfig::default(),
+            |_| None,
+            Utc::now,
+        )
+        .with_home_dir(Some(home.path().to_path_buf()));
+        assert_eq!(
+            provider.claude_code_account_key(),
+            crate::account::account_key_from_org(
+                "anthropic",
+                "org-fake-uuid-1",
+                Some("fake@example.com")
+            )
+        );
+
+        let with_env_token = ClaudeQuotaProvider::with_env_and_clock(
+            ClaudeQuotaConfig::default(),
+            |k| (k == "CLAUDE_CODE_OAUTH_TOKEN").then(|| "tok".to_string()),
+            Utc::now,
+        )
+        .with_home_dir(Some(home.path().to_path_buf()));
+        assert_eq!(with_env_token.claude_code_account_key(), None);
+
+        let no_file = provider
+            .clone()
+            .with_home_dir(Some(home.path().join("none")));
+        assert_eq!(no_file.claude_code_account_key(), None);
+    }
+
+    #[test]
+    fn last_good_reading_of_another_account_is_not_reused() {
+        let dir = TempDir::new().unwrap();
+        let now = Utc::now();
+        let provider = ClaudeQuotaProvider::with_env_and_clock(
+            ClaudeQuotaConfig::default(),
+            |_| None,
+            Utc::now,
+        )
+        .with_last_good_path(Some(dir.path().join("last-good.json")));
+        let reading = |key: Option<&str>| RawQuotaBucket {
+            id: "claude:default:5h".to_string(),
+            provider: "claude".to_string(),
+            account: "default".to_string(),
+            group: None,
+            window_label: "5h".to_string(),
+            window_minutes: Some(300),
+            used_pct: 40.0,
+            resets_at: Some(now + chrono::Duration::hours(2)),
+            credits_balance: None,
+            plan_type: None,
+            account_key: key.map(str::to_string),
+            source: CLAUDE_OAUTH_SOURCE.to_string(),
+            observed_at: now,
+        };
+
+        provider.write_last_good(&[reading(Some("org:aaaaaaaaaaaa"))]);
+        assert_eq!(
+            provider.last_good_for(now, Some("org:aaaaaaaaaaaa")).len(),
+            1
+        );
+        // Account B is logged in now: A's reading must not stand in for B's.
+        assert!(
+            provider
+                .last_good_for(now, Some("org:bbbbbbbbbbbb"))
+                .is_empty()
+        );
+        // A login whose owner can't be verified now (an explicit token) gets nothing.
+        assert!(provider.last_good_for(now, None).is_empty());
+
+        // A reading saved before keys existed can't prove its owner either.
+        provider.write_last_good(&[reading(None)]);
+        assert!(
+            provider
+                .last_good_for(now, Some("org:bbbbbbbbbbbb"))
+                .is_empty()
+        );
+        // Unkeyed reading, unkeyed login (an explicit token both times): reused as before.
+        assert_eq!(provider.last_good_for(now, None).len(), 1);
+    }
 
     async fn spawn_mock_http_server(
         status_line: &'static str,

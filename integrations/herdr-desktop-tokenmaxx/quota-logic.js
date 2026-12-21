@@ -193,10 +193,28 @@ export function naturalCompare(a, b) {
 }
 
 /**
- * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
- * so two OMP logins of one service read `claude A` / `claude B` (ordered by account),
- * and an OMP login reads `omp:claude` when a native `claude` bucket is also present.
+ * Configured/upstream account name (`account_name`), or the compact badge (`account_short`)
+ * when `compact` and one is set. `null` when ccstat reported neither.
  */
+export function accountLabel(bucket, { compact = false } = {}) {
+  const clean = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  const name = clean(bucket?.account_name);
+  return compact ? (clean(bucket?.account_short) ?? name) : name;
+}
+
+/** Stable sort by `account_order` (lower first, unset last); ties keep the current order. */
+export function sortByAccountOrder(buckets) {
+  const order = (b) => (Number.isFinite(b?.account_order) ? b.account_order : Number.POSITIVE_INFINITY);
+  return buckets
+    .map((b, i) => [b, i])
+    .sort(([a, ai], [b, bi]) => {
+      const oa = order(a);
+      const ob = order(b);
+      return oa === ob ? ai - bi : oa < ob ? -1 : 1;
+    })
+    .map(([b]) => b);
+}
+
 /** Spreadsheet-style account letters: 0 -> A, 25 -> Z, 26 -> AA, 27 -> AB. */
 export function accountLetters(index) {
   let n = Math.floor(index) + 1;
@@ -209,9 +227,16 @@ export function accountLetters(index) {
   return out;
 }
 
-export function shortProviderLabel(bucket, peers = null) {
+/**
+ * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
+ * so two unnamed OMP logins of one service read `claude A` / `claude B` (ordered by
+ * account), and an OMP login reads `omp:claude` when a native `claude` bucket is also
+ * present. A ccstat `account_name` (or `account_short` when `compact`) wins over the letter.
+ */
+export function shortProviderLabel(bucket, peers = null, { compact = false } = {}) {
   const prov = String(bucket?.provider || "quota");
   const service = prov === "omp" ? ompService(bucket?.account) : null;
+  const named = accountLabel(bucket, { compact });
   let base;
   let acct = "";
   if (service) {
@@ -220,19 +245,24 @@ export function shortProviderLabel(bucket, peers = null) {
     if (peerList.some((p) => p?.provider && p.provider !== "omp" && nativeProviderBase(String(p.provider)) === base)) {
       base = `omp:${base}`;
     }
-    const accounts = [
-      ...new Set(
-        peerList
-          .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
-          .map((p) => String(p.account)),
-      ),
-    ].sort(naturalCompare);
-    const idx = accounts.indexOf(String(bucket.account));
-    if (accounts.length > 1 && idx >= 0) acct = ` ${accountLetters(idx)}`;
+    if (named) {
+      acct = ` ${named}`;
+    } else {
+      const accounts = [
+        ...new Set(
+          peerList
+            .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
+            .map((p) => String(p.account)),
+        ),
+      ].sort(naturalCompare);
+      const idx = accounts.indexOf(String(bucket.account));
+      if (accounts.length > 1 && idx >= 0) acct = ` ${accountLetters(idx)}`;
+    }
   } else {
     base = nativeProviderBase(prov);
-    acct =
-      bucket?.account && bucket.account !== "default" && bucket.account !== bucket.provider
+    acct = named
+      ? `:${named}`
+      : bucket?.account && bucket.account !== "default" && bucket.account !== bucket.provider
         ? `:${bucket.account}`
         : "";
   }
@@ -397,26 +427,42 @@ function isBetterPillBucket(a, b) {
 }
 
 /**
+ * Whether a cached snapshot shows a window whose reset has already passed. ccstat may hold a
+ * newer reading of that window (an OMP row that reset while its native twin is current), so
+ * a fresh-but-outlived cache should be re-read through `ccstat quota` instead.
+ */
+export function snapshotOutlivedReset(snapshot, nowMs = Date.now()) {
+  const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
+  return buckets.some((b) => {
+    const resetMs = b?.resets_at ? Date.parse(b.resets_at) : Number.NaN;
+    return Number.isFinite(resetMs) && resetMs <= nowMs;
+  });
+}
+
+/**
  * Compact sidebar pills: one per account, so a second window of one account never hides
- * another account. Accounts keep the order of their first bucket in `parseQuotaSnapshot`
- * order; each pill shows that account's most binding window (see `isBetterPillBucket`).
+ * another account. Accounts are ordered by `account_order` (unset last); ties keep the
+ * order of their first bucket in `parseQuotaSnapshot` order. Each pill shows that
+ * account's most binding window (see `isBetterPillBucket`).
  */
 export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
   const byAccount = new Map();
   for (const b of buckets) {
-    const key = `${b?.provider}|${b?.account ?? ""}`;
+    // One account seen through two providers (native Claude and an OMP login) shares
+    // ccstat's `account_key`, so it gets one pill.
+    const key = b?.account_key ? `key|${b.account_key}` : `${b?.provider}|${b?.account ?? ""}`;
     const current = byAccount.get(key);
     if (!current || isBetterPillBucket(b, current)) byAccount.set(key, b);
   }
   const perAccount = [...byAccount.values()];
-  return perAccount.slice(0, Math.max(1, maxItems)).map((b) => {
+  return sortByAccountOrder(perAccount).slice(0, Math.max(1, maxItems)).map((b) => {
     const state = b?.pacing?.state || "unknown";
     const known = clampPctOrNull(b?.remaining_pct);
     const pct = known === null ? null : Math.round(known);
     return {
       id: b?.id || `${b?.provider}-${b?.window_label}`,
-      label: `${shortProviderLabel(b, buckets)} ${b?.window_label || ""}`.trim(),
+      label: `${shortProviderLabel(b, buckets, { compact: true })} ${b?.window_label || ""}`.trim(),
       pct,
       pctText: formatPctText(known),
       resetText: formatCountdown(b?.resets_in_secs, b?.resets_at ?? null, nowMs),

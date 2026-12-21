@@ -17,6 +17,9 @@ pub struct RawQuotaBucket {
     pub resets_at: Option<DateTime<Utc>>,
     pub credits_balance: Option<f64>,
     pub plan_type: Option<String>,
+    /// Stable non-secret account identity (see [`crate::account`]).
+    #[serde(default)]
+    pub account_key: Option<String>,
     pub source: String,
     pub observed_at: DateTime<Utc>,
 }

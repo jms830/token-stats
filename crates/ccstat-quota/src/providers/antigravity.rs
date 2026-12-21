@@ -309,6 +309,7 @@ pub fn parse_agy_usage_json(
                 plan_type: None,
                 source: AGY_SOURCE.to_string(),
                 observed_at: now,
+                account_key: None,
             });
         }
     }
