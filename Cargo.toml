@@ -8,6 +8,7 @@ members = [
     "crates/ccstat-provider-opencode",
     "crates/ccstat-provider-amp",
     "crates/ccstat-provider-pi",
+    "crates/ccstat-provider-hermes",
     "crates/ccstat-quota",
     "crates/ccstat-mcp",
 ]
@@ -30,6 +31,7 @@ ccstat-provider-codex = { version = "0.6.2", path = "crates/ccstat-provider-code
 ccstat-provider-opencode = { version = "0.6.2", path = "crates/ccstat-provider-opencode" }
 ccstat-provider-amp = { version = "0.6.2", path = "crates/ccstat-provider-amp" }
 ccstat-provider-pi = { version = "0.6.2", path = "crates/ccstat-provider-pi" }
+ccstat-provider-hermes = { version = "0.6.2", path = "crates/ccstat-provider-hermes" }
 ccstat-quota = { version = "0.6.2", path = "crates/ccstat-quota" }
 ccstat-mcp = { version = "0.6.2", path = "crates/ccstat-mcp" }
 
@@ -80,6 +82,7 @@ notify = "8.1"
 once_cell = "1.19"
 walkdir = "2.5"
 uuid = { version = "1.10", features = ["v4", "serde"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 # Dev/Test
 tempfile = "3.13"
@@ -110,6 +113,7 @@ ccstat-provider-codex = { workspace = true }
 ccstat-provider-opencode = { workspace = true }
 ccstat-provider-amp = { workspace = true }
 ccstat-provider-pi = { workspace = true }
+ccstat-provider-hermes = { workspace = true, optional = true }
 ccstat-quota = { workspace = true }
 ccstat-mcp = { workspace = true }
 
@@ -159,6 +163,11 @@ notify = { workspace = true }
 once_cell = { workspace = true }
 walkdir = { workspace = true }
 uuid = { workspace = true }
+
+[features]
+# Hermes Agent usage (`ccstat hermes ...`). Off by default: it reads Hermes'
+# SQLite databases through a bundled SQLite, which needs a C compiler to build.
+hermes = ["dep:ccstat-provider-hermes"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

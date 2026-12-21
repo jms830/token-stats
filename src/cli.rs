@@ -100,6 +100,8 @@ pub enum Provider {
     Opencode,
     Amp,
     Pi,
+    Omp,
+    Hermes,
     /// All providers combined
     All,
 }
@@ -112,6 +114,8 @@ impl std::fmt::Display for Provider {
             Provider::Opencode => write!(f, "opencode"),
             Provider::Amp => write!(f, "amp"),
             Provider::Pi => write!(f, "pi"),
+            Provider::Omp => write!(f, "omp"),
+            Provider::Hermes => write!(f, "hermes"),
             Provider::All => write!(f, "all"),
         }
     }
@@ -346,6 +350,16 @@ pub enum Command {
         #[command(subcommand)]
         report: Report,
     },
+    /// oh-my-pi usage data
+    Omp {
+        #[command(subcommand)]
+        report: Report,
+    },
+    /// Hermes Agent usage data (requires the `hermes` build feature)
+    Hermes {
+        #[command(subcommand)]
+        report: Report,
+    },
     /// All providers combined
     All {
         #[command(subcommand)]
@@ -400,6 +414,8 @@ pub fn resolve_provider_report(cmd: &Command) -> Option<(Provider, Report)> {
         Command::Opencode { report } => Some((Provider::Opencode, report)),
         Command::Amp { report } => Some((Provider::Amp, report)),
         Command::Pi { report } => Some((Provider::Pi, report)),
+        Command::Omp { report } => Some((Provider::Omp, report)),
+        Command::Hermes { report } => Some((Provider::Hermes, report)),
         Command::All { report } => Some((Provider::All, report)),
 
         // Report shortcuts → Claude
@@ -719,6 +735,18 @@ mod tests {
             )
             .is_err()
         );
+
+        // Hermes does not support weekly, but does support daily
+        assert!(
+            validate_provider_report(
+                Provider::Hermes,
+                &Report::Weekly(WeeklyArgs {
+                    start_of_week: "sunday".into()
+                })
+            )
+            .is_err()
+        );
+        assert!(validate_provider_report(Provider::Hermes, &Report::Monthly).is_ok());
     }
 
     #[test]

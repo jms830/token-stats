@@ -1,7 +1,13 @@
 //! Pi data loader
 //!
 //! Discovers and parses Pi session JSONL files from
-//! `~/.pi/agent/sessions/{project}/{session_id}.jsonl`.
+//! `~/.pi/agent/sessions/{project}/{session_id}.jsonl`, plus transcripts that
+//! agents write below a session, such as subagent runs in
+//! `{project}/{session_id}/.../*.jsonl`. Nested usage is attributed to the
+//! top-level session.
+//!
+//! oh-my-pi (a Pi fork) writes the same format under `~/.omp/agent/sessions`;
+//! [`OmpDataLoader`] reuses the same parsing with an `[omp]` model prefix.
 
 use async_trait::async_trait;
 use ccstat_core::error::{CcstatError, Result};
@@ -10,10 +16,33 @@ use ccstat_core::types::{ISOTimestamp, ModelName, SessionId, TokenCounts, UsageE
 use chrono::DateTime;
 use futures::stream::Stream;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{debug, warn};
+
+/// Sessions directory: `$env_var/sessions`, else `~/{home_subdir}/agent/sessions`.
+fn sessions_dir_for(env_var: &str, home_subdir: &str, label: &str) -> Result<PathBuf> {
+    let base = if let Ok(agent_dir) = std::env::var(env_var) {
+        PathBuf::from(agent_dir)
+    } else {
+        dirs::home_dir()
+            .ok_or_else(|| CcstatError::Config("Cannot determine home directory".into()))?
+            .join(home_subdir)
+            .join("agent")
+    };
+
+    let sessions_dir = base.join("sessions");
+    if !sessions_dir.exists() {
+        debug!(
+            "{} sessions directory not found: {}",
+            label,
+            sessions_dir.display()
+        );
+    }
+    Ok(sessions_dir)
+}
 
 /// Data loader for Pi usage data.
 pub struct DataLoader {
@@ -23,36 +52,48 @@ pub struct DataLoader {
 #[async_trait]
 impl ProviderDataLoader for DataLoader {
     async fn new() -> Result<Self> {
-        let base = if let Ok(agent_dir) = std::env::var("PI_AGENT_DIR") {
-            PathBuf::from(agent_dir)
-        } else {
-            dirs::home_dir()
-                .ok_or_else(|| CcstatError::Config("Cannot determine home directory".into()))?
-                .join(".pi")
-                .join("agent")
-        };
-
-        let sessions_dir = base.join("sessions");
-        if !sessions_dir.exists() {
-            debug!(
-                "Pi sessions directory not found: {}",
-                sessions_dir.display()
-            );
-        }
-
-        Ok(DataLoader { sessions_dir })
+        Ok(DataLoader {
+            sessions_dir: sessions_dir_for("PI_AGENT_DIR", ".pi", "Pi")?,
+        })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
-        Box::pin(async_stream::try_stream! {
-            if !self.sessions_dir.exists() {
+        load_sessions(&self.sessions_dir, "pi")
+    }
+}
+
+/// Data loader for oh-my-pi usage data (`~/.omp/agent`, override `OMP_AGENT_DIR`).
+pub struct OmpDataLoader {
+    sessions_dir: PathBuf,
+}
+
+#[async_trait]
+impl ProviderDataLoader for OmpDataLoader {
+    async fn new() -> Result<Self> {
+        Ok(OmpDataLoader {
+            sessions_dir: sessions_dir_for("OMP_AGENT_DIR", ".omp", "oh-my-pi")?,
+        })
+    }
+
+    fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
+        load_sessions(&self.sessions_dir, "omp")
+    }
+}
+
+/// Stream every usage entry under `sessions_dir`, tagging models `[tool] name`.
+fn load_sessions<'a>(
+    sessions_dir: &'a Path,
+    tool: &'a str,
+) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + 'a>> {
+    Box::pin(async_stream::try_stream! {
+            if !sessions_dir.exists() {
                 return;
             }
 
             let mut jsonl_files = Vec::new();
-            for entry in walkdir::WalkDir::new(&self.sessions_dir)
+            for entry in walkdir::WalkDir::new(sessions_dir)
                 .min_depth(2)
-                .max_depth(2)
+                .sort_by_file_name()
                 .into_iter()
                 .filter_map(|e| e.ok())
             {
@@ -62,24 +103,16 @@ impl ProviderDataLoader for DataLoader {
                 }
             }
 
-            debug!("Found {} Pi session files", jsonl_files.len());
+            debug!("Found {} {} session files", jsonl_files.len(), tool);
 
+            // A forked or relocated session copies earlier entries into another file.
+            let mut seen = HashSet::new();
             for path in jsonl_files {
-                // Extract project from parent directory name
-                let project = path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_string());
+                let (project, session_id) = session_location(sessions_dir, &path);
 
-                // Extract session ID from filename
-                let session_id = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-
-                let entries = parse_session_file(&path, &session_id, project.as_deref()).await;
+                let entries =
+                    parse_session_file(&path, &session_id, project.as_deref(), tool, &mut seen)
+                        .await;
                 match entries {
                     Ok(parsed) => {
                         for entry in parsed {
@@ -87,12 +120,27 @@ impl ProviderDataLoader for DataLoader {
                         }
                     }
                     Err(e) => {
-                        warn!("Failed to parse Pi session {}: {}", session_id, e);
+                        warn!("Failed to parse {} session {}: {}", tool, path.display(), e);
                     }
                 }
             }
-        })
-    }
+    })
+}
+
+/// Project and session for a file under `sessions_dir`: the first two path
+/// components, so a nested agent transcript counts toward its parent session.
+fn session_location(sessions_dir: &Path, path: &Path) -> (Option<String>, String) {
+    let mut parts = path
+        .strip_prefix(sessions_dir)
+        .unwrap_or(path)
+        .components()
+        .filter_map(|c| c.as_os_str().to_str());
+    let project = parts.next().map(str::to_string);
+    let session_id = parts
+        .next()
+        .map(|s| s.strip_suffix(".jsonl").unwrap_or(s).to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    (project, session_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -101,6 +149,9 @@ impl ProviderDataLoader for DataLoader {
 
 #[derive(Deserialize)]
 struct PiEntry {
+    /// Entry id, unique within a session; copies keep it along with the timestamp.
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
     #[serde(default)]
@@ -142,10 +193,14 @@ struct PiCost {
 // Parsing
 // ---------------------------------------------------------------------------
 
+/// Parse one session file. `seen` holds `(entry id, timestamp)` pairs already
+/// counted, so an entry copied into several files is counted once.
 async fn parse_session_file(
     path: &PathBuf,
     session_id: &str,
     project: Option<&str>,
+    tool: &str,
+    seen: &mut HashSet<(String, String)>,
 ) -> Result<Vec<UsageEntry>> {
     let file = tokio::fs::File::open(path).await.map_err(|e| {
         CcstatError::Io(std::io::Error::new(
@@ -195,12 +250,18 @@ async fn parse_session_file(
             continue;
         };
 
-        // Add [pi] prefix to model name
+        if let (Some(id), Some(ts)) = (&entry.id, &entry.timestamp)
+            && !seen.insert((id.clone(), ts.clone()))
+        {
+            continue;
+        }
+
+        // Add [tool] prefix to model name
         let model_name = message
             .model
             .as_deref()
-            .map(|m| format!("[pi] {}", m))
-            .unwrap_or_else(|| "[pi] unknown".to_string());
+            .map(|m| format!("[{tool}] {m}"))
+            .unwrap_or_else(|| format!("[{tool}] unknown"));
 
         let total_cost = usage.cost.as_ref().and_then(|c| c.total);
 
@@ -274,9 +335,15 @@ mod tests {
         )
         .unwrap();
 
-        let entries = parse_session_file(&session_file, "sess1", Some("my-project"))
-            .await
-            .unwrap();
+        let entries = parse_session_file(
+            &session_file,
+            "sess1",
+            Some("my-project"),
+            "pi",
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].model.as_str(), "[pi] claude-opus-4");
         assert_eq!(entries[0].tokens.input_tokens, 500);
@@ -329,9 +396,15 @@ mod tests {
         )
         .unwrap();
 
-        let entries = parse_session_file(&session_file, "sess2", Some("proj"))
-            .await
-            .unwrap();
+        let entries = parse_session_file(
+            &session_file,
+            "sess2",
+            Some("proj"),
+            "pi",
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].tokens.input_tokens, 200);
     }
@@ -361,9 +434,15 @@ mod tests {
         )
         .unwrap();
 
-        let entries = parse_session_file(&session_file, "sess3", Some("proj"))
-            .await
-            .unwrap();
+        let entries = parse_session_file(
+            &session_file,
+            "sess3",
+            Some("proj"),
+            "pi",
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(entries[0].model.as_str(), "[pi] claude-sonnet-4");
     }
 
@@ -374,5 +453,117 @@ mod tests {
         };
         let entries: Vec<_> = futures::StreamExt::collect::<Vec<_>>(loader.load_entries()).await;
         assert!(entries.is_empty());
+    }
+
+    /// One assistant entry with an id, as Pi and its forks write them.
+    fn entry_with_id(id: &str, ts: &str, input: u64) -> String {
+        format!(
+            r#"{{"type":"message","id":"{id}","timestamp":"{ts}","message":{{"role":"assistant","model":"m","usage":{{"input":{input},"output":1}}}}}}"#
+        )
+    }
+
+    fn write_lines(path: &Path, lines: &[String]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, lines.join("\n")).unwrap();
+    }
+
+    async fn load_all(sessions_dir: PathBuf) -> Vec<UsageEntry> {
+        let loader = DataLoader { sessions_dir };
+        collect_ok(loader.load_entries()).await
+    }
+
+    async fn collect_ok(
+        stream: Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>>,
+    ) -> Vec<UsageEntry> {
+        futures::StreamExt::collect::<Vec<_>>(stream)
+            .await
+            .into_iter()
+            .map(|e| e.unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_omp_loader_uses_omp_prefix() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("proj").join("s1.jsonl"),
+            &[entry_with_id("a1", "2025-01-01T10:00:00Z", 100)],
+        );
+        let loader = OmpDataLoader {
+            sessions_dir: sessions.clone(),
+        };
+        let entries = collect_ok(loader.load_entries()).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].model.as_str(), "[omp] m");
+        assert_eq!(entries[0].tokens.input_tokens, 100);
+
+        // Same directory through the Pi loader keeps the Pi prefix.
+        let pi_entries = load_all(sessions).await;
+        assert_eq!(pi_entries[0].model.as_str(), "[pi] m");
+    }
+
+    #[tokio::test]
+    async fn test_omp_missing_dir_is_empty() {
+        let loader = OmpDataLoader {
+            sessions_dir: PathBuf::from("/tmp/nonexistent-omp-dir"),
+        };
+        assert!(collect_ok(loader.load_entries()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_nested_agent_sessions_count_toward_parent() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let parent = sessions.join("proj").join("2025-01-01_s1.jsonl");
+        write_lines(&parent, &[entry_with_id("a1", "2025-01-01T10:00:00Z", 100)]);
+        // A subagent transcript one level down, and a deeper run directory.
+        write_lines(
+            &sessions
+                .join("proj")
+                .join("2025-01-01_s1")
+                .join("Explore.jsonl"),
+            &[entry_with_id("b1", "2025-01-01T10:01:00Z", 20)],
+        );
+        write_lines(
+            &sessions
+                .join("proj")
+                .join("2025-01-01_s1")
+                .join("run-uuid")
+                .join("run-0")
+                .join("session.jsonl"),
+            &[entry_with_id("c1", "2025-01-01T10:02:00Z", 3)],
+        );
+
+        let entries = load_all(sessions).await;
+        let input: u64 = entries.iter().map(|e| e.tokens.input_tokens).sum();
+        assert_eq!(input, 123);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.session_id.as_str() == "2025-01-01_s1")
+        );
+        assert!(entries.iter().all(|e| e.project.as_deref() == Some("proj")));
+    }
+
+    #[tokio::test]
+    async fn test_entry_copied_into_another_file_counts_once() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let original = entry_with_id("a1", "2025-01-01T10:00:00Z", 100);
+        write_lines(
+            &sessions.join("proj").join("s1.jsonl"),
+            std::slice::from_ref(&original),
+        );
+        // A fork keeps the copied entry and adds its own; ids are only unique per session.
+        write_lines(
+            &sessions.join("proj").join("s2.jsonl"),
+            &[original, entry_with_id("a1", "2025-01-02T09:00:00Z", 7)],
+        );
+
+        let entries = load_all(sessions).await;
+        let input: u64 = entries.iter().map(|e| e.tokens.input_tokens).sum();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(input, 107);
     }
 }
