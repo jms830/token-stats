@@ -70,7 +70,17 @@ pub fn compute_pacing(
         };
     }
 
-    let (Some(win_mins), Some(reset)) = (window_minutes.filter(|&m| m > 0), resets_at) else {
+    // Checked conversions: a provider-reported window too large for chrono (or one that would
+    // start before the representable date range) is treated as an unknown window, never a panic.
+    let timing = window_minutes
+        .filter(|&m| m > 0)
+        .zip(resets_at)
+        .and_then(|(mins, reset)| {
+            let duration = i64::try_from(mins).ok().and_then(Duration::try_minutes)?;
+            let start = reset.checked_sub_signed(duration)?;
+            Some((duration, reset, start))
+        });
+    let Some((win_duration, reset, window_start)) = timing else {
         return if remaining_pct <= thresholds.exhausted_remaining_pct {
             PacingMetrics {
                 time_elapsed_pct: None,
@@ -98,9 +108,7 @@ pub fn compute_pacing(
         };
     };
 
-    let win_duration = Duration::minutes(win_mins as i64);
     let total_secs = win_duration.num_seconds().max(1) as f64;
-    let window_start = reset - win_duration;
     let elapsed_secs = (now - window_start).num_seconds() as f64;
     let time_elapsed_pct = (elapsed_secs / total_secs * 100.0).clamp(0.0, 100.0);
     let time_remaining_pct = (100.0 - time_elapsed_pct).clamp(0.0, 100.0);
@@ -416,6 +424,19 @@ mod tests {
         // 8. Unknown (missing reset_at)
         let unknown = compute_pacing(0.0, Some(300), None, now, "antigravity", "5h", &t);
         assert_eq!(unknown.state, PacingState::Unknown);
+    }
+
+    #[test]
+    fn test_compute_pacing_oversized_window_is_unknown_not_panic() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let t = PacingThresholds::default();
+        let reset = Some(now + Duration::minutes(60));
+        // Beyond TimeDelta's range, beyond i64, and in range but before chrono's minimum date.
+        for mins in [u64::MAX, i64::MAX as u64, 400_000 * 366 * 1440] {
+            let m = compute_pacing(50.0, Some(mins), reset, now, "omp", "x", &t);
+            assert_eq!(m.state, PacingState::Unknown, "window_minutes={mins}");
+            assert!(m.time_elapsed_pct.is_none());
+        }
     }
 
     #[test]

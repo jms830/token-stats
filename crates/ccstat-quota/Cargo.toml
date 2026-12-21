@@ -11,7 +11,7 @@ description = "Live quota collection, tokenmaxx pacing engine, and snapshot cach
 ccstat-core = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 toml = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
@@ -21,6 +21,9 @@ dirs = { workspace = true }
 walkdir = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
