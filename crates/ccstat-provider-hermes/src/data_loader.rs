@@ -21,10 +21,10 @@
 //! A positive recorded cost always counts: the actual cost, else the estimate
 //! (an `included` call can still carry paid mixture-of-agents advisor spend).
 //! Without one, a per-model row Hermes marks `included` (a subscription) is a
-//! known zero. A session's `cost_status` is only its latest call's, so the
-//! residual is a known zero only when the session's stored billing route,
-//! which is the route of its earliest usage, is `subscription_included`;
-//! otherwise its cost is left for ccstat to price.
+//! known zero. Neither the session's `cost_status` (its latest call's) nor its
+//! billing route (filled by whichever call first set one) describes the usage
+//! left over beyond its per-model rows, so the residual keeps a positive
+//! recorded cost and otherwise leaves the cost for ccstat to price.
 //!
 //! Databases are opened read-only and never written to, and each is read in a
 //! single snapshot. A missing home, a missing database or a database without
@@ -188,9 +188,10 @@ fn expand_home(
     }
 }
 
-/// `posixpath.expandvars`: `$name` (word characters) and `${name}`.
+/// `posixpath.expandvars`: `$name` (ASCII word characters) and `${name}`;
+/// an unclosed `${` leaves the rest literal.
 fn expand_vars_posix(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::new();
     let mut rest = raw;
     while let Some(i) = rest.find('$') {
@@ -199,7 +200,7 @@ fn expand_vars_posix(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> Str
         let (name, len) = if let Some(braced) = after.strip_prefix('{') {
             match braced.find('}') {
                 Some(end) => (&braced[..end], end + 2),
-                None => ("", 0),
+                None => ("", after.len()),
             }
         } else {
             let end = after.find(|c: char| !is_word(c)).unwrap_or(after.len());
@@ -372,11 +373,6 @@ fn read_database(path: &Path) -> rusqlite::Result<Vec<(String, UsageEntry)>> {
     } else {
         "NULL"
     };
-    let session_status = if sessions.contains("billing_mode") {
-        "CASE WHEN s.billing_mode = 'subscription_included' THEN 'included' END"
-    } else {
-        "NULL"
-    };
     let profile = profile_name(path);
     let mut out = Vec::new();
 
@@ -446,7 +442,8 @@ fn read_database(path: &Path) -> rusqlite::Result<Vec<(String, UsageEntry)>> {
         reasoning = residual("reasoning_tokens"),
         estimated = residual("estimated_cost_usd"),
         actual = residual("actual_cost_usd"),
-        status = session_status,
+        // No status describes the residual's own usage.
+        status = "NULL",
     );
     collect_rows(&tx, &sql, &profile, &mut out)?;
 
@@ -783,13 +780,13 @@ mod tests {
                 .total_cost
         };
         assert_eq!(residual(load(home.path()).await), None);
-        // A session whose stored route is a subscription was included from the start.
+        // Nor does the route a later call stored.
         conn.execute(
             "UPDATE sessions SET billing_mode = 'subscription_included'",
             [],
         )
         .unwrap();
-        assert_eq!(residual(load(home.path()).await), Some(0.0));
+        assert_eq!(residual(load(home.path()).await), None);
     }
 
     #[tokio::test]
@@ -836,14 +833,17 @@ mod tests {
     fn hermes_home_expands_like_hermes() {
         let home = Path::new("/u/me");
         let env = |name: &str| {
-            matches!(name, "WORK" | "WORK-DIR" | "W\u{e9}").then(|| "/data".to_string())
+            matches!(name, "WORK" | "WORK-DIR" | "W" | "W\u{e9}").then(|| "/data".to_string())
         };
         let posix = |raw: &str| expand_home(raw, Some(home), false, env);
         assert_eq!(posix("~/hermes-work"), home.join("hermes-work"));
         assert_eq!(posix("~"), home.to_path_buf());
         assert_eq!(posix("$WORK/h"), PathBuf::from("/data/h"));
         assert_eq!(posix("${WORK}/h"), PathBuf::from("/data/h"));
-        assert_eq!(posix("$W\u{e9}/h"), PathBuf::from("/data/h"));
+        // Unbraced names are ASCII, as in Python; braced ones take any text.
+        assert_eq!(posix("$W\u{e9}/h"), PathBuf::from("/data\u{e9}/h"));
+        assert_eq!(posix("${W\u{e9}}/h"), PathBuf::from("/data/h"));
+        assert_eq!(posix("${missing/$WORK"), PathBuf::from("${missing/$WORK"));
         assert_eq!(posix("$NOPE/h$"), PathBuf::from("$NOPE/h$"));
         assert_eq!(posix("${}/${WORK"), PathBuf::from("${}/${WORK"));
         assert_eq!(posix("%WORK%/h"), PathBuf::from("%WORK%/h"));
