@@ -39,6 +39,9 @@ import {
   paceTickPct,
   parseQuotaSnapshot,
   snapshotOutlivedReset,
+  snapshotIsStale,
+  verdictStatusText,
+  toastForSender,
   resolveQuotaTarget,
   dialogTargetSource,
   targetLabel,
@@ -305,20 +308,31 @@ export default class TokenmaxxMod extends View {
 
   /** Fill the kickoff prompt from the cached snapshot and the user's template. */
   loadPromptText(cx) {
+    const gen = (this.promptTextGen = (this.promptTextGen ?? 0) + 1);
+    this.promptTextLoading = true;
     cx.spawn(async (asyncCx) => {
       const res = await this.runCcstat(["quota", "prompt"]);
+      // A newer render (a later refresh or save) owns the text.
+      if (gen !== this.promptTextGen) return;
+      this.promptTextLoading = false;
+      // The built-in text stands in only when ccstat could not render the user's template.
       this.promptText = res.ok && res.stdout.trim() ? res.stdout.trim() : null;
       asyncCx.notify();
     });
   }
 
   openPromptEditor(cx) {
+    const gen = (this.promptEditorGen = (this.promptEditorGen ?? 0) + 1);
     this.editingPrompt = true;
     this.promptBusy = true;
+    this.promptEditorLoading = true;
     this.promptNote = null;
     cx.notify();
     cx.spawn(async (asyncCx) => {
       const res = await this.runCcstat(["--json", "quota", "prompt", "show"]);
+      // The editor was closed (or reopened) meanwhile: this load no longer owns it.
+      if (gen !== this.promptEditorGen) return;
+      this.promptEditorLoading = false;
       this.promptBusy = false;
       let info = null;
       if (res.ok) {
@@ -350,6 +364,11 @@ export default class TokenmaxxMod extends View {
     if (this.isPromptDialog() && overlay) {
       closeOverlay(overlay);
       return;
+    }
+    this.promptEditorGen = (this.promptEditorGen ?? 0) + 1;
+    if (this.promptEditorLoading) {
+      this.promptEditorLoading = false;
+      this.promptBusy = false;
     }
     this.editingPrompt = false;
     this.promptNote = null;
@@ -522,7 +541,11 @@ export default class TokenmaxxMod extends View {
       if (this.isSidebarMode()) {
         this.publishTarget();
       }
-      notify(labelToastForTarget(evaluation.toast, this.target()));
+      notify(
+        toastForSender(labelToastForTarget(evaluation.toast, this.target()), {
+          opensSharedTarget: this.isSidebarMode(),
+        }),
+      );
       if (evaluation.sound) {
         playSound(evaluation.sound);
       }
@@ -649,7 +672,8 @@ export default class TokenmaxxMod extends View {
   }
 
   copyPrompt(cx) {
-    if (!this.snapshot) return;
+    // Until ccstat renders this snapshot's prompt, Copy would hand over an older or built-in text.
+    if (!this.snapshot || this.promptTextLoading) return;
     // ccstat's render of the user's template; the built-in text when this ccstat has none.
     cx.write_to_clipboard(this.promptText ?? buildKickoffPrompt(this.snapshot, Date.now()));
     this.copied = true;
@@ -957,9 +981,10 @@ export default class TokenmaxxMod extends View {
     const snapshot = this.snapshot;
     const { logins, noData } = groupQuotaByLogin(snapshot);
     const verdicts = buildVerdicts(snapshot, nowMs);
+    const verdictNote = snapshot ? verdictStatusText(verdicts) : null;
     const noDataLine = describeNoData(noData);
     const errors = snapshot?.provider_errors ?? [];
-    const stale = Boolean(snapshot?.is_stale);
+    const stale = snapshotIsStale(snapshot, nowMs);
     const ageText = snapshot
       ? `${formatDataAge(snapshot, nowMs)}${stale ? " · stale" : ""}`
       : this.error
@@ -975,11 +1000,16 @@ export default class TokenmaxxMod extends View {
           "USE NOW",
           t.ansi2,
           verdicts.useNow,
-          this.button(t, "tm-copy-prompt", this.copied ? "Copied" : "Copy kickoff prompt", {
-            primary: true,
-            hint: "C",
-            onClick: (_e, cx) => this.copyPrompt(cx),
-          }),
+          this.button(
+            t,
+            "tm-copy-prompt",
+            this.promptTextLoading ? "Preparing prompt…" : this.copied ? "Copied" : "Copy kickoff prompt",
+            {
+              primary: true,
+              hint: "C",
+              onClick: (_e, cx) => this.copyPrompt(cx),
+            },
+          ),
         ),
       );
     }
@@ -1069,15 +1099,8 @@ export default class TokenmaxxMod extends View {
       .when(!this.editingPrompt && cards.length > 0, (el) =>
         el.child(h_flex().px(18).pb(14).gap(10).items_stretch().children(cards)),
       )
-      .when(!this.editingPrompt && Boolean(snapshot) && cards.length === 0, (el) =>
-        el.child(
-          div()
-            .px(18)
-            .pb(12)
-            .text_size(12.5)
-            .text_color(t.muted)
-            .child("Nothing to act on: every window is on pace."),
-        ),
+      .when(!this.editingPrompt && cards.length === 0 && Boolean(verdictNote), (el) =>
+        el.child(div().px(18).pb(12).text_size(12.5).text_color(t.muted).child(verdictNote)),
       )
       .when(!this.editingPrompt, (el) => el.child(
         v_flex()

@@ -359,7 +359,14 @@ function capModelOf(bucket, parent) {
     return String(group).startsWith(prefix) ? capitalize(String(group).slice(prefix.length)) : null;
   }
   // OMP only sets `group` for a tier-scoped (per-model) window, even without its login window.
-  return bucket.provider === "omp" ? capitalize(String(group)) : null;
+  if (bucket.provider === "omp") return capitalize(String(group));
+  // Native Claude names a model-scoped window's id `<window>-<model>` and ends its group with
+  // that model (`opus`, `<login group> · opus`); its login window's group is the bare login group.
+  if (bucket.provider === "claude") {
+    const tag = String(group).split(" · ").pop().trim();
+    return tag && String(bucket.id ?? "").toLowerCase().endsWith(`-${tag.toLowerCase()}`) ? capitalize(tag) : null;
+  }
+  return null;
 }
 
 /** A window ccstat could not pace and cannot say when it resets: nothing to act on. */
@@ -378,10 +385,9 @@ function poolName(bucket) {
 
 function loginName(rep, familyAccounts) {
   const several = familyAccounts.length > 1;
+  // ccstat only sets `account_name` from the user's config, so it is always a chosen name.
   const named = accountLabel(rep);
-  // A config badge or order means the name was chosen, not an upstream org/plan id.
-  const configured = Boolean(String(rep?.account_short ?? "").trim()) || Number.isFinite(rep?.account_order);
-  if (named && (several || configured)) return named;
+  if (named) return named;
   const account = String(rep?.account ?? "");
   if (!several) {
     return rep?.provider !== "omp" && account && account !== "default" && account !== rep?.provider
@@ -409,6 +415,24 @@ function compareWindows(a, b) {
 }
 
 /**
+ * The bucket a login's name, plan and order come from, picked by a fixed precedence so it
+ * never depends on which window is most urgent: configured metadata, then a real reading
+ * over an estimate, then the native provider over OMP, then the bucket id.
+ */
+function loginRepresentative(members) {
+  const configured = (b) =>
+    accountLabel(b) !== null || Boolean(String(b?.account_short ?? "").trim()) || Number.isFinite(b?.account_order);
+  const rank = (b) => [configured(b) ? 0 : 1, isEstimateBucket(b) ? 1 : 0, b?.provider === "omp" ? 1 : 0];
+  let best = members[0];
+  for (const b of members.slice(1)) {
+    const [x, y] = [rank(b), rank(best)];
+    const cmp = x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || String(b?.id ?? "").localeCompare(String(best?.id ?? ""));
+    if (cmp < 0) best = b;
+  }
+  return best;
+}
+
+/**
  * Group a snapshot's windows by login in a fixed order that never depends on the numbers:
  * Claude logins (by `account_order`, then name), Codex, Antigravity, Copilot, then others.
  * A login is its service plus `account_key` (else provider + account). Each login's windows
@@ -424,12 +448,13 @@ export function groupQuotaByLogin(snapshot) {
     if (!byKey.has(key)) byKey.set(key, { key, family, members: [] });
     byKey.get(key).members.push(bucket);
   }
+  for (const entry of byKey.values()) entry.rep = loginRepresentative(entry.members);
 
   const numeric = (a, b) => a.localeCompare(b, undefined, { numeric: true });
   const familyAccounts = new Map();
   for (const entry of byKey.values()) {
     const list = familyAccounts.get(entry.family) ?? [];
-    list.push(String(entry.members[0]?.account ?? ""));
+    list.push(String(entry.rep?.account ?? ""));
     familyAccounts.set(entry.family, list);
   }
   for (const list of familyAccounts.values()) list.sort(numeric);
@@ -439,7 +464,7 @@ export function groupQuotaByLogin(snapshot) {
     return idx >= 0 ? idx : FAMILY_ORDER.length;
   };
   const entries = [...byKey.values()].map((entry) => {
-    const rep = entry.members.find((b) => !isEstimateBucket(b)) ?? entry.members[0];
+    const rep = entry.rep;
     const name = loginName(rep, familyAccounts.get(entry.family));
     const title = familyTitle(entry.family);
     const plan = typeof rep?.plan_type === "string" ? rep.plan_type.trim() : "";
@@ -588,23 +613,65 @@ export function formatDataAge(snapshot, nowMs = Date.now()) {
  * verdict is ccstat's own `pacing.state`; items keep the fixed login order within a
  * state, most urgent state first.
  */
+/**
+ * Whether a snapshot is too old to act on, measured at `nowMs` (not when it was parsed):
+ * older than three of ccstat's `stale_after_secs`, as `parseQuotaSnapshot` marks `is_stale`.
+ */
+export function snapshotIsStale(snapshot, nowMs = Date.now()) {
+  if (!snapshot) return false;
+  const staleAfterSecs = Math.max(5, Number(snapshot.stale_after_secs) || 60);
+  const generatedMs = Date.parse(snapshot.generated_at ?? "");
+  if (!Number.isFinite(generatedMs)) return false;
+  return (nowMs - generatedMs) / 1000 > staleAfterSecs * 3;
+}
+
+/** A window whose reset time has passed: its numbers describe a window that is over. */
+function windowElapsed(bucket, nowMs) {
+  const target = resetTargetMs(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
+  return target !== null && target <= nowMs;
+}
+
+const CURRENT_STATES = new Set(["on_pace", "push_hard", "upgrade_tier", "throttle"]);
+
+/**
+ * Sort a snapshot's windows into what to do now. `status` says why the lists may be empty:
+ * `stale` (readings too old to advise on; every list is empty), `empty` (no windows),
+ * `on_pace` (every window reports on pace), or `quiet` (nothing actionable, but not every
+ * window is known to be on pace).
+ */
 export function buildVerdicts(snapshot, nowMs = Date.now()) {
   const { logins } = groupQuotaByLogin(snapshot);
   const useNow = [];
   const easeOff = [];
   const modelCap = [];
+  if (snapshotIsStale(snapshot, nowMs)) {
+    return { useNow, easeOff, modelCap, status: "stale" };
+  }
   const left = (b) => `${formatPctText(b.remaining_pct)} left · resets ${formatResetText(b, nowMs)}`;
+  let windows = 0;
+  let onPace = 0;
 
   const place = (bucket, title, cap) => {
+    windows += 1;
+    // A window that already reset has no advice until ccstat reads the new one.
+    if (windowElapsed(bucket, nowMs)) return;
     const state = bucket?.pacing?.state;
+    if (state === "on_pace") onPace += 1;
     const item = { id: bucket.id, state, title };
     if (state === "push_hard" || state === "upgrade_tier") {
       useNow.push({ ...item, detail: left(bucket) });
     } else if (state === "throttle") {
       easeOff.push({ ...item, detail: `burning fast · ${left(bucket)}` });
     } else if (state === "exhausted" && cap) {
-      const parentState = cap.parent?.pacing?.state;
-      const othersFine = Boolean(cap.parent) && parentState !== "exhausted" && cap.parent.remaining_pct !== 0;
+      // Only vouch for the other models on a current, usable shared window with no other cap out.
+      const parent = cap.parent;
+      const othersFine =
+        Boolean(parent) &&
+        CURRENT_STATES.has(parent.pacing?.state) &&
+        typeof parent.remaining_pct === "number" &&
+        parent.remaining_pct > 0 &&
+        !windowElapsed(parent, nowMs) &&
+        !(cap.siblings ?? []).some((c) => c.bucket !== bucket && c.bucket?.pacing?.state === "exhausted");
       modelCap.push({
         ...item,
         title: `${cap.model} on ${cap.owner}`,
@@ -625,14 +692,35 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
         row.model ? { model: row.model, owner, parent: null } : null,
       );
       for (const cap of row.caps) {
-        place(cap.bucket, `${where} · ${cap.model} cap`, { model: cap.model, owner, parent: row.bucket });
+        place(cap.bucket, `${where} · ${cap.model} cap`, {
+          model: cap.model,
+          owner,
+          parent: row.bucket,
+          siblings: row.caps,
+        });
       }
     }
   }
   const byUrgency = (a, b) => stateUrgencyRank(b.state) - stateUrgencyRank(a.state);
   useNow.sort(byUrgency);
   easeOff.sort(byUrgency);
-  return { useNow, easeOff, modelCap };
+  const status = windows === 0 ? "empty" : onPace === windows ? "on_pace" : "quiet";
+  return { useNow, easeOff, modelCap, status };
+}
+
+/** The line shown when no verdict card applies, or `null` when a card is shown. */
+export function verdictStatusText(verdicts) {
+  if (!verdicts || verdicts.useNow.length + verdicts.easeOff.length + verdicts.modelCap.length > 0) return null;
+  switch (verdicts.status) {
+    case "stale":
+      return "Readings are out of date, so there is no advice until ccstat reads fresh numbers.";
+    case "on_pace":
+      return "Nothing to act on: every window is on pace.";
+    case "empty":
+      return null;
+    default:
+      return "Nothing to act on right now.";
+  }
 }
 
 /** Parse and normalize a `ccstat quota --json` snapshot with live countdowns and staleness. */
@@ -897,6 +985,17 @@ export function resolveQuotaTarget(source) {
 /** Where a view's numbers come from, shown in the dialog header and remote toasts. */
 export function targetLabel(target) {
   return target?.machine ? `on ${target.machine}` : "local";
+}
+
+/**
+ * Drop a toast's click action when its sender cannot vouch for where the click goes.
+ * Herdr's `mod.open` carries no props, so the dialog it opens reads the shared sidebar
+ * target; only a sidebar card, which re-stamps that target as it sends, can promise it.
+ */
+export function toastForSender(toast, { opensSharedTarget = false } = {}) {
+  if (!toast || opensSharedTarget || !("action" in toast)) return toast;
+  const { action: _action, ...rest } = toast;
+  return rest;
 }
 
 /** Prefix a toast with its machine when the reporting card reads a remote one. */

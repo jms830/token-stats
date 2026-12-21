@@ -14,6 +14,9 @@ import {
   groupQuotaByLogin,
   paceTickPct,
   parseQuotaSnapshot,
+  snapshotIsStale,
+  toastForSender,
+  verdictStatusText,
   windowName,
 } from "../quota-logic.js";
 
@@ -79,7 +82,6 @@ function realisticBuckets() {
       provider: "omp",
       account: "openai-codex-91",
       account_key: "org:0000000000c3",
-      account_name: "self_serve_business_prolite",
       window_label: "7d",
       window_minutes: 10_080,
       remaining_pct: 62,
@@ -107,7 +109,7 @@ test("logins come in a fixed order with model caps under their login window", ()
     { title: "Claude Work 1", plan: "Team 5x", rows: ["5 hours", "Week cap:Fable"] },
     { title: "Claude Work 2", plan: "Team 5x", rows: ["5 hours", "Week cap:Fable"] },
     // A lone login's upstream org/plan id is not a name.
-    { title: "Codex", plan: null, rows: ["Week"] },
+    { title: "Codex", plan: "self_serve_business_prolite", rows: ["Week"] },
     { title: "Antigravity", plan: null, rows: ["5 hours Gemini", "Week Gemini"] },
     { title: "Copilot", plan: "individual", rows: ["Month"] },
   ]);
@@ -233,4 +235,117 @@ test("data age says live for a fresh uncached read, else how old it is", () => {
   assert.equal(formatDataAge({ generated_at: NOW, from_cache: true }, NOW_MS + 10_000), "updated just now");
   assert.equal(formatDataAge({ generated_at: NOW, from_cache: true }, NOW_MS + 150_000), "updated 2 min ago");
   assert.equal(formatDataAge(null, NOW_MS), "");
+});
+
+test("a native Claude model cap stays a cap when its all-models window is missing", () => {
+  const snapshot = snapshotOf([
+    {
+      id: "claude:default:7d-opus",
+      provider: "claude",
+      account: "default",
+      group: "opus",
+      window_label: "7d",
+      window_minutes: 10_080,
+      remaining_pct: 0,
+      resets_at: "2026-12-22T08:00:00Z",
+      pacing: { state: "exhausted" },
+    },
+  ]);
+  const verdicts = buildVerdicts(snapshot, NOW_MS);
+  assert.deepEqual(verdicts.easeOff, []);
+  assert.deepEqual(verdicts.modelCap.map((v) => v.title), ["Opus on Claude"]);
+  assert.equal(verdicts.modelCap[0].detail.includes("other models fine"), false);
+});
+
+test("advice waits for current readings: old snapshots and reset windows give none", () => {
+  const push = (id, resetsAt) => ({
+    id,
+    provider: "codex",
+    account: "default",
+    window_label: "5h",
+    window_minutes: 300,
+    remaining_pct: 80,
+    resets_at: resetsAt,
+    pacing: { state: "push_hard" },
+  });
+  const snapshot = snapshotOf([push("codex:default:5h", "2026-12-20T21:00:00Z")]);
+  assert.equal(buildVerdicts(snapshot, NOW_MS).useNow.length, 1);
+  // Parsed fresh, rendered ten minutes later after refreshes failed.
+  const later = NOW_MS + 10 * 60_000;
+  assert.equal(snapshotIsStale(snapshot, later), true);
+  const stale = buildVerdicts(snapshot, later);
+  assert.deepEqual([stale.useNow, stale.status], [[], "stale"]);
+  assert.match(verdictStatusText(stale), /out of date/);
+  // A window whose reset has passed gives no advice even while the snapshot is current.
+  const elapsed = buildVerdicts(snapshotOf([push("codex:default:5h", "2026-12-20T20:00:00Z")]), NOW_MS);
+  assert.deepEqual([elapsed.useNow, elapsed.status], [[], "quiet"]);
+  assert.equal(verdictStatusText(elapsed), "Nothing to act on right now.");
+});
+
+test("the on-pace line needs windows that report on pace", () => {
+  const empty = buildVerdicts(snapshotOf([]), NOW_MS);
+  assert.equal(empty.status, "empty");
+  assert.equal(verdictStatusText(empty), null);
+  const unknown = buildVerdicts(
+    snapshotOf([{ id: "c:1", provider: "copilot", account: "a", window_label: "Monthly", resets_at: "2027-01-01T00:00:00Z", pacing: { state: "unknown" } }]),
+    NOW_MS,
+  );
+  assert.equal(verdictStatusText(unknown), "Nothing to act on right now.");
+  const fine = buildVerdicts(
+    snapshotOf([{ id: "c:1", provider: "copilot", account: "a", window_label: "Monthly", resets_at: "2027-01-01T00:00:00Z", pacing: { state: "on_pace" } }]),
+    NOW_MS,
+  );
+  assert.equal(verdictStatusText(fine), "Nothing to act on: every window is on pace.");
+});
+
+test("other models are vouched for only on a current shared window with no other cap out", () => {
+  const row = (id, group, state, remaining) => ({
+    id: `claude:home:${id}`,
+    provider: "claude",
+    account: "home",
+    group,
+    window_label: "7d",
+    window_minutes: 10_080,
+    remaining_pct: remaining,
+    resets_at: "2026-12-22T08:00:00Z",
+    pacing: { state },
+  });
+  const capDetail = (buckets) => buildVerdicts(snapshotOf(buckets), NOW_MS).modelCap.map((v) => v.detail);
+  assert.match(capDetail([row("7d", null, "on_pace", 40), row("7d-opus", "opus", "exhausted", 0)])[0], /other models fine/);
+  assert.doesNotMatch(capDetail([row("7d", null, "stale", 40), row("7d-opus", "opus", "exhausted", 0)])[0], /other models fine/);
+  const both = capDetail([
+    row("7d", null, "on_pace", 40),
+    row("7d-opus", "opus", "exhausted", 0),
+    row("7d-sonnet", "sonnet", "exhausted", 0),
+  ]);
+  assert.equal(both.some((d) => d.includes("other models fine")), false);
+});
+
+test("a login's name and order do not follow its most urgent window", () => {
+  const twin = (provider, account, state) => ({
+    id: `${provider}:${account}:5h`,
+    provider,
+    account,
+    account_key: "org:000000000aaa",
+    window_label: provider === "omp" ? "5h-omp" : "5h",
+    window_minutes: 300,
+    remaining_pct: 50,
+    resets_at: "2026-12-20T22:00:00Z",
+    pacing: { state },
+  });
+  const other = { ...twin("omp", "anthropic-2", "on_pace"), account_key: "org:000000000bbb", id: "omp:anthropic-2:5h" };
+  const titles = (a, b) => groupQuotaByLogin(snapshotOf([twin("claude", "default", a), twin("omp", "anthropic-1", b), other])).logins.map((l) => l.title);
+  assert.deepEqual(titles("push_hard", "on_pace"), titles("on_pace", "push_hard"));
+  // A configured name shows for a lone OMP login even without a badge or order.
+  const named = groupQuotaByLogin(snapshotOf([{ ...twin("omp", "anthropic-1", "on_pace"), account_name: "Work" }]));
+  assert.equal(named.logins[0].title, "Claude Work");
+});
+
+test("a toast whose sender cannot vouch for the dialog target loses its click action", () => {
+  const toast = { title: "[box-a] Quota", body: "b", action: { name: "mod.open", args: { name: "tokenmaxx" } } };
+  assert.equal(toastForSender(toast, { opensSharedTarget: true }), toast);
+  const dialogToast = toastForSender(toast, { opensSharedTarget: false });
+  assert.equal("action" in dialogToast, false);
+  assert.equal(dialogToast.title, "[box-a] Quota");
+  assert.equal(toastForSender(null), null);
 });
