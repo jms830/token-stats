@@ -49,6 +49,9 @@ enabled = false
 [claude]
 enabled = false
 
+[omp]
+enabled = false
+
 [alerts]
 cooldown_secs = 1800
 state_path = "{}"
