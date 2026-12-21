@@ -61,7 +61,9 @@ export default class TokenmaxxMod extends View {
     this.copied = false;
     this.fetchSeq = 0;
     this.lastAlertState = null;
-    this.lastDockBadge = null;
+    // `undefined` (not null) so a new card's first evaluation always writes the
+    // app-wide badge, clearing one a replaced card may have left behind.
+    this.lastDockBadge = undefined;
 
     if (checking()) {
       return;

@@ -253,4 +253,5 @@ test("alertDeliveryPlan keeps the dock badge independent of toast ownership", ()
 
   const mainSrc = fs.readFileSync(path.join(MOD_ROOT, "main.js"), "utf8");
   assert.match(mainSrc, /alertDeliveryPlan\(/, "main.js must route alert delivery through alertDeliveryPlan");
+  assert.match(mainSrc, /this\.lastDockBadge = undefined;/, "a new card must write (and so clear) the shared dock badge on its first evaluation");
 });
