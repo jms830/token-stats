@@ -62,6 +62,7 @@ pub enum PacingState {
     OnPace,
     Throttle,
     Exhausted,
+    Blocked,
     Stale,
     Unknown,
 }
@@ -75,6 +76,7 @@ impl PacingState {
             Self::OnPace => "on_pace",
             Self::Throttle => "throttle",
             Self::Exhausted => "exhausted",
+            Self::Blocked => "blocked",
             Self::Stale => "stale",
             Self::Unknown => "unknown",
         }
@@ -88,6 +90,7 @@ impl PacingState {
             Self::OnPace => "OK",
             Self::Throttle => "THROTTLE",
             Self::Exhausted => "EMPTY",
+            Self::Blocked => "BLOCKED",
             Self::Stale => "STALE",
             Self::Unknown => "?",
         }
@@ -101,7 +104,7 @@ impl PacingState {
             Self::Throttle => 3,
             Self::UpgradeTier => 2,
             Self::OnPace => 1,
-            Self::Stale | Self::Unknown => 0,
+            Self::Blocked | Self::Stale | Self::Unknown => 0,
         }
     }
 
@@ -177,6 +180,10 @@ pub struct QuotaBucket {
 }
 
 impl QuotaBucket {
+    pub fn is_weekly(&self) -> bool {
+        self.window_minutes == Some(10_080) || self.window_label == "7d"
+    }
+
     /// Whether this bucket is a local heuristic estimate (e.g. the direct Claude
     /// `claude:local:5h` block estimate) rather than a real provider quota read.
     ///

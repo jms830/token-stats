@@ -15,6 +15,9 @@
 //! as top-level `model_usage` entries, which are counted too. OMP routes one
 //! model through several providers, so its model names keep the provider
 //! (`[omp] github-copilot/gpt-4o`) for provider-specific pricing.
+//!
+//! When both roots overlap, [`resolve_overlap`] keeps the `all` report from
+//! reading any file twice.
 
 use async_trait::async_trait;
 use ccstat_core::error::{CcstatError, Result};
@@ -24,6 +27,7 @@ use chrono::DateTime;
 use futures::stream::Stream;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -54,6 +58,7 @@ fn sessions_dir_for(env_var: &str, home_subdir: &str, label: &str) -> Result<Pat
 /// Data loader for Pi usage data.
 pub struct DataLoader {
     sessions_dir: PathBuf,
+    exclude: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -61,11 +66,12 @@ impl ProviderDataLoader for DataLoader {
     async fn new() -> Result<Self> {
         Ok(DataLoader {
             sessions_dir: sessions_dir_for("PI_AGENT_DIR", ".pi", "Pi")?,
+            exclude: None,
         })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
-        load_sessions(&self.sessions_dir, "pi")
+        load_sessions(&self.sessions_dir, self.exclude.as_deref(), "pi")
     }
 }
 
@@ -79,6 +85,7 @@ impl DataLoader {
 /// Data loader for oh-my-pi usage data (`~/.omp/agent`, override `OMP_AGENT_DIR`).
 pub struct OmpDataLoader {
     sessions_dir: PathBuf,
+    exclude: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -86,11 +93,12 @@ impl ProviderDataLoader for OmpDataLoader {
     async fn new() -> Result<Self> {
         Ok(OmpDataLoader {
             sessions_dir: sessions_dir_for("OMP_AGENT_DIR", ".omp", "oh-my-pi")?,
+            exclude: None,
         })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
-        load_sessions(&self.sessions_dir, "omp")
+        load_sessions(&self.sessions_dir, self.exclude.as_deref(), "omp")
     }
 }
 
@@ -99,73 +107,126 @@ impl OmpDataLoader {
     pub fn sessions_dir(&self) -> &Path {
         &self.sessions_dir
     }
+}
 
-    /// Whether this loader would read the same directory as `pi`, e.g. when
-    /// `~/.omp/agent` is a symlink to `~/.pi/agent`. Loading both would count
-    /// every entry twice. Missing directories never match.
-    pub fn shares_root_with(&self, pi: &DataLoader) -> bool {
-        match (
-            std::fs::canonicalize(&self.sessions_dir),
-            std::fs::canonicalize(&pi.sessions_dir),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
+/// What the `all` report should load after resolving overlapping Pi and OMP roots.
+pub struct ResolvedLoaders {
+    /// `None` when Pi's root is the same directory as OMP's (OMP reads it).
+    pub pi: Option<DataLoader>,
+    pub omp: OmpDataLoader,
+    /// Human-readable note about an overlap that was resolved, for a warning.
+    pub note: Option<&'static str>,
+}
+
+/// Make the Pi and OMP loaders read disjoint files.
+///
+/// - Same root (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`): only OMP loads
+///   it. OMP parsing is a superset of Pi's (it also counts `model_usage`
+///   records and keeps the provider for pricing), so nothing is lost.
+/// - One root inside the other: the outer loader skips the inner root, which
+///   its own loader reads.
+///
+/// Missing roots never overlap.
+pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLoaders {
+    let (Ok(pi_root), Ok(omp_root)) = (
+        std::fs::canonicalize(&pi.sessions_dir),
+        std::fs::canonicalize(&omp.sessions_dir),
+    ) else {
+        return ResolvedLoaders {
+            pi: Some(pi),
+            omp,
+            note: None,
+        };
+    };
+    if pi_root == omp_root {
+        return ResolvedLoaders {
+            pi: None,
+            omp,
+            note: Some("pi and omp share one sessions directory; counting it once, under omp"),
+        };
+    }
+    let mut note = None;
+    if omp_root.starts_with(&pi_root) {
+        pi.exclude = Some(omp_root);
+        note = Some("omp sessions directory is inside pi's; pi skips it");
+    } else if pi_root.starts_with(&omp_root) {
+        omp.exclude = Some(pi_root);
+        note = Some("pi sessions directory is inside omp's; omp skips it");
+    }
+    ResolvedLoaders {
+        pi: Some(pi),
+        omp,
+        note,
     }
 }
 
-/// Stream every usage entry under `sessions_dir`, tagging models `[tool] name`.
+/// The walk path of `exclude` (a canonical directory) below `sessions_dir`, if
+/// it lies inside it. The walk does not follow symlinks, so a directory reached
+/// only through a symlink is never walked and needs no exclusion.
+fn excluded_walk_path(sessions_dir: &Path, exclude: Option<&Path>) -> Option<PathBuf> {
+    let exclude = exclude?;
+    let root = std::fs::canonicalize(sessions_dir).ok()?;
+    let rel = exclude.strip_prefix(&root).ok()?;
+    Some(sessions_dir.join(rel))
+}
+
+/// Stream every usage entry under `sessions_dir` (skipping the `exclude`
+/// subtree), tagging models `[tool] name`.
 fn load_sessions<'a>(
     sessions_dir: &'a Path,
+    exclude: Option<&'a Path>,
     tool: &'a str,
 ) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + 'a>> {
     Box::pin(async_stream::try_stream! {
-            if !sessions_dir.exists() {
-                return;
+        if !sessions_dir.exists() {
+            return;
+        }
+        let skip = excluded_walk_path(sessions_dir, exclude);
+
+        let mut jsonl_files = Vec::new();
+        // `follow_links(false)`: `file_type()` describes the entry itself, so a
+        // symlink is never a regular file and symlinked directories are not entered.
+        for entry in walkdir::WalkDir::new(sessions_dir)
+            .min_depth(1)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| skip.as_deref() != Some(e.path()))
+            .filter_map(|e| e.ok())
+        {
+            // Files directly in the root have no project; only depth >= 2 counts.
+            if entry.depth() < 2 || !entry.file_type().is_file() {
+                continue;
             }
-
-            let mut jsonl_files = Vec::new();
-            // `follow_links(false)`: `file_type()` describes the entry itself, so a
-            // symlink is never a regular file and symlinked directories are not entered.
-            for entry in walkdir::WalkDir::new(sessions_dir)
-                .min_depth(2)
-                .follow_links(false)
-                .sort_by_file_name()
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let path = entry.path().to_path_buf();
-                if path.extension().is_some_and(|ext| ext == "jsonl") {
-                    jsonl_files.push(path);
-                }
+            let path = entry.path().to_path_buf();
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                jsonl_files.push(path);
             }
+        }
 
-            debug!("Found {} {} session files", jsonl_files.len(), tool);
+        debug!("Found {} {} session files", jsonl_files.len(), tool);
 
-            // A forked or relocated session copies earlier entries into another file.
-            // Files are visited in sorted path order, so the first copy by path wins
-            // the session/project attribution; later identical copies are skipped.
-            let mut seen = HashSet::new();
-            for path in jsonl_files {
-                let (project, session_id) = session_location(sessions_dir, &path);
+        // A forked or relocated session copies earlier entries into another file.
+        // Files are visited in sorted path order, so the first copy by path wins
+        // the session/project attribution; later identical copies are skipped.
+        let mut seen = HashSet::new();
+        for path in jsonl_files {
+            let (project, session_id) = session_location(sessions_dir, &path);
 
-                let entries =
-                    parse_session_file(&path, &session_id, project.as_deref(), tool, &mut seen)
-                        .await;
-                match entries {
-                    Ok(parsed) => {
-                        for entry in parsed {
-                            yield entry;
-                        }
+            let entries =
+                parse_session_file(&path, &session_id, project.as_deref(), tool, &mut seen)
+                    .await;
+            match entries {
+                Ok(parsed) => {
+                    for entry in parsed {
+                        yield entry;
                     }
-                    Err(e) => {
-                        warn!("Failed to parse {} session {}: {}", tool, path.display(), e);
-                    }
+                }
+                Err(e) => {
+                    warn!("Failed to parse {} session {}: {}", tool, path.display(), e);
                 }
             }
+        }
     })
 }
 
@@ -179,9 +240,15 @@ fn session_location(sessions_dir: &Path, path: &Path) -> (Option<String>, String
         // Lossy, not filtered: a non-UTF-8 component must keep its position.
         .map(|c| c.as_os_str().to_string_lossy().into_owned());
     let project = parts.next();
-    let session_id = parts
-        .next()
-        .map(|s| s.strip_suffix(".jsonl").map(str::to_string).unwrap_or(s))
+    let second = parts.next();
+    // `.jsonl` names a transcript file, so strip it only when the second
+    // component is the file itself, not a directory that holds nested ones.
+    let is_file = parts.next().is_none();
+    let session_id = second
+        .map(|s| match s.strip_suffix(".jsonl") {
+            Some(stem) if is_file => stem.to_string(),
+            _ => s,
+        })
         .unwrap_or_else(|| "unknown".to_string());
     (project, session_id)
 }
@@ -217,8 +284,9 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(s) => Some(s),
-        serde_json::Value::Number(n) => Some(n.to_string()),
+        // Tagged by JSON type, so a numeric 42 and a string "42" stay distinct.
+        serde_json::Value::String(s) => Some(format!("s:{s}")),
+        serde_json::Value::Number(n) => Some(format!("n:{n}")),
         _ => None,
     })
 }
@@ -294,16 +362,133 @@ struct PiCost {
 // Parsing
 // ---------------------------------------------------------------------------
 
-/// Identity of a copied entry: a fork or relocation copies the whole line, so
-/// id and timestamp plus the model and usage payload must all match. Distinct
-/// entries that merely share an id and timestamp are both counted.
+/// Identity of a copied entry: a fork or relocation copies the whole entry, so
+/// record kind, id, timestamp and the full content (the assistant `message`,
+/// or the whole OMP `model_usage` record, compared with object keys in sorted
+/// order) must all match. Distinct entries that merely share an id and
+/// timestamp are both counted.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct DedupeKey {
+    kind: RecordKind,
     id: String,
     timestamp: String,
-    model: String,
-    tokens: [u64; 4],
-    cost_bits: Option<u64>,
+    content_hash: u64,
+}
+
+/// Which kind of record a model call came from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RecordKind {
+    /// An assistant `message` in the transcript.
+    Message,
+    /// An OMP `model_usage` record (auxiliary call outside the transcript).
+    ModelUsage,
+}
+
+/// Hash a JSON value independently of object key order.
+fn hash_canonical<H: Hasher>(value: &serde_json::Value, h: &mut H) {
+    use serde_json::Value;
+    match value {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            2u8.hash(h);
+            n.to_string().hash(h);
+        }
+        Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(items) => {
+            4u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_canonical(item, h);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                key.hash(h);
+                hash_canonical(&map[key], h);
+            }
+        }
+    }
+}
+
+/// Integer literals in raw JSON text that do not fit `i64`/`u64`. serde_json
+/// stores those as a lossy `f64`, so they are hashed verbatim (sorted, so key
+/// order still does not matter) alongside the canonical value; content that
+/// differs only in such digits stays distinct. Text inside strings is skipped.
+fn lossy_integer_tokens(raw: &str) -> Vec<&str> {
+    let b = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let token = &raw[start..i];
+                let digits = token.strip_prefix('-').unwrap_or(token);
+                if !digits.is_empty()
+                    && digits.bytes().all(|c| c.is_ascii_digit())
+                    && token.parse::<i64>().is_err()
+                    && token.parse::<u64>().is_err()
+                {
+                    out.push(token);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Content hash of an entry: its raw `message` JSON for a transcript message,
+/// the whole record for a `model_usage` entry. `None` when there is no such
+/// content or it cannot be represented (the entry is then not deduped).
+fn content_hash(line: &str, kind: RecordKind) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct RawMessage<'a> {
+        #[serde(borrow, default)]
+        message: Option<&'a serde_json::value::RawValue>,
+    }
+    let raw = match kind {
+        RecordKind::Message => serde_json::from_str::<RawMessage<'_>>(line)
+            .ok()?
+            .message?
+            .get(),
+        RecordKind::ModelUsage => line,
+    };
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_canonical(&value, &mut h);
+    lossy_integer_tokens(raw).hash(&mut h);
+    Some(h.finish())
 }
 
 /// Parse one session file. `seen` holds keys of entries already counted, so an
@@ -326,7 +511,9 @@ async fn parse_session_file(
     let reader = BufReader::new(file);
     let mut lines = reader.lines();
 
-    let mut parsed: Vec<(Option<DedupeKey>, UsageEntry)> = Vec::new();
+    let mut parsed: Vec<UsageEntry> = Vec::new();
+    // Keys of entries kept from this file; merged into `seen` after a clean read.
+    let mut pending: HashSet<DedupeKey> = HashSet::new();
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -358,48 +545,49 @@ async fn parse_session_file(
         };
 
         let total_cost = usage.cost.as_ref().and_then(|c| c.total);
-        let model_name = model_name(tool, provider, model);
 
-        let key = match (&entry.id, &entry.timestamp) {
-            (Some(id), Some(ts)) => Some(DedupeKey {
+        let kind = if entry.entry_type.as_deref() == Some("model_usage") {
+            RecordKind::ModelUsage
+        } else {
+            RecordKind::Message
+        };
+        let key = match (&entry.id, &entry.timestamp, content_hash(&line, kind)) {
+            (Some(id), Some(ts), Some(content_hash)) => Some(DedupeKey {
+                kind,
                 id: id.clone(),
                 timestamp: ts.clone(),
-                model: model_name.clone(),
-                tokens: [
-                    usage.input,
-                    usage.output,
-                    usage.cache_read,
-                    usage.cache_write,
-                ],
-                cost_bits: total_cost.map(f64::to_bits),
+                content_hash,
             }),
             _ => None,
         };
+        // Already counted from an earlier file or earlier in this one: skip it
+        // now rather than buffering it until the end of this file.
+        if let Some(k) = key
+            && (seen.contains(&k) || !pending.insert(k))
+        {
+            continue;
+        }
 
-        parsed.push((
-            key,
-            UsageEntry {
-                session_id: SessionId::new(session_id.to_string()),
-                timestamp,
-                model: ModelName::new(model_name),
-                tokens: TokenCounts::new(
-                    usage.input,
-                    usage.output,
-                    usage.cache_write,
-                    usage.cache_read,
-                ),
-                total_cost,
-                project: project.map(|s| s.to_string()),
-                instance_id: None,
-            },
-        ));
+        let model_name = model_name(tool, provider, model);
+
+        parsed.push(UsageEntry {
+            session_id: SessionId::new(session_id.to_string()),
+            timestamp,
+            model: ModelName::new(model_name),
+            tokens: TokenCounts::new(
+                usage.input,
+                usage.output,
+                usage.cache_write,
+                usage.cache_read,
+            ),
+            total_cost,
+            project: project.map(|s| s.to_string()),
+            instance_id: None,
+        });
     }
 
-    Ok(parsed
-        .into_iter()
-        .filter(|(key, _)| key.as_ref().is_none_or(|k| seen.insert(k.clone())))
-        .map(|(_, entry)| entry)
-        .collect())
+    seen.extend(pending);
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -566,9 +754,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_dir() {
-        let loader = DataLoader {
-            sessions_dir: PathBuf::from("/tmp/nonexistent-pi-dir"),
-        };
+        let loader = pi_loader(PathBuf::from("/tmp/nonexistent-pi-dir"));
         let entries: Vec<_> = futures::StreamExt::collect::<Vec<_>>(loader.load_entries()).await;
         assert!(entries.is_empty());
     }
@@ -585,9 +771,22 @@ mod tests {
         std::fs::write(path, lines.join("\n")).unwrap();
     }
 
+    fn pi_loader(sessions_dir: PathBuf) -> DataLoader {
+        DataLoader {
+            sessions_dir,
+            exclude: None,
+        }
+    }
+
+    fn omp_loader(sessions_dir: PathBuf) -> OmpDataLoader {
+        OmpDataLoader {
+            sessions_dir,
+            exclude: None,
+        }
+    }
+
     async fn load_all(sessions_dir: PathBuf) -> Vec<UsageEntry> {
-        let loader = DataLoader { sessions_dir };
-        collect_ok(loader.load_entries()).await
+        collect_ok(pi_loader(sessions_dir).load_entries()).await
     }
 
     async fn collect_ok(
@@ -600,33 +799,11 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn test_omp_loader_uses_omp_prefix() {
-        let dir = TempDir::new().unwrap();
-        let sessions = dir.path().join("sessions");
-        write_lines(
-            &sessions.join("proj").join("s1.jsonl"),
-            &[entry_with_id("a1", "2025-01-01T10:00:00Z", 100)],
-        );
-        let loader = OmpDataLoader {
-            sessions_dir: sessions.clone(),
-        };
-        let entries = collect_ok(loader.load_entries()).await;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].model.as_str(), "[omp] m");
-        assert_eq!(entries[0].tokens.input_tokens, 100);
-
-        // Same directory through the Pi loader keeps the Pi prefix.
-        let pi_entries = load_all(sessions).await;
-        assert_eq!(pi_entries[0].model.as_str(), "[pi] m");
-    }
-
-    #[tokio::test]
-    async fn test_omp_missing_dir_is_empty() {
-        let loader = OmpDataLoader {
-            sessions_dir: PathBuf::from("/tmp/nonexistent-omp-dir"),
-        };
-        assert!(collect_ok(loader.load_entries()).await.is_empty());
+    fn models(entries: &[UsageEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| e.model.as_str().to_string())
+            .collect()
     }
 
     #[tokio::test]
@@ -774,6 +951,123 @@ mod tests {
         assert_eq!(entries[0].project.as_deref(), Some("aa-original"));
     }
 
+    #[tokio::test]
+    async fn test_same_usage_different_content_both_count() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let line = |text: &str| {
+            format!(
+                r#"{{"id":"a1","timestamp":"2025-01-01T10:00:00Z","message":{{"role":"assistant","model":"m","content":"{text}","usage":{{"input":10,"output":1}}}}}}"#
+            )
+        };
+        write_lines(&sessions.join("p1").join("s1.jsonl"), &[line("hello")]);
+        write_lines(&sessions.join("p2").join("s2.jsonl"), &[line("goodbye")]);
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_reserialized_copy_with_other_key_order_is_deduped() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("aa").join("s1.jsonl"),
+            &[r#"{"id":"a1","timestamp":"2025-01-01T10:00:00Z","message":{"role":"assistant","model":"m","usage":{"input":10,"output":1}}}"#.to_string()],
+        );
+        write_lines(
+            &sessions.join("bb").join("s1.jsonl"),
+            &[r#"{"timestamp":"2025-01-01T10:00:00Z","message":{"usage":{"output":1,"input":10},"model":"m","role":"assistant"},"id":"a1"}"#.to_string()],
+        );
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].project.as_deref(), Some("aa"));
+    }
+
+    #[tokio::test]
+    async fn test_content_differing_beyond_f64_precision_both_count() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let line = |n: &str| {
+            format!(
+                r#"{{"id":"a1","timestamp":"2025-01-01T10:00:00Z","message":{{"role":"assistant","model":"m","seq":{n},"usage":{{"input":10,"output":1}}}}}}"#
+            )
+        };
+        write_lines(
+            &sessions.join("p1").join("s1.jsonl"),
+            &[line("18446744073709551616")],
+        );
+        write_lines(
+            &sessions.join("p2").join("s2.jsonl"),
+            &[line("18446744073709551617")],
+        );
+        assert_eq!(load_all(sessions).await.len(), 2);
+
+        // Big integers inside strings are not number tokens.
+        assert!(lossy_integer_tokens(r#"{"a":"18446744073709551616\" 1"}"#).is_empty());
+        assert_eq!(
+            lossy_integer_tokens(
+                r#"{"b":-99999999999999999999,"a":[18446744073709551616,1,2.5e3]}"#
+            ),
+            ["-99999999999999999999", "18446744073709551616"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unrepresentable_unrelated_field_keeps_entry() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("p1").join("s1.jsonl"),
+            &[r#"{"id":"a1","timestamp":"2025-01-01T10:00:00Z","metadata":1e400,"message":{"role":"assistant","model":"m","usage":{"input":10,"output":1}}}"#.to_string()],
+        );
+        assert_eq!(load_all(sessions).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_within_one_file_counts_once() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let entry = entry_with_id("a1", "2025-01-01T10:00:00Z", 100);
+        write_lines(
+            &sessions.join("p1").join("s1.jsonl"),
+            &[entry.clone(), entry.clone(), entry],
+        );
+        assert_eq!(load_all(sessions).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_numeric_and_string_ids_do_not_collide() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let usage = r#""message":{"role":"assistant","model":"m","usage":{"input":10,"output":1}}"#;
+        write_lines(
+            &sessions.join("p1").join("s1.jsonl"),
+            &[format!(
+                r#"{{"id":42,"timestamp":"2025-01-01T10:00:00Z",{usage}}}"#
+            )],
+        );
+        write_lines(
+            &sessions.join("p2").join("s2.jsonl"),
+            &[format!(
+                r#"{{"id":"42","timestamp":"2025-01-01T10:00:00Z",{usage}}}"#
+            )],
+        );
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn test_session_suffix_stripped_only_from_file_component() {
+        let root = Path::new("/sessions");
+        let (_, file) = session_location(root, &root.join("proj").join("sample.jsonl"));
+        assert_eq!(file, "sample");
+        let (_, nested) = session_location(
+            root,
+            &root.join("proj").join("sample.jsonl").join("agent.jsonl"),
+        );
+        assert_eq!(nested, "sample.jsonl");
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_session_location_keeps_positions_for_non_utf8() {
@@ -811,6 +1105,31 @@ mod tests {
         assert_eq!(entries.len(), 2);
     }
 
+    #[tokio::test]
+    async fn test_omp_loader_uses_omp_prefix() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("proj").join("s1.jsonl"),
+            &[entry_with_id("a1", "2025-01-01T10:00:00Z", 100)],
+        );
+        let loader = omp_loader(sessions.clone());
+        let entries = collect_ok(loader.load_entries()).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].model.as_str(), "[omp] m");
+        assert_eq!(entries[0].tokens.input_tokens, 100);
+
+        // Same directory through the Pi loader keeps the Pi prefix.
+        let pi_entries = load_all(sessions).await;
+        assert_eq!(pi_entries[0].model.as_str(), "[pi] m");
+    }
+
+    #[tokio::test]
+    async fn test_omp_missing_dir_is_empty() {
+        let loader = omp_loader(PathBuf::from("/tmp/nonexistent-omp-dir"));
+        assert!(collect_ok(loader.load_entries()).await.is_empty());
+    }
+
     /// Both OMP entry shapes: an assistant `message` and a top-level
     /// `model_usage` record (format from oh-my-pi `docs/session.md`).
     const OMP_FIXTURE: &str = r#"{"type":"session","version":3,"id":"sess","timestamp":"2026-12-01T09:59:00.000Z","cwd":"/work"}
@@ -828,9 +1147,7 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, OMP_FIXTURE).unwrap();
 
-        let loader = OmpDataLoader {
-            sessions_dir: sessions,
-        };
+        let loader = omp_loader(sessions);
         let entries = collect_ok(loader.load_entries()).await;
         assert_eq!(entries.len(), 3);
         let input: u64 = entries.iter().map(|e| e.tokens.input_tokens).sum();
@@ -855,9 +1172,7 @@ mod tests {
                 r#"{"id":"b","timestamp":"2026-12-01T10:01:00Z","message":{"role":"assistant","provider":"openrouter","model":"openrouter/auto","usage":{"input":10,"output":1}}}"#.to_string(),
             ],
         );
-        let omp = OmpDataLoader {
-            sessions_dir: sessions.clone(),
-        };
+        let omp = omp_loader(sessions.clone());
         let omp_models: Vec<String> = collect_ok(omp.load_entries())
             .await
             .iter()
@@ -870,36 +1185,125 @@ mod tests {
         assert_eq!(load_all(sessions).await[0].model.as_str(), "[pi] gpt-4o");
     }
 
+    #[tokio::test]
+    async fn test_model_usage_and_message_sharing_id_both_count() {
+        // Same id, timestamp and usage, but one is a transcript message and the
+        // other a model_usage record: different record kinds never dedupe.
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("p").join("s.jsonl"),
+            &[
+                r#"{"type":"message","id":"x","timestamp":"2026-12-01T10:00:00Z","message":{"role":"assistant","provider":"anthropic","model":"m","usage":{"input":10,"output":1}}}"#.to_string(),
+                r#"{"type":"model_usage","id":"x","timestamp":"2026-12-01T10:00:00Z","provider":"anthropic","model":"m","usage":{"input":10,"output":1}}"#.to_string(),
+            ],
+        );
+        assert_eq!(
+            collect_ok(omp_loader(sessions).load_entries()).await.len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn test_model_usage_dedupe_uses_whole_record() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let rec = |purpose: &str| {
+            format!(
+                r#"{{"type":"model_usage","id":"u1","timestamp":"2026-12-01T10:00:00Z","purpose":"{purpose}","provider":"anthropic","model":"m","usage":{{"input":10,"output":1}}}}"#
+            )
+        };
+        // A copied record (other file, other key order) counts once ...
+        write_lines(&sessions.join("a").join("s.jsonl"), &[rec("title")]);
+        write_lines(
+            &sessions.join("b").join("s.jsonl"),
+            &[r#"{"usage":{"output":1,"input":10},"model":"m","provider":"anthropic","purpose":"title","timestamp":"2026-12-01T10:00:00Z","id":"u1","type":"model_usage"}"#.to_string()],
+        );
+        // ... while a record differing elsewhere (purpose) is distinct.
+        write_lines(&sessions.join("c").join("s.jsonl"), &[rec("compaction")]);
+        let entries = collect_ok(omp_loader(sessions).load_entries()).await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].project.as_deref(), Some("a"));
+    }
+
+    fn agent_dirs(root: &Path) -> (PathBuf, PathBuf) {
+        let pi = root.join("pi").join("sessions");
+        let omp = root.join("omp").join("sessions");
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::create_dir_all(&omp).unwrap();
+        (pi, omp)
+    }
+
     #[cfg(unix)]
-    #[test]
-    fn test_omp_shares_root_with_symlinked_pi() {
+    #[tokio::test]
+    async fn test_same_root_is_loaded_once_by_omp() {
         let dir = TempDir::new().unwrap();
         let pi_agent = dir.path().join("pi").join("agent");
-        std::fs::create_dir_all(pi_agent.join("sessions")).unwrap();
+        write_lines(
+            &pi_agent.join("sessions").join("proj").join("s.jsonl"),
+            &[
+                r#"{"type":"model_usage","id":"u","timestamp":"2026-12-01T10:00:00Z","provider":"anthropic","model":"m","usage":{"input":7,"output":1}}"#.to_string(),
+                entry_with_id("a1", "2026-12-01T10:01:00Z", 100),
+            ],
+        );
         std::fs::create_dir_all(dir.path().join("omp")).unwrap();
         let omp_agent = dir.path().join("omp").join("agent");
         std::os::unix::fs::symlink(&pi_agent, &omp_agent).unwrap();
 
-        let pi = DataLoader {
-            sessions_dir: pi_agent.join("sessions"),
-        };
-        let omp = OmpDataLoader {
-            sessions_dir: omp_agent.join("sessions"),
-        };
-        assert!(omp.shares_root_with(&pi));
+        let resolved = resolve_overlap(
+            pi_loader(pi_agent.join("sessions")),
+            omp_loader(omp_agent.join("sessions")),
+        );
+        assert!(resolved.pi.is_none());
+        assert!(resolved.note.is_some());
+        // OMP keeps model_usage records, which Pi parsing would have dropped.
+        let entries = collect_ok(resolved.omp.load_entries()).await;
+        assert_eq!(entries.len(), 2);
+    }
 
-        let separate = OmpDataLoader {
-            sessions_dir: dir.path().join("other").join("sessions"),
-        };
-        std::fs::create_dir_all(separate.sessions_dir()).unwrap();
-        assert!(!separate.shares_root_with(&pi));
-        // Missing roots never match, even if equal as paths.
-        let missing = DataLoader {
-            sessions_dir: dir.path().join("missing"),
-        };
-        let missing_omp = OmpDataLoader {
-            sessions_dir: dir.path().join("missing"),
-        };
-        assert!(!missing_omp.shares_root_with(&missing));
+    #[tokio::test]
+    async fn test_nested_roots_are_not_double_counted() {
+        for omp_inside_pi in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let (outer, _) = agent_dirs(dir.path());
+            let inner = outer.join("proj-x").join("nested").join("sessions");
+            write_lines(
+                &outer.join("proj").join("s.jsonl"),
+                &[entry_with_id("o1", "2026-12-01T10:00:00Z", 10)],
+            );
+            write_lines(
+                &inner.join("p2").join("s.jsonl"),
+                &[entry_with_id("i1", "2026-12-01T10:00:00Z", 20)],
+            );
+            let (pi, omp) = if omp_inside_pi {
+                (pi_loader(outer.clone()), omp_loader(inner.clone()))
+            } else {
+                (pi_loader(inner.clone()), omp_loader(outer.clone()))
+            };
+            let resolved = resolve_overlap(pi, omp);
+            assert!(resolved.note.is_some());
+            let mut all = collect_ok(resolved.pi.as_ref().unwrap().load_entries()).await;
+            all.extend(collect_ok(resolved.omp.load_entries()).await);
+            let input: u64 = all.iter().map(|e| e.tokens.input_tokens).sum();
+            assert_eq!(
+                input,
+                30,
+                "omp_inside_pi={omp_inside_pi}: {:?}",
+                models(&all)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_separate_or_missing_roots_are_untouched() {
+        let dir = TempDir::new().unwrap();
+        let (pi, omp) = agent_dirs(dir.path());
+        let resolved = resolve_overlap(pi_loader(pi), omp_loader(omp));
+        assert!(resolved.pi.is_some() && resolved.note.is_none());
+        assert!(resolved.omp.exclude.is_none());
+
+        let missing = dir.path().join("missing");
+        let resolved = resolve_overlap(pi_loader(missing.clone()), omp_loader(missing));
+        assert!(resolved.pi.is_some() && resolved.note.is_none());
     }
 }

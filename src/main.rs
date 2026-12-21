@@ -6,9 +6,9 @@ use ccstat::{
         filter_monthly_data,
     },
     cli::{
-        BlocksArgs, Cli, Command, McpArgs, Provider, QuotaArgs, Report, ServeArgs, WeeklyArgs,
-        is_statusline_command, parse_date_filter, parse_weekday, resolve_provider_report,
-        validate_provider_report,
+        BlocksArgs, Cli, Command, McpArgs, PromptAction, Provider, QuotaAction, QuotaArgs,
+        QuotaPromptArgs, Report, ServeArgs, WeeklyArgs, is_statusline_command, parse_date_filter,
+        parse_weekday, resolve_provider_report, validate_provider_report,
     },
     cost_calculator::CostCalculator,
     data_loader::DataLoader,
@@ -216,6 +216,9 @@ async fn handle_serve_command(args: &ServeArgs) -> Result<()> {
 }
 
 async fn handle_quota_command(cli: &Cli, args: &QuotaArgs) -> Result<()> {
+    if let Some(QuotaAction::Prompt(prompt_args)) = &args.action {
+        return handle_quota_prompt_command(cli, args, prompt_args).await;
+    }
     let config = QuotaConfig::load(args.config.as_deref())?;
     let engine = QuotaEngine::with_default_providers(config.clone());
     let filter = args.provider.into_kind();
@@ -269,6 +272,133 @@ async fn handle_quota_command(cli: &Cli, args: &QuotaArgs) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+async fn handle_quota_prompt_command(
+    cli: &Cli,
+    args: &QuotaArgs,
+    prompt_args: &QuotaPromptArgs,
+) -> Result<()> {
+    use ccstat::quota::{
+        load_prompt_template, prompt_template_path, render_kickoff_prompt, reset_prompt_template,
+        save_prompt_template,
+    };
+
+    let path = prompt_template_path(args.config.as_deref());
+    match &prompt_args.action {
+        None => {
+            let config = QuotaConfig::load(args.config.as_deref())?;
+            let engine = QuotaEngine::with_default_providers(config.clone());
+            let snapshot = engine
+                .collect(args.provider.into_kind(), args.no_cache)
+                .await?;
+            let template = load_prompt_template(&path)?;
+            let prompt = render_kickoff_prompt(&template.template, &snapshot, chrono::Utc::now());
+            if cli.json {
+                let out = serde_json::json!({
+                    "prompt": prompt,
+                    "template_path": template.path,
+                    "custom": template.custom,
+                    "generated_at": snapshot.generated_at,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{prompt}");
+            }
+        }
+        Some(PromptAction::Show) => {
+            let template = load_prompt_template(&path)?;
+            if cli.json {
+                let out = serde_json::json!({
+                    "template_path": template.path,
+                    "custom": template.custom,
+                    "template": template.template,
+                    "default_template": ccstat::quota::DEFAULT_PROMPT_TEMPLATE,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print!("{}", template.template);
+            }
+        }
+        Some(PromptAction::Path) => println!("{}", path.display()),
+        Some(PromptAction::Set { text, file }) => {
+            let body = match (text, file) {
+                (Some(text), _) => text.clone(),
+                (None, Some(file)) if file.as_os_str() != "-" => std::fs::read_to_string(file)?,
+                _ => {
+                    if is_terminal::is_terminal(std::io::stdin()) {
+                        return Err(CcstatError::InvalidArgument(
+                            "pass --text, a file, or pipe the template on stdin".to_string(),
+                        ));
+                    }
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                    buf
+                }
+            };
+            save_prompt_template(&path, &body)?;
+            eprintln!("Saved tokenmaxx prompt template to {}", path.display());
+        }
+        Some(PromptAction::Reset) => {
+            if reset_prompt_template(&path)? {
+                eprintln!(
+                    "Removed {}; the default prompt applies again",
+                    path.display()
+                );
+            } else {
+                eprintln!("No custom prompt template; the default already applies");
+            }
+        }
+        Some(PromptAction::Edit) => {
+            let template = load_prompt_template(&path)?;
+            if !template.custom {
+                save_prompt_template(&path, &template.template)?;
+            }
+            open_in_editor(&path)?;
+            // An emptied file falls back to the default; say so instead of failing.
+            if !load_prompt_template(&path)?.custom {
+                eprintln!("The template is empty; the default prompt applies");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Open `path` in `$VISUAL`/`$EDITOR` (default `vi`, or `notepad` on Windows) and wait.
+fn open_in_editor(path: &std::path::Path) -> Result<()> {
+    let editor = ["VISUAL", "EDITOR"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_string()
+            } else {
+                "vi".to_string()
+            }
+        });
+
+    // Run through the shell so editors configured with flags (`code --wait`) work.
+    let status = if cfg!(windows) {
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(&editor)
+            .arg(path)
+            .status()?
+    } else {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("sh")
+            .arg(path)
+            .status()?
+    };
+    if !status.success() {
+        return Err(CcstatError::InvalidArgument(format!(
+            "editor `{editor}` exited with {status}"
+        )));
+    }
     Ok(())
 }
 
@@ -570,10 +700,12 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
 
     // --- Generic providers ---
     macro_rules! load_generic {
-        ($loader_ty:ty, $name:expr) => {{
+        ($loader_ty:ty, $name:expr) => {
+            load_generic!(@loaded <$loader_ty>::new().await, $name)
+        };
+        (@loaded $loader:expr, $name:expr) => {{
             let sp = false;
-            let loader = <$loader_ty>::new().await;
-            match loader {
+            match $loader {
                 Ok(loader) => {
                     let pricing_fetcher = Arc::new(PricingFetcher::new(false).await);
                     let cost_calculator = Arc::new(CostCalculator::new(pricing_fetcher));
@@ -605,14 +737,26 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
     load_generic!(ccstat_provider_codex::DataLoader, "codex");
     load_generic!(ccstat_provider_opencode::DataLoader, "opencode");
     load_generic!(ccstat_provider_amp::DataLoader, "amp");
-    load_generic!(ccstat_provider_pi::DataLoader, "pi");
-    if omp_duplicates_pi().await {
-        warn!(
-            "Skipping omp provider: its sessions directory is the same as pi's, \
-             so its usage is already counted under pi"
-        );
-    } else {
-        load_generic!(ccstat_provider_pi::OmpDataLoader, "omp");
+    // Pi and OMP roots can overlap (a symlinked or nested agent directory);
+    // resolve that so no session file is read by both.
+    match (
+        ccstat_provider_pi::DataLoader::new().await,
+        ccstat_provider_pi::OmpDataLoader::new().await,
+    ) {
+        (Ok(pi), Ok(omp)) => {
+            let resolved = ccstat_provider_pi::resolve_overlap(pi, omp);
+            if let Some(note) = resolved.note {
+                warn!("{note}");
+            }
+            if let Some(pi) = resolved.pi {
+                load_generic!(@loaded Ok::<_, CcstatError>(pi), "pi");
+            }
+            load_generic!(@loaded Ok::<_, CcstatError>(resolved.omp), "omp");
+        }
+        (pi, omp) => {
+            load_generic!(@loaded pi, "pi");
+            load_generic!(@loaded omp, "omp");
+        }
     }
 
     // Sort deterministically for stable output
@@ -669,19 +813,6 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Whether the Pi and OMP sessions roots resolve to the same directory (for
-/// example `~/.omp/agent` symlinked to `~/.pi/agent`), in which case the `all`
-/// report must load only one of them.
-async fn omp_duplicates_pi() -> bool {
-    match (
-        ccstat_provider_pi::DataLoader::new().await,
-        ccstat_provider_pi::OmpDataLoader::new().await,
-    ) {
-        (Ok(pi), Ok(omp)) => omp.shares_root_with(&pi),
-        _ => false,
-    }
 }
 
 // ---------------------------------------------------------------------------
