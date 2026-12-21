@@ -753,7 +753,7 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
     load_generic!(ccstat_provider_opencode::DataLoader, "opencode");
     load_generic!(ccstat_provider_amp::DataLoader, "amp");
     // Pi and OMP roots can overlap (a symlinked or nested agent directory);
-    // resolve that so no session file is read by both.
+    // resolve that so no model call is counted twice.
     match (
         ccstat_provider_pi::DataLoader::new().await,
         ccstat_provider_pi::OmpDataLoader::new().await,
@@ -764,19 +764,15 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
                 warn!("{note}");
             }
             // Pi stages the copies its report counts (after the report filter);
-            // they are committed, and so skipped by OMP, only if Pi's report
+            // they (and the messages of files Pi read) are skipped by OMP only if Pi's report
             // succeeded.
-            if let Some(pi) = resolved.pi {
-                load_generic!(@hooked Ok::<_, CcstatError>(pi), "pi",
-                |pi_loader, report_filter| {
-                    pi_loader.stage_copies_matching(report_filter.clone());
-                },
-                {
-                    if let Some(copies) = &resolved.copies {
-                        copies.commit();
-                    }
-                });
-            }
+            load_generic!(@hooked Ok::<_, CcstatError>(resolved.pi), "pi",
+            |pi_loader, report_filter| {
+                pi_loader.stage_copies_matching(report_filter.clone());
+            },
+            {
+                resolved.copies.commit();
+            });
             load_generic!(@loaded Ok::<_, CcstatError>(resolved.omp), "omp");
         }
         (pi, omp) => {
