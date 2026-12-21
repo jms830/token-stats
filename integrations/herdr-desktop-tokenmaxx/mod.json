@@ -10,8 +10,15 @@
     {
       "title": "Tokenmaxx: Open Quota Dashboard",
       "command": "mod.open",
-      "args": { "name": "tokenmaxx" },
+      "args": {
+        "name": "tokenmaxx"
+      },
       "words": "quota tokens pacing headroom push maxx"
+    },
+    {
+      "title": "Tokenmaxx: Edit Kickoff Prompt",
+      "command": "tokenmaxx.prompt",
+      "words": "prompt kickoff template edit tokenmaxx"
     },
     {
       "title": "Tokenmaxx: Refresh Quota Now",

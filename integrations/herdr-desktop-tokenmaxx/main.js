@@ -1,10 +1,11 @@
 // Native Herdr Desktop (dev.herdr.app) GPUI mod for `ccstat quota`.
 // Supports both compact sidebar placement (`view: "sidebar"`) and full
 // interactive overlay details (`view: "overlay"`), clickable toasts, and
-// one-click kickoff prompt copy.
+// one-click kickoff prompt copy, and an in-app editor for the kickoff prompt
+// template (shared with Pi and the Herdr TUI plugin through `ccstat quota prompt`).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Popup } from "gpui-base";
+import { v_flex, h_flex, Popup, TextareaState, Textarea } from "gpui-base";
 import {
   exec,
   readTextFile,
@@ -24,6 +25,7 @@ import {
   nextCommand,
 } from "herdr";
 import {
+  alertDeliveryPlan,
   buildKickoffPrompt,
   buildVerdicts,
   classifySummary,
@@ -36,24 +38,33 @@ import {
   groupQuotaByLogin,
   paceTickPct,
   parseQuotaSnapshot,
+  resolveQuotaTarget,
+  dialogTargetSource,
+  targetLabel,
+  labelToastForTarget,
   stateColorKey,
 } from "./quota-logic.js";
 
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
-const MACHINE_KEY = "tokenmaxx:machine";
+const TARGET_KEY = "tokenmaxx:target";
 
-function loadPersistedAlertState() {
+// Cooldown state is kept per machine, so one machine's alert never mutes another's.
+function alertStorageKey(machine) {
+  return machine ? `${ALERT_STORAGE_KEY}:${machine}` : ALERT_STORAGE_KEY;
+}
+
+function loadPersistedAlertState(machine) {
   try {
-    const raw = localStorage.getItem(ALERT_STORAGE_KEY);
+    const raw = localStorage.getItem(alertStorageKey(machine));
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
 }
 
-function savePersistedAlertState(state) {
+function savePersistedAlertState(machine, state) {
   try {
-    localStorage.setItem(ALERT_STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(alertStorageKey(machine), JSON.stringify(state));
   } catch {}
 }
 
@@ -65,7 +76,18 @@ export default class TokenmaxxMod extends View {
     this.copied = false;
     this.fetchSeq = 0;
     this.lastAlertState = null;
-    this.lastDockBadge = null;
+    // `undefined` (not null) so a new card's first evaluation always writes the
+    // app-wide badge, clearing one a replaced card may have left behind.
+    this.lastDockBadge = undefined;
+    this.dialogTarget = null;
+    // Kickoff prompt rendered by ccstat from the user's template (null until loaded,
+    // or when this ccstat predates `quota prompt`; the built-in text is used then).
+    this.promptText = null;
+    this.editingPrompt = false;
+    this.promptInfo = null;
+    this.promptState = null;
+    this.promptBusy = false;
+    this.promptNote = null;
     this.menuOpen = false;
     this.menuClosedAt = 0;
     // The dialog takes the keyboard for R / C / Esc.
@@ -79,14 +101,22 @@ export default class TokenmaxxMod extends View {
       this.handle.focus();
     }
 
-    // The palette opens the dialog without layout props; it reads the sidebar's machine from here.
+    // The palette opens the dialog without layout props; it reads the sidebar's
+    // target ({ machine, ccstatBin }) from here, once, when it opens.
+    // The entry is stamped and re-stamped every tick, so a palette dialog
+    // ignores a target left behind by a sidebar that is no longer mounted.
     if (this.isSidebarMode()) {
-      setShared(MACHINE_KEY, this.machine());
+      this.publishTarget();
+    } else {
+      this.target();
     }
 
-    this.lastAlertState = loadPersistedAlertState();
+    this.lastAlertState = loadPersistedAlertState(this.target().machine);
 
     cx.timer.every(30_000, (tickCx) => {
+      if (this.isSidebarMode()) {
+        this.publishTarget();
+      }
       if (window()?.visible === false) {
         return;
       }
@@ -107,11 +137,34 @@ export default class TokenmaxxMod extends View {
           this.refresh(cmdCx, { live: true, checkAlerts: true });
         } else if (command === "alert") {
           this.refresh(cmdCx, { live: true, checkAlerts: true, forceAlert: true });
+        } else if (command === "prompt" && this.isToastOwner()) {
+          // One instance (the sidebar card) answers the palette entry.
+          this.openPromptDialog();
         }
       }
     });
 
+    if (this.isPromptDialog()) {
+      this.openPromptEditor(cx);
+      return;
+    }
+
     this.refresh(cx, { live: false, checkAlerts: true });
+  }
+
+  isPromptDialog() {
+    return props()?.view === "prompt";
+  }
+
+  openPromptDialog() {
+    const own = props() ?? {};
+    openOverlay({
+      mod: "tokenmaxx",
+      props: { view: "prompt", ccstatBin: own.ccstatBin ?? null, machine: own.machine ?? null },
+      kind: "dialog",
+      width: 680,
+      height: 460,
+    });
   }
 
   isSidebarMode() {
@@ -125,23 +178,42 @@ export default class TokenmaxxMod extends View {
     return p.toastOwner === true || (p.view === "sidebar" && p.toastOwner !== false);
   }
 
-  ccstatBin() {
-    return props()?.ccstatBin || "ccstat";
+  publishTarget() {
+    const p = props() ?? {};
+    setShared(TARGET_KEY, {
+      machine: p.machine ?? null,
+      ccstatBin: p.ccstatBin ?? null,
+      seenAt: Date.now(),
+    });
   }
 
-  // A Herdr machine name: run ccstat there instead of on the computer showing the window.
-  // A dialog opened by a card carries the card's machine, even when it is null (local);
-  // only a dialog opened without it (from the palette) falls back to the sidebar's.
-  machine() {
+  // Where ccstat runs: `{ machine, ccstatBin, error }` (see resolveQuotaTarget).
+  // A sidebar card follows its own props. A dialog resolves its target once, when
+  // it opens, and keeps it: one opened by a card carries that card's machine (even
+  // null, i.e. local); one opened from the palette takes the shared sidebar target.
+  target() {
     const p = props() ?? {};
-    if ("machine" in p || this.isSidebarMode()) {
-      return p.machine || null;
+    if (this.isSidebarMode()) {
+      return resolveQuotaTarget(p);
     }
-    return shared(MACHINE_KEY) || null;
+    if (!this.dialogTarget) {
+      this.dialogTarget = resolveQuotaTarget(
+        dialogTargetSource(p, shared(TARGET_KEY), Date.now()),
+      );
+    }
+    return this.dialogTarget;
   }
 
   refresh(cx, { live = false, checkAlerts = true, forceAlert = false } = {}) {
     const seq = ++this.fetchSeq;
+    const target = this.target();
+    if (target.error) {
+      // Never exec with an invalid machine: Herdr would run it locally instead.
+      this.loading = false;
+      this.error = target.error;
+      cx.notify();
+      return;
+    }
     this.loading = true;
     cx.notify();
 
@@ -152,7 +224,7 @@ export default class TokenmaxxMod extends View {
 
       try {
         // ccstat keeps its own short cache, so a remote machine skips this local file and asks ccstat directly.
-        if (!live && !this.machine()) {
+        if (!live && !target.machine) {
           const userHome = home().replace(/\\/g, "/").replace(/\/$/, "");
           const platform = window()?.platform;
           const candidates =
@@ -181,7 +253,7 @@ export default class TokenmaxxMod extends View {
 
         if (!parsed) {
           const args = live ? ["quota", "--json", "--no-cache"] : ["quota", "--json"];
-          const res = await exec(this.ccstatBin(), args, { timeout: 15_000, on: this.machine() });
+          const res = await exec(target.ccstatBin, args, { timeout: 15_000, on: target.machine });
           if (res.code === 0 && res.stdout) {
             parsed = parseQuotaSnapshot(res.stdout, Date.now());
           } else {
@@ -200,6 +272,9 @@ export default class TokenmaxxMod extends View {
       if (parsed) {
         this.snapshot = parsed;
         this.error = null;
+        if (!this.isSidebarMode()) {
+          this.loadPromptText(asyncCx);
+        }
         if (checkAlerts || forceAlert) {
           this.applyAlerts(parsed, { force: forceAlert });
         }
@@ -210,8 +285,215 @@ export default class TokenmaxxMod extends View {
     });
   }
 
+  /** Run `ccstat <args>`; resolves { ok, stdout, error }. Never throws. */
+  async runCcstat(args) {
+    const target = this.target();
+    if (target.error) return { ok: false, stdout: "", error: target.error };
+    try {
+      const res = await exec(target.ccstatBin, args, { timeout: 15_000, on: target.machine });
+      if (res.code === 0) return { ok: true, stdout: res.stdout || "", error: null };
+      return {
+        ok: false,
+        stdout: "",
+        error: (res.stderr || res.stdout || `ccstat exited ${res.code}`).trim(),
+      };
+    } catch (err) {
+      return { ok: false, stdout: "", error: err?.message ? String(err.message) : String(err) };
+    }
+  }
+
+  /** Fill the kickoff prompt from the cached snapshot and the user's template. */
+  loadPromptText(cx) {
+    cx.spawn(async (asyncCx) => {
+      const res = await this.runCcstat(["quota", "prompt"]);
+      this.promptText = res.ok && res.stdout.trim() ? res.stdout.trim() : null;
+      asyncCx.notify();
+    });
+  }
+
+  openPromptEditor(cx) {
+    this.editingPrompt = true;
+    this.promptBusy = true;
+    this.promptNote = null;
+    cx.notify();
+    cx.spawn(async (asyncCx) => {
+      const res = await this.runCcstat(["--json", "quota", "prompt", "show"]);
+      this.promptBusy = false;
+      let info = null;
+      if (res.ok) {
+        try {
+          info = JSON.parse(res.stdout);
+        } catch {}
+      }
+      if (!info || typeof info.template !== "string") {
+        this.promptNote = {
+          error: true,
+          text: res.error || "This ccstat has no `quota prompt` command. Update ccstat, then try again.",
+        };
+        asyncCx.notify();
+        return;
+      }
+      this.promptInfo = info;
+      if (!this.promptState) {
+        this.promptState = TextareaState.new({ value: info.template, rows: 12 });
+      } else {
+        this.promptState.set_value(info.template);
+      }
+      this.promptState.focus();
+      asyncCx.notify();
+    });
+  }
+
+  closePromptEditor(cx) {
+    const overlay = props()?.overlay;
+    if (this.isPromptDialog() && overlay) {
+      closeOverlay(overlay);
+      return;
+    }
+    this.editingPrompt = false;
+    this.promptNote = null;
+    this.promptState?.blur();
+    // Hand R / C / Esc back to the dialog.
+    if (!this.isSidebarMode()) this.handle?.focus();
+    cx.notify();
+  }
+
+  savePrompt(cx, { reset = false } = {}) {
+    if (this.promptBusy) return;
+    const text = reset ? "" : (this.promptState?.value() ?? "");
+    const resetting = reset || text.trim() === "";
+    this.promptBusy = true;
+    this.promptNote = null;
+    cx.notify();
+    cx.spawn(async (asyncCx) => {
+      // `--text=` keeps text that starts with "-" from being read as a flag.
+      const res = await this.runCcstat(
+        resetting ? ["quota", "prompt", "reset"] : ["quota", "prompt", "set", `--text=${text}`],
+      );
+      this.promptBusy = false;
+      if (!res.ok) {
+        this.promptNote = { error: true, text: res.error };
+        asyncCx.notify();
+        return;
+      }
+      if (resetting && this.promptInfo) {
+        this.promptState?.set_value(this.promptInfo.default_template);
+      }
+      this.promptInfo = this.promptInfo
+        ? {
+            ...this.promptInfo,
+            custom: !resetting,
+            template: resetting ? this.promptInfo.default_template : text,
+          }
+        : this.promptInfo;
+      this.promptNote = {
+        error: false,
+        text: resetting
+          ? "Reset to the default prompt."
+          : text.includes("{{targets}}")
+            ? "Saved. Pi and the Herdr plugin use this prompt too."
+            : "Saved, but without {{targets}} the prompt won't list quota windows.",
+      };
+      this.loadPromptText(asyncCx);
+      asyncCx.notify();
+    });
+  }
+
+  renderPromptEditor(t, actionButton) {
+    const info = this.promptInfo;
+    return v_flex()
+      .id("tm-prompt-editor")
+      .flex_1()
+      .min_h(0)
+      .gap(8)
+      .p(12)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            div()
+              .font_semibold()
+              .text_size(12.5)
+              .text_color(t.foreground)
+              .child(info ? (info.custom ? "Kickoff prompt (custom)" : "Kickoff prompt (default)") : "Kickoff prompt"),
+          )
+          .child(
+            div()
+              .truncate()
+              .min_w(0)
+              .text_size(11)
+              .text_color(t.dim)
+              .child(info?.template_path ?? ""),
+          ),
+      )
+      .child(
+        div()
+          .text_size(11.5)
+          .text_color(t.muted)
+          .child("{{targets}} becomes the list of quota windows to spend. Clear it all to go back to the default."),
+      )
+      .child(
+        this.promptState
+          ? div()
+              .id("tm-prompt-textarea")
+              .flex_1()
+              .min_h(0)
+              .p(8)
+              .rounded(6)
+              .border_1()
+              .border_color(t.input)
+              .bg(t.background)
+              .cursor_text()
+              .child(Textarea.new(this.promptState).size_full().text_size(12).text_color(t.foreground))
+          : div()
+              .flex_1()
+              .p(8)
+              .text_size(12)
+              .text_color(t.dim)
+              .child(this.promptBusy ? "Loading template…" : ""),
+      )
+      .when(Boolean(this.promptNote), (el) =>
+        el.child(
+          div()
+            .text_size(11.5)
+            .text_color(this.promptNote.error ? t.blocked : t.done)
+            .child(this.promptNote.text),
+        ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .justify_end()
+          .child(
+            actionButton("tm-prompt-reset", "Reset to Default", false, (_e, cx) =>
+              this.savePrompt(cx, { reset: true }),
+            ),
+          )
+          .child(actionButton("tm-prompt-cancel", "Close", false, (_e, cx) => this.closePromptEditor(cx)))
+          .child(
+            actionButton(
+              "tm-prompt-save",
+              this.promptBusy ? "Saving…" : "Save Prompt",
+              true,
+              (_e, cx) => this.savePrompt(cx),
+            ),
+          ),
+      );
+  }
+
   applyAlerts(snapshot, { force = false } = {}) {
-    if (!this.isToastOwner() && !force) {
+    const plan = alertDeliveryPlan({
+      toastOwner: this.isToastOwner(),
+      dockBadge: props()?.dockBadge,
+      force,
+    });
+    if (!plan.evaluate) {
       return;
     }
 
@@ -220,16 +502,26 @@ export default class TokenmaxxMod extends View {
       nowMs: Date.now(),
       force,
     });
-    this.lastAlertState = evaluation.nextState;
-    savePersistedAlertState(evaluation.nextState);
 
-    if (props()?.dockBadge === true && evaluation.dockBadge !== this.lastDockBadge) {
+    if (plan.badge && evaluation.dockBadge !== this.lastDockBadge) {
       this.lastDockBadge = evaluation.dockBadge;
       setBadge(evaluation.dockBadge);
     }
 
+    // A badge-only card must not consume the toast owner's cooldown state.
+    if (!plan.toast) {
+      return;
+    }
+    this.lastAlertState = evaluation.nextState;
+    savePersistedAlertState(this.target().machine, evaluation.nextState);
+
     if (evaluation.toast) {
-      notify(evaluation.toast);
+      // Herdr's toast action (mod.open) can't carry props, so the dialog it opens
+      // takes the shared target: re-stamp ours first, and name a remote machine.
+      if (this.isSidebarMode()) {
+        this.publishTarget();
+      }
+      notify(labelToastForTarget(evaluation.toast, this.target()));
       if (evaluation.sound) {
         playSound(evaluation.sound);
       }
@@ -237,9 +529,11 @@ export default class TokenmaxxMod extends View {
   }
 
   openDetails() {
+    const own = props() ?? {};
     openOverlay({
       mod: "tokenmaxx",
-      props: { view: "overlay", ccstatBin: this.ccstatBin(), machine: this.machine() },
+      // Raw props: the dialog re-validates them, so a bad `machine` errors there too.
+      props: { view: "overlay", ccstatBin: own.ccstatBin ?? null, machine: own.machine ?? null },
       kind: "dialog",
       width: 760,
       height: 700,
@@ -295,11 +589,15 @@ export default class TokenmaxxMod extends View {
                   .font_semibold()
                   .text_color(t.foreground)
                   .child(
-                    this.error
-                      ? "Quota: check ccstat"
-                      : this.snapshot
-                        ? summary.headline
-                        : "Loading quota…",
+                    `${this.target().machine ? `[${this.target().machine}] ` : ""}${
+                      this.error
+                        ? this.target().error
+                          ? "Quota: fix machine prop"
+                          : "Quota: check ccstat"
+                        : this.snapshot
+                          ? summary.headline
+                          : "Loading quota…"
+                    }`,
                   ),
               ),
           )
@@ -351,7 +649,8 @@ export default class TokenmaxxMod extends View {
 
   copyPrompt(cx) {
     if (!this.snapshot) return;
-    cx.write_to_clipboard(buildKickoffPrompt(this.snapshot, Date.now()));
+    // ccstat's render of the user's template; the built-in text when this ccstat has none.
+    cx.write_to_clipboard(this.promptText ?? buildKickoffPrompt(this.snapshot, Date.now()));
     this.copied = true;
     cx.notify();
   }
@@ -364,7 +663,11 @@ export default class TokenmaxxMod extends View {
 
   onOverlayKey(e, cx) {
     const key = e.keystroke;
-    if (key === "escape") {
+    if (this.editingPrompt) {
+      // Letters belong to the prompt text box; Esc leaves the editor.
+      if (key !== "escape") return;
+      this.closePromptEditor(cx);
+    } else if (key === "escape") {
       if (this.menuOpen) this.closeMenu(cx);
       else if (props()?.overlay) closeOverlay(props().overlay);
     } else if (key === "r") {
@@ -448,6 +751,12 @@ export default class TokenmaxxMod extends View {
       .border_1()
       .border_color(t.input)
       .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
+      .child(
+        item("tm-edit-prompt", "Edit kickoff prompt", "Change the template Copy fills in", (_e, cx) => {
+          this.closeMenu(cx);
+          this.openPromptEditor(cx);
+        }),
+      )
       .child(
         item("tm-alert", "Send test alert", "Toast the current alerts now", (_e, cx) => {
           this.closeMenu(cx);
@@ -679,6 +988,8 @@ export default class TokenmaxxMod extends View {
     if (verdicts.modelCap.length > 0) {
       cards.push(this.renderVerdictCard(t, "cap", "MODEL CAP", t.blocked, verdicts.modelCap));
     }
+    // The prompt editor reuses the dialog's button style.
+    const actionButton = (id, label, primary, onClick) => this.button(t, id, label, { primary, onClick });
 
     return v_flex()
       .id("tokenmaxx-overlay")
@@ -707,7 +1018,7 @@ export default class TokenmaxxMod extends View {
                   .truncate()
                   .text_size(12)
                   .text_color(stale ? t.working : t.dim)
-                  .child(ageText),
+                  .child(`${targetLabel(this.target())} · ${ageText}`),
               ),
           )
           .child(
@@ -753,8 +1064,11 @@ export default class TokenmaxxMod extends View {
             .child(this.error),
         ),
       )
-      .when(cards.length > 0, (el) => el.child(h_flex().px(18).pb(14).gap(10).items_stretch().children(cards)))
-      .when(Boolean(snapshot) && cards.length === 0, (el) =>
+      .when(this.editingPrompt, (el) => el.child(this.renderPromptEditor(t, actionButton)))
+      .when(!this.editingPrompt && cards.length > 0, (el) =>
+        el.child(h_flex().px(18).pb(14).gap(10).items_stretch().children(cards)),
+      )
+      .when(!this.editingPrompt && Boolean(snapshot) && cards.length === 0, (el) =>
         el.child(
           div()
             .px(18)
@@ -764,7 +1078,7 @@ export default class TokenmaxxMod extends View {
             .child("Nothing to act on: every window is on pace."),
         ),
       )
-      .child(
+      .when(!this.editingPrompt, (el) => el.child(
         v_flex()
           .id("tm-list")
           .flex_1()
@@ -794,7 +1108,7 @@ export default class TokenmaxxMod extends View {
               ),
             ),
           ),
-      )
+      ))
       .child(
         h_flex()
           .px(18)
@@ -805,15 +1119,52 @@ export default class TokenmaxxMod extends View {
           .border_color(t.border)
           .text_size(11)
           .text_color(t.dim)
-          .child(div().flex_1().child("R refresh · C copy kickoff prompt · Esc close"))
+          .child(
+            div()
+              .flex_1()
+              .child(this.editingPrompt ? "Esc close the editor" : "R refresh · C copy kickoff prompt · Esc close"),
+          )
           .when(this.copied, (el) => el.child(div().text_color(t.ansi2).child("Kickoff prompt copied"))),
       );
+  }
+
+  renderPromptDialog(t) {
+    const button = (id, label, primary, onClick) =>
+      h_flex()
+        .id(id)
+        .h(28)
+        .px(10)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(primary ? t.solid : t.input)
+        .bg(primary ? t.solid : t.raised)
+        .text_size(12)
+        .font_medium()
+        .text_color(primary ? t.solid_foreground : t.foreground)
+        .cursor_pointer()
+        .hover((s) => s.opacity(0.88))
+        .on_click(onClick)
+        .child(label);
+    return v_flex()
+      .id("tokenmaxx-prompt-dialog")
+      .size_full()
+      .min_h(0)
+      .p(16)
+      .gap(12)
+      .bg(t.popover)
+      .text_size(13)
+      .child(div().text_size(16).font_semibold().text_color(t.foreground).child("Tokenmaxx Kickoff Prompt"))
+      .child(this.renderPromptEditor(t, button));
   }
 
   render() {
     const t = theme();
     if (this.isSidebarMode()) {
       return this.renderSidebarCard(t);
+    }
+    if (this.isPromptDialog()) {
+      return this.renderPromptDialog(t);
     }
     return this.renderOverlayView(t);
   }

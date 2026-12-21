@@ -2,19 +2,33 @@
 //!
 //! Reads usage from Hermes' SQLite state databases: `<home>/state.db` plus one
 //! `<home>/profiles/<name>/state.db` per profile, where `<home>` is
-//! `$HERMES_HOME` or `~/.hermes`.
+//! `$HERMES_HOME`, else Hermes' platform default: `~/.hermes` on macOS and
+//! Linux, `%LOCALAPPDATA%\hermes` on Windows (or the legacy
+//! `%USERPROFILE%\.hermes` when only that one exists). Hermes'
+//! `HERMES_DATA_DIR_SUFFIX` is appended to the default, as Hermes does.
 //!
 //! The finest grain Hermes records is `session_model_usage`: one row per
 //! session, model, billing route and task, holding cumulative token counts and
-//! a `first_seen` timestamp. It also covers auxiliary calls (title generation,
-//! compression, ...) that the `sessions` totals leave out, so it is preferred.
-//! Sessions without any `session_model_usage` row (older Hermes versions) fall
-//! back to their own `sessions` totals. Each row is attributed to the day it was
-//! first seen; Hermes does not keep per-call timestamps.
+//! a `first_seen` timestamp. Each row is attributed to the day it was first
+//! seen; Hermes does not keep per-call timestamps. Main-loop calls (no task,
+//! or one of [`SESSION_TASKS`]) add to both that table and the session's own
+//! `sessions` totals, while auxiliary calls (title generation, compression,
+//! vision, ...) are only in `session_model_usage`. So every row is counted,
+//! plus whatever a session's totals hold beyond the sum of its main-loop rows
+//! (usage recorded before Hermes kept per-model rows), per column, on the
+//! session's start day.
 //!
-//! Databases are opened read-only and never written to. A missing home, a
-//! missing database or a database without the expected tables yields no entries
-//! and no output.
+//! A positive recorded cost always counts: the actual cost, else the estimate
+//! (an `included` call can still carry paid mixture-of-agents advisor spend).
+//! Without one, a per-model row Hermes marks `included` (a subscription) is a
+//! known zero. Neither the session's `cost_status` (its latest call's) nor its
+//! billing route (filled by whichever call first set one) describes the usage
+//! left over beyond its per-model rows, so the residual keeps a positive
+//! recorded cost and otherwise leaves the cost for ccstat to price.
+//!
+//! Databases are opened read-only and never written to, and each is read in a
+//! single snapshot. A missing home, a missing database or a database without
+//! the expected tables yields no entries and no output.
 
 use async_trait::async_trait;
 use ccstat_core::error::Result;
@@ -31,10 +45,8 @@ use tracing::{debug, warn};
 
 const DB_FILE: &str = "state.db";
 
-/// Columns of `session_model_usage` that the usage query relies on.
-const USAGE_COLUMNS: [&str; 10] = [
-    "session_id",
-    "model",
+/// Counter and cost columns, read from both tables; a missing one reads as 0.
+const COUNTERS: [&str; 7] = [
     "input_tokens",
     "output_tokens",
     "cache_read_tokens",
@@ -42,8 +54,12 @@ const USAGE_COLUMNS: [&str; 10] = [
     "reasoning_tokens",
     "estimated_cost_usd",
     "actual_cost_usd",
-    "first_seen",
 ];
+
+/// Non-empty `session_model_usage.task` values whose calls Hermes also adds to
+/// the session's own totals (voice turns and mixture-of-agents calls run in the
+/// main loop). Every other task is auxiliary and kept off the session totals.
+const SESSION_TASKS: [&str; 3] = ["voice_chat", "moa_reference", "moa_aggregator"];
 
 /// Data loader for Hermes Agent usage data.
 pub struct DataLoader {
@@ -111,10 +127,167 @@ pub fn has_data() -> bool {
 }
 
 fn hermes_home() -> Option<PathBuf> {
-    match std::env::var_os("HERMES_HOME") {
-        Some(home) if !home.is_empty() => Some(PathBuf::from(home)),
-        _ => dirs::home_dir().map(|h| h.join(".hermes")),
+    let var = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    // Hermes' own user home: `%USERPROFILE%` on Windows, `$HOME` elsewhere.
+    let user_home = if cfg!(windows) {
+        var("USERPROFILE").map(PathBuf::from)
+    } else {
+        None
     }
+    .or_else(dirs::home_dir);
+    if let Some(home) = var("HERMES_HOME") {
+        return Some(expand_home(
+            &home,
+            user_home.as_deref(),
+            cfg!(windows),
+            |name| std::env::var(name).ok(),
+        ));
+    }
+    let suffix = std::env::var("HERMES_DATA_DIR_SUFFIX").unwrap_or_default();
+    if cfg!(windows) {
+        let local = var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| user_home.as_ref().map(|h| h.join("AppData").join("Local")))?;
+        let current = local.join(format!("hermes{suffix}"));
+        // Older Windows builds kept their data in `%USERPROFILE%\.hermes`.
+        let legacy = user_home.map(|h| h.join(format!(".hermes{suffix}")));
+        return Some(match legacy {
+            Some(legacy) if !current.exists() && legacy.exists() => legacy,
+            _ => current,
+        });
+    }
+    user_home.map(|h| h.join(format!(".hermes{suffix}")))
+}
+
+/// Expands `HERMES_HOME` as Hermes does with Python's `expandvars` then
+/// `expanduser`, following the rules of the platform (`windows`). Undefined
+/// variables are left as written. `~user` forms other than the current user's
+/// `~` are left literal, as no account database is consulted.
+fn expand_home(
+    raw: &str,
+    user_home: Option<&Path>,
+    windows: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> PathBuf {
+    let out = if windows {
+        expand_vars_nt(raw, &lookup)
+    } else {
+        expand_vars_posix(raw, &lookup)
+    };
+    let separators: &[char] = if windows { &['/', '\\'] } else { &['/'] };
+    match (out.strip_prefix('~'), user_home) {
+        (Some(tail), Some(home)) if tail.is_empty() || tail.starts_with(separators) => {
+            home.join(tail.trim_start_matches(separators))
+        }
+        _ => PathBuf::from(out),
+    }
+}
+
+/// `posixpath.expandvars`: `$name` (ASCII word characters) and `${name}`;
+/// an unclosed `${` leaves the rest literal.
+fn expand_vars_posix(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, len) = if let Some(braced) = after.strip_prefix('{') {
+            match braced.find('}') {
+                Some(end) => (&braced[..end], end + 2),
+                None => ("", after.len()),
+            }
+        } else {
+            let end = after.find(|c: char| !is_word(c)).unwrap_or(after.len());
+            (&after[..end], end)
+        };
+        match (len > 0 && !name.is_empty())
+            .then(|| lookup(name))
+            .flatten()
+        {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(&rest[i..i + 1 + len]),
+        }
+        rest = &after[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `ntpath.expandvars`: `%name%`, `$name`, `${name}`, `%%` and `$$` escapes,
+/// and no expansion inside single quotes.
+fn expand_vars_nt(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let is_var = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        match c {
+            '\'' => match after.find('\'') {
+                Some(end) => {
+                    out.push_str(&rest[..end + 2]);
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push_str(rest);
+                    rest = "";
+                }
+            },
+            '%' if after.starts_with('%') => {
+                out.push('%');
+                rest = &after[1..];
+            }
+            '%' => match after.find('%') {
+                Some(end) => {
+                    match lookup(&after[..end]) {
+                        Some(value) => out.push_str(&value),
+                        None => out.push_str(&rest[..end + 2]),
+                    }
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push_str(rest);
+                    rest = "";
+                }
+            },
+            '$' if after.starts_with('$') => {
+                out.push('$');
+                rest = &after[1..];
+            }
+            '$' if after.starts_with('{') => match after[1..].find('}') {
+                Some(end) => {
+                    match lookup(&after[1..end + 1]) {
+                        Some(value) => out.push_str(&value),
+                        None => out.push_str(&rest[..end + 3]),
+                    }
+                    rest = &after[end + 2..];
+                }
+                None => {
+                    out.push_str(rest);
+                    rest = "";
+                }
+            },
+            '$' => {
+                let end = after.find(|c: char| !is_var(c)).unwrap_or(after.len());
+                let name = &after[..end];
+                match lookup(name) {
+                    Some(value) if !name.is_empty() => out.push_str(&value),
+                    _ => out.push_str(&rest[..end + 1]),
+                }
+                rest = &after[end..];
+            }
+            _ => {
+                out.push(c);
+                rest = after;
+            }
+        }
+    }
+    out
 }
 
 /// Root database first, then profile databases in name order.
@@ -176,16 +349,27 @@ fn read_database(path: &Path) -> rusqlite::Result<Vec<(String, UsageEntry)>> {
     )?;
     // Hermes may be writing (WAL); wait briefly instead of failing.
     conn.busy_timeout(Duration::from_secs(2))?;
+    // One read transaction: both queries see the same snapshot, so a write
+    // between them cannot move usage from one query to the other.
+    let tx = conn.unchecked_transaction()?;
 
-    let sessions = columns(&conn, "sessions")?;
+    let sessions = columns(&tx, "sessions")?;
     if !sessions.contains("id") || !sessions.contains("started_at") {
         return Ok(Vec::new());
     }
-    let usage = columns(&conn, "session_model_usage")?;
-    let has_usage = USAGE_COLUMNS.iter().all(|c| usage.contains(*c));
+    let usage = columns(&tx, "session_model_usage")?;
+    // Only the row's identity is required; counters missing from an older
+    // schema read as 0 instead of hiding the whole table.
+    let has_usage = usage.contains("session_id") && usage.contains("model");
 
     let cwd = if sessions.contains("cwd") {
         "s.cwd"
+    } else {
+        "NULL"
+    };
+    // Column 11 is 'included' when the row's usage is known to be free.
+    let usage_status = if usage.contains("cost_status") {
+        "u.cost_status"
     } else {
         "NULL"
     };
@@ -193,41 +377,75 @@ fn read_database(path: &Path) -> rusqlite::Result<Vec<(String, UsageEntry)>> {
     let mut out = Vec::new();
 
     if has_usage {
+        let counters: Vec<String> = COUNTERS
+            .iter()
+            .map(|c| column_or_zero(&usage, "u", c))
+            .collect();
+        let first_seen = if usage.contains("first_seen") {
+            "COALESCE(u.first_seen, s.started_at)"
+        } else {
+            "s.started_at"
+        };
         let sql = format!(
-            "SELECT u.session_id, u.model, \
-                COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0), \
-                COALESCE(u.cache_read_tokens, 0), COALESCE(u.cache_write_tokens, 0), \
-                COALESCE(u.reasoning_tokens, 0), \
-                COALESCE(u.estimated_cost_usd, 0), COALESCE(u.actual_cost_usd, 0), \
-                COALESCE(u.first_seen, s.started_at), {cwd} \
-             FROM session_model_usage u JOIN sessions s ON s.id = u.session_id"
+            "SELECT u.session_id, u.model, {counters}, {first_seen}, {cwd}, {status} \
+             FROM session_model_usage u JOIN sessions s ON s.id = u.session_id",
+            counters = counters.join(", "),
+            status = usage_status,
         );
-        collect_rows(&conn, &sql, &profile, &mut out)?;
+        collect_rows(&tx, &sql, &profile, &mut out)?;
     }
 
-    let missing_usage = if has_usage {
-        "AND NOT EXISTS (SELECT 1 FROM session_model_usage u WHERE u.session_id = s.id)"
+    // What each session's own totals hold beyond its main-loop rows, per
+    // column. Auxiliary rows are not part of those totals, so they are not
+    // subtracted.
+    let join = if has_usage {
+        let sums: Vec<String> = COUNTERS
+            .iter()
+            .map(|c| format!("SUM({}) AS {c}", column_or_zero(&usage, "m", c)))
+            .collect();
+        let main_loop = if usage.contains("task") {
+            let tasks: Vec<String> = SESSION_TASKS.iter().map(|t| format!("'{t}'")).collect();
+            format!("WHERE COALESCE(m.task, '') IN ('', {})", tasks.join(", "))
+        } else {
+            String::new()
+        };
+        format!(
+            "LEFT JOIN (SELECT m.session_id, {sums} FROM session_model_usage m {main_loop} \
+              GROUP BY m.session_id) a ON a.session_id = s.id",
+            sums = sums.join(", "),
+        )
     } else {
-        ""
+        String::new()
+    };
+    let agg = has_usage;
+    let residual = |name: &str| {
+        let own = column_or_zero(&sessions, "s", name);
+        if agg {
+            format!("MAX({own} - COALESCE(a.{name}, 0), 0)")
+        } else {
+            own
+        }
     };
     let sql = format!(
         "SELECT s.id, {model}, {input}, {output}, {cache_read}, {cache_write}, {reasoning}, \
-            {estimated}, {actual}, s.started_at, {cwd} \
-         FROM sessions s WHERE 1 = 1 {missing_usage}",
+            {estimated}, {actual}, s.started_at, {cwd}, {status} \
+         FROM sessions s {join}",
         model = if sessions.contains("model") {
             "s.model"
         } else {
             "NULL"
         },
-        input = column_or_zero(&sessions, "s", "input_tokens"),
-        output = column_or_zero(&sessions, "s", "output_tokens"),
-        cache_read = column_or_zero(&sessions, "s", "cache_read_tokens"),
-        cache_write = column_or_zero(&sessions, "s", "cache_write_tokens"),
-        reasoning = column_or_zero(&sessions, "s", "reasoning_tokens"),
-        estimated = column_or_zero(&sessions, "s", "estimated_cost_usd"),
-        actual = column_or_zero(&sessions, "s", "actual_cost_usd"),
+        input = residual("input_tokens"),
+        output = residual("output_tokens"),
+        cache_read = residual("cache_read_tokens"),
+        cache_write = residual("cache_write_tokens"),
+        reasoning = residual("reasoning_tokens"),
+        estimated = residual("estimated_cost_usd"),
+        actual = residual("actual_cost_usd"),
+        // No status describes the residual's own usage.
+        status = "NULL",
     );
-    collect_rows(&conn, &sql, &profile, &mut out)?;
+    collect_rows(&tx, &sql, &profile, &mut out)?;
 
     Ok(out)
 }
@@ -249,7 +467,7 @@ fn collect_rows(
 }
 
 /// Columns: id, model, input, output, cache read, cache write, reasoning,
-/// estimated cost, actual cost, timestamp (unix seconds), cwd.
+/// estimated cost, actual cost, timestamp (unix seconds), cwd, cost status.
 fn map_row(
     row: &rusqlite::Row<'_>,
     profile: &str,
@@ -259,13 +477,25 @@ fn map_row(
     let tokens = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
     let tokens =
         TokenCounts::with_reasoning(tokens(2)?, tokens(3)?, tokens(5)?, tokens(4)?, tokens(6)?);
-    if tokens.total() == 0 {
-        return Ok(None);
-    }
 
+    // Below this, a cost is rounding left over from subtracting sums.
+    const MIN_COST: f64 = 1e-9;
     let estimated: f64 = row.get(7)?;
     let actual: f64 = row.get(8)?;
-    let total_cost = [actual, estimated].into_iter().find(|c| *c > 0.0);
+    let status: Option<String> = row.get(11)?;
+    let included = status.as_deref() == Some("included");
+    let total_cost = [actual, estimated]
+        .into_iter()
+        .find(|c| *c > MIN_COST)
+        .or(included.then_some(0.0));
+    // A row with neither tokens nor a cost (e.g. a session fully covered by its
+    // per-model rows) adds nothing.
+    if tokens.total() == 0
+        && tokens.reasoning_tokens == 0
+        && total_cost.is_none_or(|c| c <= MIN_COST)
+    {
+        return Ok(None);
+    }
 
     let secs: Option<f64> = row.get(9)?;
     let Some(secs) = secs.filter(|s| s.is_finite() && *s > 0.0) else {
@@ -313,8 +543,8 @@ mod tests {
             parent_session_id TEXT, started_at REAL NOT NULL,
             input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
             cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0,
-            reasoning_tokens INTEGER DEFAULT 0, cwd TEXT,
-            estimated_cost_usd REAL, actual_cost_usd REAL
+            reasoning_tokens INTEGER DEFAULT 0, cwd TEXT, billing_mode TEXT,
+            estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT
         );
         CREATE TABLE session_model_usage (
             session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -323,7 +553,7 @@ mod tests {
             cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
             reasoning_tokens INTEGER NOT NULL DEFAULT 0,
             estimated_cost_usd REAL NOT NULL DEFAULT 0, actual_cost_usd REAL NOT NULL DEFAULT 0,
-            first_seen REAL, last_seen REAL,
+            cost_status TEXT, first_seen REAL, last_seen REAL,
             PRIMARY KEY (session_id, model, task)
         );";
 
@@ -331,10 +561,21 @@ mod tests {
     const T0: f64 = 1_768_478_400.0;
 
     fn create_db(path: &Path) -> Connection {
+        create_db_with(path, SCHEMA)
+    }
+
+    fn create_db_with(path: &Path, schema: &str) -> Connection {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let conn = Connection::open(path).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(schema).unwrap();
         conn
+    }
+
+    fn totals(entries: &[UsageEntry]) -> (u64, u64) {
+        (
+            entries.iter().map(|e| e.tokens.input_tokens).sum(),
+            entries.iter().map(|e| e.tokens.output_tokens).sum(),
+        )
     }
 
     fn add_session(
@@ -468,6 +709,202 @@ mod tests {
         // `conn` stays open, so the rows are still only in the WAL file.
         assert_eq!(load(home.path()).await.len(), 1);
         drop(conn);
+    }
+
+    #[tokio::test]
+    async fn session_totals_beyond_usage_rows_are_kept() {
+        let home = TempDir::new().unwrap();
+        let conn = create_db(&home.path().join("state.db"));
+        // Usage recorded before Hermes kept per-model rows stays in the session totals.
+        add_session(&conn, "s", None, (500, 50), "/w");
+        add_usage(&conn, "s", "m", "", (200, 20), 0.0);
+        let entries = load(home.path()).await;
+        assert_eq!(totals(&entries), (500, 50));
+        assert_eq!(entries.len(), 2);
+        let residual = entries
+            .iter()
+            .find(|e| e.tokens.input_tokens == 300)
+            .unwrap();
+        assert_eq!(residual.timestamp.inner().timestamp(), T0 as i64);
+        // Auxiliary rows are not in the session totals: they add on top and
+        // leave the residual alone.
+        add_usage(&conn, "s", "m", "title_generation", (400, 40), 0.0);
+        let entries = load(home.path()).await;
+        assert_eq!(totals(&entries), (900, 90));
+        let residual = entries
+            .iter()
+            .find(|e| e.tokens.input_tokens == 300)
+            .unwrap();
+        assert_eq!(residual.timestamp.inner().timestamp(), T0 as i64);
+        // Voice turns run in the main loop and are part of the session totals.
+        add_usage(&conn, "s", "m", "voice_chat", (100, 10), 0.0);
+        assert_eq!(totals(&load(home.path()).await), (900, 90));
+    }
+
+    #[tokio::test]
+    async fn positive_residual_cost_survives_a_latest_included_status() {
+        let home = TempDir::new().unwrap();
+        let conn = create_db(&home.path().join("state.db"));
+        add_session(&conn, "s", None, (100, 10), "/w");
+        // $1 accrued before per-model rows; the latest call was included.
+        conn.execute(
+            "UPDATE sessions SET actual_cost_usd = 1.0, cost_status = 'included'",
+            [],
+        )
+        .unwrap();
+        add_usage(&conn, "s", "m", "", (40, 4), 0.0);
+        conn.execute(
+            "UPDATE session_model_usage SET cost_status = 'included'",
+            [],
+        )
+        .unwrap();
+        let entries = load(home.path()).await;
+        let costs: Vec<Option<f64>> = {
+            let mut e: Vec<_> = entries
+                .iter()
+                .map(|e| (e.tokens.input_tokens, e.total_cost))
+                .collect();
+            e.sort_by_key(|(i, _)| *i);
+            e.into_iter().map(|(_, c)| c).collect()
+        };
+        assert_eq!(costs, [Some(0.0), Some(1.0)]);
+        // With no cost left over, the latest call's status says nothing about
+        // the earlier usage: its cost stays unknown, for ccstat to price.
+        conn.execute("UPDATE sessions SET actual_cost_usd = 0", [])
+            .unwrap();
+        let residual = |entries: Vec<UsageEntry>| {
+            entries
+                .into_iter()
+                .find(|e| e.tokens.input_tokens == 60)
+                .unwrap()
+                .total_cost
+        };
+        assert_eq!(residual(load(home.path()).await), None);
+        // Nor does the route a later call stored.
+        conn.execute(
+            "UPDATE sessions SET billing_mode = 'subscription_included'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(residual(load(home.path()).await), None);
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_residual_is_kept() {
+        let home = TempDir::new().unwrap();
+        let conn = create_db(&home.path().join("state.db"));
+        add_session(&conn, "s", None, (100, 10), "/w");
+        // add_usage records 3 reasoning tokens; the session holds 23.
+        conn.execute("UPDATE sessions SET reasoning_tokens = 23", [])
+            .unwrap();
+        add_usage(&conn, "s", "m", "", (100, 10), 0.0);
+        let entries = load(home.path()).await;
+        let reasoning: u64 = entries.iter().map(|e| e.tokens.reasoning_tokens).sum();
+        assert_eq!(reasoning, 23);
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn usage_table_missing_a_counter_still_loads() {
+        let home = TempDir::new().unwrap();
+        let partial = SCHEMA
+            .replace(
+                "reasoning_tokens INTEGER NOT NULL DEFAULT 0,\n            estimated_cost_usd REAL NOT NULL",
+                "estimated_cost_usd REAL NOT NULL",
+            )
+            .replace("cost_status TEXT, first_seen REAL, last_seen REAL,", "");
+        let conn = create_db_with(&home.path().join("state.db"), &partial);
+        let usage = columns(&conn, "session_model_usage").unwrap();
+        assert!(!usage.contains("reasoning_tokens") && !usage.contains("first_seen"));
+        add_session(&conn, "s", None, (0, 0), "/w");
+        conn.execute(
+            "INSERT INTO session_model_usage (session_id, model, task, input_tokens, output_tokens)
+             VALUES ('s', 'm', 'vision', 70, 7)",
+            [],
+        )
+        .unwrap();
+        let entries = load(home.path()).await;
+        assert_eq!(totals(&entries), (70, 7));
+        // Without `first_seen`, a row falls on the session's start.
+        assert_eq!(entries[0].timestamp.inner().timestamp(), T0 as i64);
+    }
+
+    #[test]
+    fn hermes_home_expands_like_hermes() {
+        let home = Path::new("/u/me");
+        let env = |name: &str| {
+            matches!(name, "WORK" | "WORK-DIR" | "W" | "W\u{e9}").then(|| "/data".to_string())
+        };
+        let posix = |raw: &str| expand_home(raw, Some(home), false, env);
+        assert_eq!(posix("~/hermes-work"), home.join("hermes-work"));
+        assert_eq!(posix("~"), home.to_path_buf());
+        assert_eq!(posix("$WORK/h"), PathBuf::from("/data/h"));
+        assert_eq!(posix("${WORK}/h"), PathBuf::from("/data/h"));
+        // Unbraced names are ASCII, as in Python; braced ones take any text.
+        assert_eq!(posix("$W\u{e9}/h"), PathBuf::from("/data\u{e9}/h"));
+        assert_eq!(posix("${W\u{e9}}/h"), PathBuf::from("/data/h"));
+        assert_eq!(posix("${missing/$WORK"), PathBuf::from("${missing/$WORK"));
+        assert_eq!(posix("$NOPE/h$"), PathBuf::from("$NOPE/h$"));
+        assert_eq!(posix("${}/${WORK"), PathBuf::from("${}/${WORK"));
+        assert_eq!(posix("%WORK%/h"), PathBuf::from("%WORK%/h"));
+        assert_eq!(posix("~other/h"), PathBuf::from("~other/h"));
+        assert_eq!(posix("~\\h"), PathBuf::from("~\\h"));
+        assert_eq!(expand_home("~/h", None, false, env), PathBuf::from("~/h"));
+
+        let nt = |raw: &str| expand_home(raw, Some(home), true, env);
+        assert_eq!(nt("%WORK%/h"), PathBuf::from("/data/h"));
+        assert_eq!(nt("%WORK-DIR%/h"), PathBuf::from("/data/h"));
+        assert_eq!(nt("$WORK-DIR/h"), PathBuf::from("/data/h"));
+        assert_eq!(nt("%NOPE%/h"), PathBuf::from("%NOPE%/h"));
+        // An unmatched `%` keeps the rest literal.
+        assert_eq!(nt("%$WORK"), PathBuf::from("%$WORK"));
+        assert_eq!(nt("100%%/$$WORK"), PathBuf::from("100%/$WORK"));
+        assert_eq!(nt("'$WORK'/${WORK}"), PathBuf::from("'$WORK'//data"));
+        assert_eq!(nt("${WORK"), PathBuf::from("${WORK"));
+        assert_eq!(nt("~\\h"), home.join("h"));
+    }
+
+    #[tokio::test]
+    async fn included_cost_is_a_known_zero() {
+        let home = TempDir::new().unwrap();
+        let conn = create_db(&home.path().join("state.db"));
+        add_session(&conn, "s", None, (0, 0), "/w");
+        add_usage(&conn, "s", "m", "", (100, 10), 0.0);
+        conn.execute(
+            "UPDATE session_model_usage SET cost_status = 'included', estimated_cost_usd = 1.5",
+            [],
+        )
+        .unwrap();
+        // Paid advisor spend on an included call still counts.
+        let entries = load(home.path()).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].total_cost, Some(1.5));
+
+        conn.execute("UPDATE session_model_usage SET estimated_cost_usd = 0", [])
+            .unwrap();
+        assert_eq!(load(home.path()).await[0].total_cost, Some(0.0));
+
+        conn.execute(
+            "UPDATE session_model_usage SET cost_status = 'estimated'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(load(home.path()).await[0].total_cost, None);
+    }
+
+    #[tokio::test]
+    async fn schema_without_cost_status_still_loads() {
+        let home = TempDir::new().unwrap();
+        let legacy = SCHEMA
+            .replace(", cost_status TEXT", "")
+            .replace("cost_status TEXT, ", "");
+        assert!(!legacy.contains("cost_status"));
+        let conn = create_db_with(&home.path().join("state.db"), &legacy);
+        add_session(&conn, "s", None, (0, 0), "/w");
+        add_usage(&conn, "s", "m", "", (100, 10), 0.25);
+        let entries = load(home.path()).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].total_cost, Some(0.25));
     }
 
     #[test]

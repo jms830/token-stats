@@ -250,6 +250,46 @@ pub struct QuotaArgs {
     /// Skip dispatching configured alert webhooks
     #[arg(long)]
     pub no_webhook: bool,
+
+    /// Optional quota action (`ccstat quota prompt --help`)
+    #[command(subcommand)]
+    pub action: Option<QuotaAction>,
+}
+
+/// Actions nested under `ccstat quota`
+#[derive(Subcommand, Debug, Clone)]
+pub enum QuotaAction {
+    /// Print the tokenmaxx kickoff prompt, or show/edit/set/reset its template
+    Prompt(QuotaPromptArgs),
+}
+
+/// Arguments for `ccstat quota prompt`
+#[derive(Args, Debug, Clone, Default)]
+pub struct QuotaPromptArgs {
+    /// Template action; without one, print the prompt filled with live quota
+    #[command(subcommand)]
+    pub action: Option<PromptAction>,
+}
+
+/// Template actions for `ccstat quota prompt`
+#[derive(Subcommand, Debug, Clone)]
+pub enum PromptAction {
+    /// Print the template in effect (`--json` adds its path and whether it is custom)
+    Show,
+    /// Print where the custom template is stored
+    Path,
+    /// Save a new template from --text, a file, or stdin (`-` or no argument)
+    Set {
+        /// Template text; `{{targets}}` becomes the list of windows to spend
+        #[arg(long, conflicts_with = "file")]
+        text: Option<String>,
+        /// File to read the template from (`-` for stdin)
+        file: Option<PathBuf>,
+    },
+    /// Delete the custom template so the default applies again
+    Reset,
+    /// Open the template in $VISUAL or $EDITOR (seeded from the default)
+    Edit,
 }
 
 /// Arguments for the `mcp` stdio JSON-RPC server command

@@ -199,7 +199,8 @@ impl SessionAccumulator {
 struct MonthlyAccumulator {
     tokens: TokenCounts,
     cost: f64,
-    days: usize,
+    /// Distinct dates: `ccstat all` passes one daily row per provider and date.
+    days: HashSet<chrono::NaiveDate>,
     model_costs: BTreeMap<String, (TokenCounts, f64)>,
 }
 
@@ -208,7 +209,7 @@ impl MonthlyAccumulator {
         Self {
             tokens: TokenCounts::default(),
             cost: 0.0,
-            days: 0,
+            days: HashSet::new(),
             model_costs: BTreeMap::new(),
         }
     }
@@ -216,7 +217,7 @@ impl MonthlyAccumulator {
     fn add_daily(&mut self, daily: &DailyUsage) {
         self.tokens += daily.tokens;
         self.cost += daily.total_cost;
-        self.days += 1;
+        self.days.insert(*daily.date.inner());
 
         for mb in &daily.model_breakdown {
             let mc = self
@@ -248,7 +249,7 @@ impl MonthlyAccumulator {
             month,
             tokens: self.tokens,
             total_cost: self.cost,
-            active_days: self.days,
+            active_days: self.days.len(),
             model_breakdown,
         }
     }
@@ -547,11 +548,14 @@ impl Aggregator {
     ///
     /// Groups daily data by the week-start date, where the week starts on the
     /// specified day. Each week is labeled with its start date in YYYY-MM-DD format.
+    /// Active days count distinct dates, so several rows for one date (one per
+    /// provider, from `ccstat all`) are one day.
     pub fn aggregate_weekly(
         daily_usage: &[DailyUsage],
         start_of_week: chrono::Weekday,
     ) -> Vec<WeeklyUsage> {
-        let mut weekly_map: BTreeMap<String, (TokenCounts, f64, usize)> = BTreeMap::new();
+        let mut weekly_map: BTreeMap<String, (TokenCounts, f64, HashSet<chrono::NaiveDate>)> =
+            BTreeMap::new();
 
         for daily in daily_usage {
             let date = *daily.date.inner();
@@ -565,11 +569,11 @@ impl Aggregator {
 
             let entry = weekly_map
                 .entry(week_key)
-                .or_insert((TokenCounts::default(), 0.0, 0));
+                .or_insert_with(|| (TokenCounts::default(), 0.0, HashSet::new()));
 
             entry.0 += daily.tokens;
             entry.1 += daily.total_cost;
-            entry.2 += 1;
+            entry.2.insert(date);
         }
 
         weekly_map
@@ -578,7 +582,7 @@ impl Aggregator {
                 week,
                 tokens,
                 total_cost: cost,
-                active_days: days,
+                active_days: days.len(),
             })
             .collect()
     }
@@ -1227,6 +1231,28 @@ pub async fn create_and_filter_billing_blocks(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn active_days_count_distinct_dates_across_providers() {
+        let day = |d: u32, input: u64, cost: f64| DailyUsage {
+            date: DailyDate::new(chrono::NaiveDate::from_ymd_opt(2026, 1, d).unwrap()),
+            tokens: TokenCounts::new(input, 0, 0, 0),
+            total_cost: cost,
+            models_used: Vec::new(),
+            model_breakdown: Vec::new(),
+            entries: None,
+        };
+        // Two providers on Monday the 12th, one on Tuesday the 13th.
+        let daily = [day(12, 10, 1.0), day(12, 5, 0.5), day(13, 1, 0.25)];
+        let weekly = Aggregator::aggregate_weekly(&daily, chrono::Weekday::Mon);
+        assert_eq!(weekly.len(), 1);
+        assert_eq!(weekly[0].active_days, 2);
+        assert_eq!(weekly[0].tokens.input_tokens, 16);
+        assert_eq!(weekly[0].total_cost, 1.75);
+        let monthly = Aggregator::aggregate_monthly(&daily);
+        assert_eq!(monthly[0].active_days, 2);
+        assert_eq!(monthly[0].tokens.input_tokens, 16);
+    }
 
     #[test]
     fn test_daily_accumulator() {
