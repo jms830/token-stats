@@ -471,6 +471,65 @@ export function alertDeliveryPlan({ toastOwner = false, dockBadge = false, force
   return { evaluate: toast || badge, toast, badge };
 }
 
+/**
+ * Resolve where ccstat runs from a `{ machine, ccstatBin }` source (layout
+ * props, or the target a sidebar shares for palette dialogs).
+ *
+ * `machine` must be a non-empty string (a Herdr machine name) or null/absent
+ * (local). Anything else is a config error: Herdr would ignore an invalid `on`
+ * and run locally, so the data would be mislabelled as the remote machine's.
+ */
+export function resolveQuotaTarget(source) {
+  const src = source && typeof source === "object" ? source : {};
+  const ccstatBin =
+    typeof src.ccstatBin === "string" && src.ccstatBin.trim() !== "" ? src.ccstatBin : "ccstat";
+  const raw = src.machine;
+  if (raw === undefined || raw === null) {
+    return { machine: null, ccstatBin, error: null };
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    return { machine: raw, ccstatBin, error: null };
+  }
+  return {
+    machine: null,
+    ccstatBin,
+    error: `Invalid "machine" prop (${JSON.stringify(raw) ?? String(raw)}): use a machine name from \`hc machine ls\`, or null / remove it to run locally.`,
+  };
+}
+
+/** Where a view's numbers come from, shown in the dialog header and remote toasts. */
+export function targetLabel(target) {
+  return target?.machine ? `on ${target.machine}` : "local";
+}
+
+/** Prefix a toast with its machine when the reporting card reads a remote one. */
+export function labelToastForTarget(toast, target) {
+  if (!toast || !target?.machine) return toast;
+  return { ...toast, title: `[${target.machine}] ${toast.title ?? ""}`.trimEnd() };
+}
+
+/** How long a sidebar's shared target stays valid without a re-stamp (3 refresh ticks). */
+export const SHARED_TARGET_MAX_AGE_MS = 90_000;
+
+/**
+ * Pick the props a dialog resolves its target from. A dialog whose own props
+ * name a `machine` or `ccstatBin` (an overlay, or a card's details view) uses
+ * them. A palette dialog has neither, so it uses the target a mounted sidebar
+ * shares, but only while that sidebar keeps re-stamping it; a stale entry, from
+ * a sidebar that was removed or from a previous app session, falls back to local.
+ */
+export function dialogTargetSource(ownProps, sharedTarget, nowMs, maxAgeMs = SHARED_TARGET_MAX_AGE_MS) {
+  const own = ownProps && typeof ownProps === "object" ? ownProps : {};
+  if ("machine" in own || "ccstatBin" in own) {
+    return own;
+  }
+  const seenAt = sharedTarget?.seenAt;
+  if (typeof seenAt === "number" && Number.isFinite(seenAt) && nowMs - seenAt >= 0 && nowMs - seenAt <= maxAgeMs) {
+    return sharedTarget;
+  }
+  return {};
+}
+
 /** Evaluate independent Herdr Desktop toast/sound/badge alert delivery with 30m cooldown. */
 export function evaluateDesktopAlerts(
   snapshot,

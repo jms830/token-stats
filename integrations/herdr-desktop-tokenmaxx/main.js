@@ -11,6 +11,8 @@ import {
   home,
   theme,
   props,
+  shared,
+  setShared,
   checking,
   window,
   notify,
@@ -32,25 +34,35 @@ import {
   formatSidebarPills,
   isEstimateBucket,
   parseQuotaSnapshot,
+  resolveQuotaTarget,
+  dialogTargetSource,
+  targetLabel,
+  labelToastForTarget,
   stateColorKey,
   stateShortTag,
   shortProviderLabel,
 } from "./quota-logic.js";
 
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
+const TARGET_KEY = "tokenmaxx:target";
 
-function loadPersistedAlertState() {
+// Cooldown state is kept per machine, so one machine's alert never mutes another's.
+function alertStorageKey(machine) {
+  return machine ? `${ALERT_STORAGE_KEY}:${machine}` : ALERT_STORAGE_KEY;
+}
+
+function loadPersistedAlertState(machine) {
   try {
-    const raw = localStorage.getItem(ALERT_STORAGE_KEY);
+    const raw = localStorage.getItem(alertStorageKey(machine));
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
 }
 
-function savePersistedAlertState(state) {
+function savePersistedAlertState(machine, state) {
   try {
-    localStorage.setItem(ALERT_STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(alertStorageKey(machine), JSON.stringify(state));
   } catch {}
 }
 
@@ -65,14 +77,28 @@ export default class TokenmaxxMod extends View {
     // `undefined` (not null) so a new card's first evaluation always writes the
     // app-wide badge, clearing one a replaced card may have left behind.
     this.lastDockBadge = undefined;
+    this.dialogTarget = null;
 
     if (checking()) {
       return;
     }
 
-    this.lastAlertState = loadPersistedAlertState();
+    // The palette opens the dialog without layout props; it reads the sidebar's
+    // target ({ machine, ccstatBin }) from here, once, when it opens.
+    // The entry is stamped and re-stamped every tick, so a palette dialog
+    // ignores a target left behind by a sidebar that is no longer mounted.
+    if (this.isSidebarMode()) {
+      this.publishTarget();
+    } else {
+      this.target();
+    }
+
+    this.lastAlertState = loadPersistedAlertState(this.target().machine);
 
     cx.timer.every(30_000, (tickCx) => {
+      if (this.isSidebarMode()) {
+        this.publishTarget();
+      }
       if (window()?.visible === false) {
         return;
       }
@@ -111,12 +137,42 @@ export default class TokenmaxxMod extends View {
     return p.toastOwner === true || (p.view === "sidebar" && p.toastOwner !== false);
   }
 
-  ccstatBin() {
-    return props()?.ccstatBin || "ccstat";
+  publishTarget() {
+    const p = props() ?? {};
+    setShared(TARGET_KEY, {
+      machine: p.machine ?? null,
+      ccstatBin: p.ccstatBin ?? null,
+      seenAt: Date.now(),
+    });
+  }
+
+  // Where ccstat runs: `{ machine, ccstatBin, error }` (see resolveQuotaTarget).
+  // A sidebar card follows its own props. A dialog resolves its target once, when
+  // it opens, and keeps it: one opened by a card carries that card's machine (even
+  // null, i.e. local); one opened from the palette takes the shared sidebar target.
+  target() {
+    const p = props() ?? {};
+    if (this.isSidebarMode()) {
+      return resolveQuotaTarget(p);
+    }
+    if (!this.dialogTarget) {
+      this.dialogTarget = resolveQuotaTarget(
+        dialogTargetSource(p, shared(TARGET_KEY), Date.now()),
+      );
+    }
+    return this.dialogTarget;
   }
 
   refresh(cx, { live = false, checkAlerts = true, forceAlert = false } = {}) {
     const seq = ++this.fetchSeq;
+    const target = this.target();
+    if (target.error) {
+      // Never exec with an invalid machine: Herdr would run it locally instead.
+      this.loading = false;
+      this.error = target.error;
+      cx.notify();
+      return;
+    }
     this.loading = true;
     cx.notify();
 
@@ -126,7 +182,8 @@ export default class TokenmaxxMod extends View {
       let errMsg = null;
 
       try {
-        if (!live) {
+        // ccstat keeps its own short cache, so a remote machine skips this local file and asks ccstat directly.
+        if (!live && !target.machine) {
           const userHome = home().replace(/\\/g, "/").replace(/\/$/, "");
           const platform = window()?.platform;
           const candidates =
@@ -155,7 +212,7 @@ export default class TokenmaxxMod extends View {
 
         if (!parsed) {
           const args = live ? ["quota", "--json", "--no-cache"] : ["quota", "--json"];
-          const res = await exec(this.ccstatBin(), args, { timeout: 15_000 });
+          const res = await exec(target.ccstatBin, args, { timeout: 15_000, on: target.machine });
           if (res.code === 0 && res.stdout) {
             parsed = parseQuotaSnapshot(res.stdout, Date.now());
           } else {
@@ -210,10 +267,15 @@ export default class TokenmaxxMod extends View {
       return;
     }
     this.lastAlertState = evaluation.nextState;
-    savePersistedAlertState(evaluation.nextState);
+    savePersistedAlertState(this.target().machine, evaluation.nextState);
 
     if (evaluation.toast) {
-      notify(evaluation.toast);
+      // Herdr's toast action (mod.open) can't carry props, so the dialog it opens
+      // takes the shared target: re-stamp ours first, and name a remote machine.
+      if (this.isSidebarMode()) {
+        this.publishTarget();
+      }
+      notify(labelToastForTarget(evaluation.toast, this.target()));
       if (evaluation.sound) {
         playSound(evaluation.sound);
       }
@@ -221,9 +283,11 @@ export default class TokenmaxxMod extends View {
   }
 
   openDetails() {
+    const own = props() ?? {};
     openOverlay({
       mod: "tokenmaxx",
-      props: { view: "overlay", ccstatBin: this.ccstatBin() },
+      // Raw props: the dialog re-validates them, so a bad `machine` errors there too.
+      props: { view: "overlay", ccstatBin: own.ccstatBin ?? null, machine: own.machine ?? null },
       kind: "dialog",
       width: 740,
       height: 540,
@@ -279,11 +343,15 @@ export default class TokenmaxxMod extends View {
                   .font_semibold()
                   .text_color(t.foreground)
                   .child(
-                    this.error
-                      ? "Quota: check ccstat"
-                      : this.snapshot
-                        ? summary.headline
-                        : "Loading quota…",
+                    `${this.target().machine ? `[${this.target().machine}] ` : ""}${
+                      this.error
+                        ? this.target().error
+                          ? "Quota: fix machine prop"
+                          : "Quota: check ccstat"
+                        : this.snapshot
+                          ? summary.headline
+                          : "Loading quota…"
+                    }`,
                   ),
               ),
           )
@@ -517,11 +585,13 @@ export default class TokenmaxxMod extends View {
                   .text_size(12)
                   .text_color(t.muted)
                   .child(
-                    this.snapshot
-                      ? `${buckets.length} bucket(s) · ${this.snapshot.from_cache ? "cached" : "live"} · ${summary.alertCount} alert(s)${summary.isStale ? " · stale" : ""}`
-                      : this.error
-                        ? "Failed to load ccstat snapshot"
-                        : "Fetching quota windows…",
+                    `${targetLabel(this.target())} · ${
+                      this.snapshot
+                        ? `${buckets.length} bucket(s) · ${this.snapshot.from_cache ? "cached" : "live"} · ${summary.alertCount} alert(s)${summary.isStale ? " · stale" : ""}`
+                        : this.error
+                          ? "Failed to load ccstat snapshot"
+                          : "Fetching quota windows…"
+                    }`,
                   ),
               ),
           )
