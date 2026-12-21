@@ -231,3 +231,37 @@ test("model-scoped Claude windows are tagged so they differ from the all-models 
     "claude/est",
   );
 });
+
+test("sidebar pills show every account once, naming OMP logins claude A/B and codex", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const b = (account, window_label, remaining_pct, state, group = null) => ({
+    id: `omp:${account}:${window_label}${group ? `:${group}` : ""}`,
+    provider: "omp",
+    account,
+    group,
+    window_label,
+    remaining_pct,
+    pacing: { state },
+  });
+  const snap = parseQuotaSnapshot(
+    {
+      generated_at: "2026-12-11T08:00:00Z",
+      buckets: [
+        { id: "antigravity:gemini-5h", provider: "antigravity", account: "default", window_label: "5h", remaining_pct: 86, pacing: { state: "push_hard" } },
+        { id: "antigravity:gemini-7d", provider: "antigravity", account: "default", window_label: "7d", remaining_pct: 90, pacing: { state: "push_hard" } },
+        b("anthropic-99", "5h", 100, "upgrade_tier"),
+        b("anthropic-99", "7d", 0, "exhausted", "fable"),
+        b("anthropic-98", "5h", 87, "on_pace"),
+        b("anthropic-98", "7d", 98, "on_pace"),
+        b("openai-codex-91", "7d", 93, "on_pace"),
+      ],
+    },
+    nowMs,
+  );
+  assert.deepEqual(
+    formatSidebarPills(snap, 8, nowMs).map((p) => `${p.label} ${p.pctText}`),
+    ["agy 7d 90%", "claude B/fable 7d 0%", "claude A 7d 98%", "codex 7d 93%"],
+  );
+  // A lone login of a service gets no letter.
+  assert.equal(shortProviderLabel(b("anthropic-98", "5h", 1, "on_pace"), [b("anthropic-98", "5h", 1, "on_pace")]), "claude");
+});

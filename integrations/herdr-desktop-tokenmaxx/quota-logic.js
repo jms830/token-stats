@@ -132,26 +132,52 @@ export function formatPctText(value) {
   return pct === null ? "n/a" : `${Math.round(pct)}%`;
 }
 
-/** Short display label for a provider bucket. */
-export function shortProviderLabel(bucket) {
+// OMP accounts are `<upstream>-<credentialId>` (see the omp provider); name them by service.
+const OMP_SERVICE_NAMES = {
+  anthropic: "claude",
+  "openai-codex": "codex",
+  "github-copilot": "copilot",
+  "google-antigravity": "agy",
+};
+
+function ompService(account) {
+  const m = /^(.+)-([^-]+)$/.exec(String(account || ""));
+  return m ? m[1] : null;
+}
+
+/**
+ * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
+ * so two OMP logins of one service read `claude A` / `claude B` (ordered by account).
+ */
+export function shortProviderLabel(bucket, peers = null) {
   const prov = String(bucket?.provider || "quota");
-  const base =
-    prov === "antigravity"
-      ? "agy"
-      : prov === "cliproxy"
-        ? "cpa"
-        : prov;
-  const acct =
-    bucket?.account &&
-    bucket.account !== "default" &&
-    bucket.account !== bucket.provider
-      ? `:${bucket.account}`
-      : "";
+  const service = prov === "omp" ? ompService(bucket?.account) : null;
+  let base;
+  let acct = "";
+  if (service) {
+    base = OMP_SERVICE_NAMES[service] ?? service;
+    const accounts = [
+      ...new Set(
+        (Array.isArray(peers) ? peers : [])
+          .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
+          .map((p) => String(p.account)),
+      ),
+    ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const idx = accounts.indexOf(String(bucket.account));
+    if (accounts.length > 1 && idx >= 0 && idx < 26) acct = ` ${String.fromCharCode(65 + idx)}`;
+  } else {
+    base = prov === "antigravity" ? "agy" : prov === "cliproxy" ? "cpa" : prov;
+    acct =
+      bucket?.account && bucket.account !== "default" && bucket.account !== bucket.provider
+        ? `:${bucket.account}`
+        : "";
+  }
   if (isEstimateBucket(bucket)) return `${base}${acct}/est`;
   // Model-scoped Claude windows (e.g. the Fable weekly limit) get their own tag so
   // they don't read as a second copy of the all-models window.
+  const scoped = prov === "claude" || service === "anthropic";
   const scope =
-    prov === "claude" && bucket?.group && bucket.group !== bucket.account
+    scoped && bucket?.group && bucket.group !== bucket.account
       ? `/${String(bucket.group).split(" · ").pop()}`
       : "";
   return `${base}${acct}${scope}`;
@@ -231,21 +257,21 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
   if (pushBuckets.length > 0) {
     const p0 = pushBuckets[0];
     const pReset = formatCountdown(p0.resets_in_secs, p0.resets_at ?? null, nowMs);
-    headline = `PUSH! ${shortProviderLabel(p0)} ${p0.window_label} (${formatPctText(p0.remaining_pct)} · ${pReset})`;
+    headline = `PUSH! ${shortProviderLabel(p0, buckets)} ${p0.window_label} (${formatPctText(p0.remaining_pct)} · ${pReset})`;
     badge = `PUSH! (${pushBuckets.length})`;
     level = "warning";
   } else if (warningBuckets.length > 0) {
     const w0 = warningBuckets[0];
-    headline = `${stateShortTag(w0.pacing.state)} ${shortProviderLabel(w0)} ${w0.window_label} (${formatPctText(w0.remaining_pct)})`;
+    headline = `${stateShortTag(w0.pacing.state)} ${shortProviderLabel(w0, buckets)} ${w0.window_label} (${formatPctText(w0.remaining_pct)})`;
     badge = stateShortTag(w0.pacing.state);
     level = "error";
   } else if (upgradeBuckets.length > 0) {
     const u0 = upgradeBuckets[0];
-    headline = `UPGRADE ${shortProviderLabel(u0)} ${u0.window_label} (${formatPctText(u0.remaining_pct)} · ${formatCountdown(u0.resets_in_secs, u0.resets_at ?? null, nowMs)})`;
+    headline = `UPGRADE ${shortProviderLabel(u0, buckets)} ${u0.window_label} (${formatPctText(u0.remaining_pct)} · ${formatCountdown(u0.resets_in_secs, u0.resets_at ?? null, nowMs)})`;
     badge = "UPGRADE";
     level = "info";
   } else if (top) {
-    headline = `Tokenmaxx OK · ${shortProviderLabel(top)} ${top.window_label} ${topPct} (${topReset})`;
+    headline = `Tokenmaxx OK · ${shortProviderLabel(top, buckets)} ${top.window_label} ${topPct} (${topReset})`;
     badge = "OK";
     level = "success";
   }
@@ -264,16 +290,27 @@ export function classifySummary(snapshot, nowMs = Date.now()) {
   };
 }
 
-/** Format compact provider pills for sidebar display. */
+/**
+ * Compact sidebar pills: one per account, so a second window of one account never hides
+ * another account. Each account shows its first window in `parseQuotaSnapshot` order:
+ * most urgent pacing state, then the most remaining.
+ */
 export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
-  return buckets.slice(0, Math.max(1, maxItems)).map((b) => {
+  const seen = new Set();
+  const perAccount = buckets.filter((b) => {
+    const key = `${b?.provider}|${b?.account ?? ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return perAccount.slice(0, Math.max(1, maxItems)).map((b) => {
     const state = b?.pacing?.state || "unknown";
     const known = clampPctOrNull(b?.remaining_pct);
     const pct = known === null ? null : Math.round(known);
     return {
       id: b?.id || `${b?.provider}-${b?.window_label}`,
-      label: `${shortProviderLabel(b)} ${b?.window_label || ""}`.trim(),
+      label: `${shortProviderLabel(b, buckets)} ${b?.window_label || ""}`.trim(),
       pct,
       pctText: formatPctText(known),
       resetText: formatCountdown(b?.resets_in_secs, b?.resets_at ?? null, nowMs),
@@ -406,7 +443,7 @@ export function evaluateDesktopAlerts(
 
   const title =
     newAlerts.length === 1
-      ? `Tokenmaxx ${stateShortTag(top.state)}: ${shortProviderLabel(top)} ${top.window_label} (${formatPctText(top.remaining_pct)} left)`
+      ? `Tokenmaxx ${stateShortTag(top.state)}: ${shortProviderLabel(top, snapshot?.buckets)} ${top.window_label} (${formatPctText(top.remaining_pct)} left)`
       : `Tokenmaxx ${stateShortTag(top.state)}: ${newAlerts.length} quota alerts ready`;
 
   const body =
@@ -416,7 +453,7 @@ export function evaluateDesktopAlerts(
           .slice(0, 3)
           .map(
             (a) =>
-              `${stateShortTag(a.state)} ${shortProviderLabel(a)} ${a.window_label} (${formatPctText(a.remaining_pct)})`,
+              `${stateShortTag(a.state)} ${shortProviderLabel(a, snapshot?.buckets)} ${a.window_label} (${formatPctText(a.remaining_pct)})`,
           )
           .join(" · ");
 
