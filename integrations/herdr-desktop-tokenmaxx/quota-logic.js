@@ -194,6 +194,18 @@ export function naturalCompare(a, b) {
  * so two OMP logins of one service read `claude A` / `claude B` (ordered by account),
  * and an OMP login reads `omp:claude` when a native `claude` bucket is also present.
  */
+/** Spreadsheet-style account letters: 0 -> A, 25 -> Z, 26 -> AA, 27 -> AB. */
+export function accountLetters(index) {
+  let n = Math.floor(index) + 1;
+  let out = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
 export function shortProviderLabel(bucket, peers = null) {
   const prov = String(bucket?.provider || "quota");
   const service = prov === "omp" ? ompService(bucket?.account) : null;
@@ -213,7 +225,7 @@ export function shortProviderLabel(bucket, peers = null) {
       ),
     ].sort(naturalCompare);
     const idx = accounts.indexOf(String(bucket.account));
-    if (accounts.length > 1 && idx >= 0 && idx < 26) acct = ` ${String.fromCharCode(65 + idx)}`;
+    if (accounts.length > 1 && idx >= 0) acct = ` ${accountLetters(idx)}`;
   } else {
     base = nativeProviderBase(prov);
     acct =

@@ -364,3 +364,15 @@ test("an OMP login is prefixed omp: only when a native bucket would share its la
   const ompAgy = pillBucket("omp", "google-antigravity-1", "5h", 50, "on_pace");
   assert.equal(shortProviderLabel(ompAgy, [ompAgy, pillBucket("antigravity", "default", "5h", 1, "on_pace")]), "omp:agy");
 });
+
+test("accountLetters keeps OMP account labels distinct past Z", async () => {
+  const { accountLetters, shortProviderLabel } = await import("../quota-logic.js");
+  assert.deepEqual([0, 1, 25, 26, 27, 51, 52, 701, 702].map(accountLetters), [
+    "A", "B", "Z", "AA", "AB", "AZ", "BA", "ZZ", "AAA",
+  ]);
+  const peers = Array.from({ length: 28 }, (_, i) => ({ provider: "omp", account: `anthropic-${i + 1}` }));
+  const labels = peers.map((b) => shortProviderLabel(b, peers));
+  assert.equal(new Set(labels).size, 28);
+  assert.equal(labels[26], "claude AA");
+  assert.equal(labels[27], "claude AB");
+});
