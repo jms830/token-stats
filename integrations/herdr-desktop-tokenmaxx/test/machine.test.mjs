@@ -9,7 +9,13 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { dialogTargetSource, resolveQuotaTarget, SHARED_TARGET_MAX_AGE_MS } from "../quota-logic.js";
+import {
+  dialogTargetSource,
+  labelToastForTarget,
+  resolveQuotaTarget,
+  SHARED_TARGET_MAX_AGE_MS,
+  targetLabel,
+} from "../quota-logic.js";
 
 const MOD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -28,7 +34,7 @@ const stubs = {
   "gpui-kit": `${element}\nexport class View {}\nexport const div = el;`,
   "gpui-base": `${element}\nexport const v_flex = el, h_flex = el;`,
   herdr: `
-export const host = { props: {}, shared: {}, execs: [], reads: [], overlay: null };
+export const host = { props: {}, shared: {}, execs: [], reads: [], overlay: null, toasts: [] };
 export const exec = async (command, args, options) => {
   host.execs.push({ command, args, options });
   return { code: 0, stdout: ${JSON.stringify(SNAPSHOT)} };
@@ -42,7 +48,8 @@ export const window = () => ({ platform: "linux", visible: true });
 export const theme = () => ({});
 export const checking = () => false;
 export const openOverlay = (spec) => { host.overlay = spec; };
-export const notify = () => {}, playSound = () => {}, setBadge = () => {}, closeOverlay = () => {}, run = () => {};
+export const notify = (toast) => { host.toasts.push(toast); };
+export const playSound = () => {}, setBadge = () => {}, closeOverlay = () => {}, run = () => {};
 export const nextCommand = () => new Promise(() => {});
 `,
 };
@@ -263,4 +270,35 @@ test("dialogTargetSource prefers own props, then a fresh shared target, else loc
   assert.deepEqual(dialogTargetSource({}, { machine: "m" }, now), {});
   assert.deepEqual(dialogTargetSource({}, { machine: "m", seenAt: now + 60_000 }, now), {});
   assert.deepEqual(dialogTargetSource(undefined, undefined, now), {});
+});
+
+test("a remote toast owner names its machine and re-stamps the shared target before toasting", async () => {
+  const { Mod, host, cleanup } = await loadMod();
+  try {
+    const remote = mount(Mod, host, { view: "sidebar", machine: "linux-box", toastOwner: true });
+    // Another card stamped later, so a toast click would otherwise open that card's machine.
+    host.shared["tokenmaxx:target"] = { machine: "other-box", ccstatBin: null, seenAt: Date.now() };
+    host.props = { view: "sidebar", machine: "linux-box", toastOwner: true };
+    const snapshot = {
+      schema_version: 1,
+      buckets: [],
+      alerts: [{ alert_id: "a1", bucket_id: "claude:default:5h", provider: "claude", account: "default", window_label: "5h", state: "exhausted", remaining_pct: 0 }],
+    };
+    remote.applyAlerts(snapshot, { force: true });
+    assert.equal(host.toasts.length, 1);
+    assert.match(host.toasts[0].title, /^\[linux-box\] /);
+    assert.equal(host.shared["tokenmaxx:target"].machine, "linux-box");
+  } finally {
+    cleanup();
+  }
+});
+
+test("targetLabel and labelToastForTarget name only remote targets", () => {
+  assert.equal(targetLabel({ machine: null }), "local");
+  assert.equal(targetLabel(undefined), "local");
+  assert.equal(targetLabel({ machine: "linux-box" }), "on linux-box");
+  const toast = { title: "Quota exhausted", body: "b" };
+  assert.equal(labelToastForTarget(toast, { machine: null }), toast);
+  assert.deepEqual(labelToastForTarget(toast, { machine: "vps" }), { title: "[vps] Quota exhausted", body: "b" });
+  assert.equal(labelToastForTarget(null, { machine: "vps" }), null);
 });

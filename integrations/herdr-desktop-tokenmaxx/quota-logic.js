@@ -353,8 +353,19 @@ export function resolveQuotaTarget(source) {
   return {
     machine: null,
     ccstatBin,
-    error: `Invalid "machine" prop (${JSON.stringify(raw) ?? String(raw)}): use a machine name from \`herdr-app machines\`, or remove it to run locally.`,
+    error: `Invalid "machine" prop (${JSON.stringify(raw) ?? String(raw)}): use a machine name from \`hc machine ls\`, or null / remove it to run locally.`,
   };
+}
+
+/** Where a view's numbers come from, shown in the dialog header and remote toasts. */
+export function targetLabel(target) {
+  return target?.machine ? `on ${target.machine}` : "local";
+}
+
+/** Prefix a toast with its machine when the reporting card reads a remote one. */
+export function labelToastForTarget(toast, target) {
+  if (!toast || !target?.machine) return toast;
+  return { ...toast, title: `[${target.machine}] ${toast.title ?? ""}`.trimEnd() };
 }
 
 /** How long a sidebar's shared target stays valid without a re-stamp (3 refresh ticks). */

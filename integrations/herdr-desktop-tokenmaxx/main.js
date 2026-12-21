@@ -36,6 +36,8 @@ import {
   parseQuotaSnapshot,
   resolveQuotaTarget,
   dialogTargetSource,
+  targetLabel,
+  labelToastForTarget,
   stateColorKey,
   stateShortTag,
 } from "./quota-logic.js";
@@ -262,7 +264,12 @@ export default class TokenmaxxMod extends View {
     savePersistedAlertState(evaluation.nextState);
 
     if (evaluation.toast) {
-      notify(evaluation.toast);
+      // Herdr's toast action (mod.open) can't carry props, so the dialog it opens
+      // takes the shared target: re-stamp ours first, and name a remote machine.
+      if (this.isSidebarMode()) {
+        this.publishTarget();
+      }
+      notify(labelToastForTarget(evaluation.toast, this.target()));
       if (evaluation.sound) {
         playSound(evaluation.sound);
       }
@@ -568,7 +575,7 @@ export default class TokenmaxxMod extends View {
                   .text_color(t.muted)
                   .child(
                     this.snapshot
-                      ? `${buckets.length} bucket(s) · ${this.snapshot.from_cache ? "cached" : "live"} · ${summary.alertCount} alert(s)${summary.isStale ? " · stale" : ""}`
+                      ? `${targetLabel(this.target())} · ${buckets.length} bucket(s) · ${this.snapshot.from_cache ? "cached" : "live"} · ${summary.alertCount} alert(s)${summary.isStale ? " · stale" : ""}`
                       : this.error
                         ? "Failed to load ccstat snapshot"
                         : "Fetching quota windows…",
