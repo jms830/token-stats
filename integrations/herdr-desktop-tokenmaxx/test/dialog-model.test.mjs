@@ -36,8 +36,8 @@ const omp = (account, key, name, short, order, window_label, remaining_pct, stat
   pacing: { state },
   ...extra,
 });
-const seer1 = (...a) => omp("anthropic-98", "org:a47f7bd5d7ae", "Seer 1", "1", 1, ...a);
-const seer2 = (...a) => omp("anthropic-99", "org:d10a165e8c5e", "Seer 2", "2", 2, ...a);
+const work1 = (...a) => omp("anthropic-98", "org:0000000000a1", "Work 1", "1", 1, ...a);
+const work2 = (...a) => omp("anthropic-99", "org:0000000000b2", "Work 2", "2", 2, ...a);
 const agy = (id, group, window_label, remaining_pct, state, resets_at) => ({
   id: `antigravity:${id}`,
   provider: "antigravity",
@@ -58,12 +58,12 @@ function realisticBuckets() {
     agy("gemini-5h", "Gemini Models", "5h", 89.75, "upgrade_tier", "2026-12-20T22:41:30Z"),
     agy("3p-weekly", "Claude and GPT models", "7d", 100, "unknown"),
     agy("gemini-weekly", "Gemini Models", "7d", 81.19, "on_pace", "2026-12-25T15:52:41Z"),
-    seer1("5h", 40, "push_hard", { resets_at: "2026-12-20T20:20:00Z", pacing: { state: "push_hard", time_remaining_pct: 3.93 } }),
-    seer1("7d", 73, "on_pace", { resets_at: "2026-12-27T08:00:00Z" }),
-    seer1("7d", 75, "on_pace", { group: "fable", resets_at: "2026-12-27T08:00:00Z" }),
-    seer2("5h", 100, "on_pace", { resets_at: "2026-12-21T00:40:00Z" }),
-    seer2("7d", 13, "on_pace", { resets_at: "2026-12-22T08:00:00Z" }),
-    seer2("7d", 0, "exhausted", { group: "fable", resets_at: "2026-12-22T08:00:00Z" }),
+    work1("5h", 40, "push_hard", { resets_at: "2026-12-20T20:20:00Z", pacing: { state: "push_hard", time_remaining_pct: 3.93 } }),
+    work1("7d", 73, "on_pace", { resets_at: "2026-12-27T08:00:00Z" }),
+    work1("7d", 75, "on_pace", { group: "fable", resets_at: "2026-12-27T08:00:00Z" }),
+    work2("5h", 100, "on_pace", { resets_at: "2026-12-21T00:40:00Z" }),
+    work2("7d", 13, "on_pace", { resets_at: "2026-12-22T08:00:00Z" }),
+    work2("7d", 0, "exhausted", { group: "fable", resets_at: "2026-12-22T08:00:00Z" }),
     {
       id: "omp:github-copilot-48:copilot:premium",
       provider: "omp",
@@ -78,7 +78,7 @@ function realisticBuckets() {
       id: "omp:openai-codex-91:primary",
       provider: "omp",
       account: "openai-codex-91",
-      account_key: "org:e369eac7a31f",
+      account_key: "org:0000000000c3",
       account_name: "self_serve_business_prolite",
       window_label: "7d",
       window_minutes: 10_080,
@@ -104,8 +104,8 @@ const outline = (snapshot) =>
 
 test("logins come in a fixed order with model caps under their login window", () => {
   assert.deepEqual(outline(snapshotOf(realisticBuckets())), [
-    { title: "Claude Seer 1", plan: "Team 5x", rows: ["5 hours", "Week cap:Fable"] },
-    { title: "Claude Seer 2", plan: "Team 5x", rows: ["5 hours", "Week cap:Fable"] },
+    { title: "Claude Work 1", plan: "Team 5x", rows: ["5 hours", "Week cap:Fable"] },
+    { title: "Claude Work 2", plan: "Team 5x", rows: ["5 hours", "Week cap:Fable"] },
     // A lone login's upstream org/plan id is not a name.
     { title: "Codex", plan: null, rows: ["Week"] },
     { title: "Antigravity", plan: null, rows: ["5 hours Gemini", "Week Gemini"] },
@@ -119,7 +119,7 @@ test("the order never depends on the numbers", () => {
     .map((b) => ({ ...b, remaining_pct: 100 - b.remaining_pct, pacing: { state: "exhausted" } }));
   assert.deepEqual(
     outline(snapshotOf(flipped)).map((l) => l.title),
-    ["Claude Seer 1", "Claude Seer 2", "Codex", "Antigravity", "Copilot"],
+    ["Claude Work 1", "Claude Work 2", "Codex", "Antigravity", "Copilot"],
   );
 });
 
@@ -138,7 +138,7 @@ test("verdicts come from ccstat's pacing state and name the login and window", (
     {
       id: "omp:anthropic-98:5h",
       state: "push_hard",
-      title: "Claude Seer 1 · 5 hours",
+      title: "Claude Work 1 · 5 hours",
       detail: "40% left · resets 20:20 (11m)",
     },
     {
@@ -154,7 +154,7 @@ test("verdicts come from ccstat's pacing state and name the login and window", (
     {
       id: "omp:anthropic-99:7d:fable",
       state: "exhausted",
-      title: "Fable on Seer 2",
+      title: "Fable on Work 2",
       detail: "until Tue 08:00 (1d 11h) · other models fine",
     },
   ]);
@@ -170,7 +170,7 @@ test("an empty or throttled login window is an ease-off verdict; its empty cap s
   assert.deepEqual(
     verdicts.easeOff.map((v) => `${v.title}: ${v.detail}`),
     [
-      "Claude Seer 2 · Week: empty · back Tue 08:00 (1d 11h)",
+      "Claude Work 2 · Week: empty · back Tue 08:00 (1d 11h)",
       "Codex · Week: burning fast · 62% left · resets Sat 21:50 (6d 1h)",
     ],
   );
