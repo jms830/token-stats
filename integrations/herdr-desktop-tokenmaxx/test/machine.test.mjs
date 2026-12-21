@@ -302,3 +302,34 @@ test("targetLabel and labelToastForTarget name only remote targets", () => {
   assert.deepEqual(labelToastForTarget(toast, { machine: "vps" }), { title: "[vps] Quota exhausted", body: "b" });
   assert.equal(labelToastForTarget(null, { machine: "vps" }), null);
 });
+
+test("alert cooldown is per machine: one machine's alert does not mute another's", async () => {
+  const store = new Map();
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
+  });
+  const { Mod, host, cleanup } = await loadMod();
+  try {
+    const snapshot = {
+      schema_version: 1,
+      buckets: [],
+      alerts: [{ alert_id: "a1", bucket_id: "claude:default:5h", provider: "claude", account: "default", window_label: "5h", state: "exhausted", remaining_pct: 0 }],
+    };
+    const a = mount(Mod, host, { view: "sidebar", machine: "box-a" });
+    a.applyAlerts(snapshot);
+    assert.equal(host.toasts.length, 1);
+    a.applyAlerts(snapshot);
+    assert.equal(host.toasts.length, 1, "same machine, same alert: cooled down");
+
+    const b = mount(Mod, host, { view: "sidebar", machine: "box-b" });
+    b.applyAlerts(snapshot);
+    assert.equal(host.toasts.length, 2, "another machine's first alert still toasts");
+    assert.match(host.toasts[1].title, /^\[box-b\] /);
+  } finally {
+    cleanup();
+    if (saved) Object.defineProperty(globalThis, "localStorage", saved);
+    else delete globalThis.localStorage;
+  }
+});

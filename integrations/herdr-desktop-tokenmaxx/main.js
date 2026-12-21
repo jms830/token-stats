@@ -45,18 +45,23 @@ import {
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
 const TARGET_KEY = "tokenmaxx:target";
 
-function loadPersistedAlertState() {
+// Cooldown state is kept per machine, so one machine's alert never mutes another's.
+function alertStorageKey(machine) {
+  return machine ? `${ALERT_STORAGE_KEY}:${machine}` : ALERT_STORAGE_KEY;
+}
+
+function loadPersistedAlertState(machine) {
   try {
-    const raw = localStorage.getItem(ALERT_STORAGE_KEY);
+    const raw = localStorage.getItem(alertStorageKey(machine));
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
 }
 
-function savePersistedAlertState(state) {
+function savePersistedAlertState(machine, state) {
   try {
-    localStorage.setItem(ALERT_STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(alertStorageKey(machine), JSON.stringify(state));
   } catch {}
 }
 
@@ -87,7 +92,7 @@ export default class TokenmaxxMod extends View {
       this.target();
     }
 
-    this.lastAlertState = loadPersistedAlertState();
+    this.lastAlertState = loadPersistedAlertState(this.target().machine);
 
     cx.timer.every(30_000, (tickCx) => {
       if (this.isSidebarMode()) {
@@ -261,7 +266,7 @@ export default class TokenmaxxMod extends View {
       return;
     }
     this.lastAlertState = evaluation.nextState;
-    savePersistedAlertState(evaluation.nextState);
+    savePersistedAlertState(this.target().machine, evaluation.nextState);
 
     if (evaluation.toast) {
       // Herdr's toast action (mod.open) can't carry props, so the dialog it opens
@@ -337,13 +342,15 @@ export default class TokenmaxxMod extends View {
                   .font_semibold()
                   .text_color(t.foreground)
                   .child(
-                    this.error
-                      ? this.target().error
-                        ? "Quota: fix machine prop"
-                        : "Quota: check ccstat"
-                      : this.snapshot
-                        ? summary.headline
-                        : "Loading quota…",
+                    `${this.target().machine ? `[${this.target().machine}] ` : ""}${
+                      this.error
+                        ? this.target().error
+                          ? "Quota: fix machine prop"
+                          : "Quota: check ccstat"
+                        : this.snapshot
+                          ? summary.headline
+                          : "Loading quota…"
+                    }`,
                   ),
               ),
           )
@@ -574,11 +581,13 @@ export default class TokenmaxxMod extends View {
                   .text_size(12)
                   .text_color(t.muted)
                   .child(
-                    this.snapshot
-                      ? `${targetLabel(this.target())} · ${buckets.length} bucket(s) · ${this.snapshot.from_cache ? "cached" : "live"} · ${summary.alertCount} alert(s)${summary.isStale ? " · stale" : ""}`
-                      : this.error
-                        ? "Failed to load ccstat snapshot"
-                        : "Fetching quota windows…",
+                    `${targetLabel(this.target())} · ${
+                      this.snapshot
+                        ? `${buckets.length} bucket(s) · ${this.snapshot.from_cache ? "cached" : "live"} · ${summary.alertCount} alert(s)${summary.isStale ? " · stale" : ""}`
+                        : this.error
+                          ? "Failed to load ccstat snapshot"
+                          : "Fetching quota windows…"
+                    }`,
                   ),
               ),
           )
