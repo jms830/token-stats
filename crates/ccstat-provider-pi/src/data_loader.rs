@@ -119,6 +119,10 @@ impl CopyLedger {
         self.lock().committed.keys.clone()
     }
 
+    fn has_committed_positions(&self) -> bool {
+        !self.lock().committed.positions.is_empty()
+    }
+
     fn committed_lines(&self, file: &Path) -> HashSet<usize> {
         self.lock()
             .committed
@@ -136,8 +140,13 @@ impl CopyLedger {
 /// A loader's part in copy detection across the Pi and OMP walks.
 enum Copies<'a> {
     None,
-    /// Pi: stage what it reports (everything without a filter).
-    Stage(&'a CopyLedger, Option<&'a UsageFilter>),
+    /// Pi: stage what it reports (everything without a filter); message
+    /// positions too when `positions` (the roots overlap).
+    Stage {
+        ledger: &'a CopyLedger,
+        filter: Option<&'a UsageFilter>,
+        positions: bool,
+    },
     /// OMP: skip what Pi committed.
     Skip(&'a CopyLedger),
 }
@@ -145,6 +154,8 @@ enum Copies<'a> {
 /// Data loader for Pi usage data.
 pub struct DataLoader {
     sessions_dir: PathBuf,
+    /// Stage message positions: OMP's root overlaps this one.
+    copy_positions: bool,
     copy_ledger: Option<CopyLedger>,
     copy_filter: Option<UsageFilter>,
 }
@@ -154,6 +165,7 @@ impl ProviderDataLoader for DataLoader {
     async fn new() -> Result<Self> {
         Ok(DataLoader {
             sessions_dir: sessions_dir_for("PI_AGENT_DIR", ".pi", "Pi")?,
+            copy_positions: false,
             copy_ledger: None,
             copy_filter: None,
         })
@@ -161,7 +173,11 @@ impl ProviderDataLoader for DataLoader {
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
         let copies = match &self.copy_ledger {
-            Some(ledger) => Copies::Stage(ledger, self.copy_filter.as_ref()),
+            Some(ledger) => Copies::Stage {
+                ledger,
+                filter: self.copy_filter.as_ref(),
+                positions: self.copy_positions,
+            },
             None => Copies::None,
         };
         load_sessions(&self.sessions_dir, "pi", copies)
@@ -191,7 +207,7 @@ pub struct OmpDataLoader {
 impl ProviderDataLoader for OmpDataLoader {
     async fn new() -> Result<Self> {
         Ok(OmpDataLoader {
-            sessions_dir: sessions_dir_for("OMP_AGENT_DIR", ".omp", "oh-my-pi")?,
+            sessions_dir: sessions_dir_for("OMP_AGENT_DIR", ".omp", "OMP")?,
             copy_ledger: None,
         })
     }
@@ -239,22 +255,30 @@ pub struct ResolvedLoaders {
 ///
 /// Missing roots never overlap.
 pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLoaders {
-    let note = match (
+    let ledger = CopyLedger::default();
+    let mut note = None;
+    match (
         std::fs::canonicalize(&pi.sessions_dir),
         std::fs::canonicalize(&omp.sessions_dir),
     ) {
+        // No OMP data: nothing to match against.
+        (_, Err(_)) => {}
         (Ok(pi_root), Ok(omp_root))
             if pi_root.starts_with(&omp_root) || omp_root.starts_with(&pi_root) =>
         {
-            Some(
+            note = Some(
                 "pi and omp sessions directories overlap; messages pi reports are not counted again under omp",
-            )
+            );
+            pi.copy_positions = true;
+            pi.copy_ledger = Some(ledger.clone());
+            omp.copy_ledger = Some(ledger.clone());
         }
-        _ => None,
-    };
-    let ledger = CopyLedger::default();
-    pi.copy_ledger = Some(ledger.clone());
-    omp.copy_ledger = Some(ledger.clone());
+        // Separate roots: only copies between them need matching.
+        _ => {
+            pi.copy_ledger = Some(ledger.clone());
+            omp.copy_ledger = Some(ledger.clone());
+        }
+    }
     ResolvedLoaders {
         pi,
         omp,
@@ -311,8 +335,11 @@ fn load_sessions<'a>(
             let (project, session_id) = session_location(sessions_dir, &path);
             // The same file reached by both walks has one canonical path.
             let file = match &copies {
-                Copies::None => None,
-                _ => std::fs::canonicalize(&path).ok(),
+                Copies::Stage { positions: true, .. } => std::fs::canonicalize(&path).ok(),
+                Copies::Skip(ledger) if ledger.has_committed_positions() => {
+                    std::fs::canonicalize(&path).ok()
+                }
+                _ => None,
             };
             let skip_lines = match (&copies, &file) {
                 (Copies::Skip(ledger), Some(file)) => ledger.committed_lines(file),
@@ -332,7 +359,7 @@ fn load_sessions<'a>(
                 Ok((parsed, keys)) => {
                     seen.extend(keys);
                     for (entry, key, line) in parsed {
-                        if let Copies::Stage(ledger, filter) = &copies
+                        if let Copies::Stage { ledger, filter, .. } = &copies
                             && filter.is_none_or(|f| f.matches(&entry))
                         {
                             ledger.stage(key, file.as_deref().map(|f| (f, line)));
@@ -996,6 +1023,7 @@ mod tests {
     fn pi_loader(sessions_dir: PathBuf) -> DataLoader {
         DataLoader {
             sessions_dir,
+            copy_positions: false,
             copy_ledger: None,
             copy_filter: None,
         }
@@ -1718,10 +1746,14 @@ mod tests {
         assert!(resolved.note.is_none());
         // Copy detection is report-wide, so separate roots share it too.
         assert!(resolved.pi.copy_ledger.is_some() && resolved.omp.copy_ledger.is_some());
+        // Disjoint roots: only copy keys are matched, not file positions.
+        assert!(!resolved.pi.copy_positions);
 
         let missing = dir.path().join("missing");
         let resolved = resolve_overlap(pi_loader(missing.clone()), omp_loader(missing));
         assert!(resolved.note.is_none());
+        // No OMP root: no copy detection at all.
+        assert!(resolved.pi.copy_ledger.is_none() && resolved.omp.copy_ledger.is_none());
     }
 
     fn copy_line(input: u64) -> String {
