@@ -32,7 +32,7 @@ const SNAPSHOT = JSON.stringify({
 const element = "const el = () => new Proxy(function () {}, { get: () => el, apply: () => el() });";
 const stubs = {
   "gpui-kit": `${element}\nexport class View {}\nexport const div = el;`,
-  "gpui-base": `${element}\nexport const v_flex = el, h_flex = el, TextareaState = el, Textarea = el;`,
+  "gpui-base": `${element}\nexport const v_flex = el, h_flex = el, Popup = el, TextareaState = el, Textarea = el;`,
   herdr: `
 export const host = { props: {}, shared: {}, execs: [], reads: [], overlay: null, toasts: [] };
 export const exec = async (command, args, options) => {
@@ -90,7 +90,7 @@ async function refresh(Mod) {
 function mount(Mod, host, layoutProps) {
   host.props = layoutProps;
   const mod = new Mod();
-  mod.init(layoutProps, { notify() {}, spawn() {}, timer: { every() {} } });
+  mod.init(layoutProps, { notify() {}, spawn() {}, timer: { every() {} }, focus_handle: () => ({ focus() {} }) });
   return mod;
 }
 

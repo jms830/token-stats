@@ -125,7 +125,7 @@ test("classifySummary, formatSidebarPills, and buildKickoffPrompt prioritize sur
   const pills = formatSidebarPills(snap, 2, nowMs);
   assert.equal(pills.length, 2);
   assert.equal(pills[0].label, "codex 5h");
-  assert.equal(pills[0].colorKey, "working");
+  assert.equal(pills[0].colorKey, "ansi2");
   assert.equal(stateColorKey("exhausted"), "blocked");
 
   const prompt = buildKickoffPrompt(snap, nowMs);

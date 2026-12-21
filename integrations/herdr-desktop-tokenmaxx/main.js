@@ -5,7 +5,7 @@
 // template (shared with Pi and the Herdr TUI plugin through `ccstat quota prompt`).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
+import { v_flex, h_flex, Popup, TextareaState, Textarea } from "gpui-base";
 import {
   exec,
   readTextFile,
@@ -25,25 +25,29 @@ import {
   nextCommand,
 } from "herdr";
 import {
-  actionLabel,
   alertDeliveryPlan,
   buildKickoffPrompt,
+  buildVerdicts,
   classifySummary,
+  describeNoData,
   evaluateDesktopAlerts,
-  formatCountdown,
+  formatDataAge,
   formatPctText,
+  formatResetText,
   formatSidebarPills,
-  isEstimateBucket,
+  groupQuotaByLogin,
+  paceTickPct,
   parseQuotaSnapshot,
-  sortByAccountOrder,
   snapshotOutlivedReset,
+  snapshotIsStale,
+  verdictStatusText,
+  toastForSender,
+  sharedTargetConflicts,
   resolveQuotaTarget,
   dialogTargetSource,
   targetLabel,
   labelToastForTarget,
   stateColorKey,
-  stateShortTag,
-  shortProviderLabel,
 } from "./quota-logic.js";
 
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
@@ -89,9 +93,17 @@ export default class TokenmaxxMod extends View {
     this.promptState = null;
     this.promptBusy = false;
     this.promptNote = null;
+    this.menuOpen = false;
+    this.menuClosedAt = 0;
+    // The dialog takes the keyboard for R / C / Esc.
+    this.handle = cx.focus_handle();
 
     if (checking()) {
       return;
+    }
+
+    if (!this.isSidebarMode()) {
+      this.handle.focus();
     }
 
     // The palette opens the dialog without layout props; it reads the sidebar's
@@ -297,20 +309,31 @@ export default class TokenmaxxMod extends View {
 
   /** Fill the kickoff prompt from the cached snapshot and the user's template. */
   loadPromptText(cx) {
+    const gen = (this.promptTextGen = (this.promptTextGen ?? 0) + 1);
+    this.promptTextLoading = true;
     cx.spawn(async (asyncCx) => {
       const res = await this.runCcstat(["quota", "prompt"]);
+      // A newer render (a later refresh or save) owns the text.
+      if (gen !== this.promptTextGen) return;
+      this.promptTextLoading = false;
+      // The built-in text stands in only when ccstat could not render the user's template.
       this.promptText = res.ok && res.stdout.trim() ? res.stdout.trim() : null;
       asyncCx.notify();
     });
   }
 
   openPromptEditor(cx) {
+    const gen = (this.promptEditorGen = (this.promptEditorGen ?? 0) + 1);
     this.editingPrompt = true;
     this.promptBusy = true;
+    this.promptEditorLoading = true;
     this.promptNote = null;
     cx.notify();
     cx.spawn(async (asyncCx) => {
       const res = await this.runCcstat(["--json", "quota", "prompt", "show"]);
+      // The editor was closed (or reopened) meanwhile: this load no longer owns it.
+      if (gen !== this.promptEditorGen) return;
+      this.promptEditorLoading = false;
       this.promptBusy = false;
       let info = null;
       if (res.ok) {
@@ -338,14 +361,23 @@ export default class TokenmaxxMod extends View {
   }
 
   closePromptEditor(cx) {
+    // A reopened editor would reload the old template and allow a second, overwriting save.
+    if (this.promptSaving) return;
     const overlay = props()?.overlay;
     if (this.isPromptDialog() && overlay) {
       closeOverlay(overlay);
       return;
     }
+    this.promptEditorGen = (this.promptEditorGen ?? 0) + 1;
+    if (this.promptEditorLoading) {
+      this.promptEditorLoading = false;
+      this.promptBusy = false;
+    }
     this.editingPrompt = false;
     this.promptNote = null;
     this.promptState?.blur();
+    // Hand R / C / Esc back to the dialog.
+    if (!this.isSidebarMode()) this.handle?.focus();
     cx.notify();
   }
 
@@ -354,6 +386,7 @@ export default class TokenmaxxMod extends View {
     const text = reset ? "" : (this.promptState?.value() ?? "");
     const resetting = reset || text.trim() === "";
     this.promptBusy = true;
+    this.promptSaving = true;
     this.promptNote = null;
     cx.notify();
     cx.spawn(async (asyncCx) => {
@@ -362,6 +395,7 @@ export default class TokenmaxxMod extends View {
         resetting ? ["quota", "prompt", "reset"] : ["quota", "prompt", "set", `--text=${text}`],
       );
       this.promptBusy = false;
+      this.promptSaving = false;
       if (!res.ok) {
         this.promptNote = { error: true, text: res.error };
         asyncCx.notify();
@@ -508,11 +542,15 @@ export default class TokenmaxxMod extends View {
 
     if (evaluation.toast) {
       // Herdr's toast action (mod.open) can't carry props, so the dialog it opens
-      // takes the shared target: re-stamp ours first, and name a remote machine.
+      // takes the shared target: re-stamp ours first, and name a remote machine. When
+      // another live sidebar shares a different target it can re-stamp before the
+      // click, so the toast then has no click action rather than a wrong one.
+      let opensSharedTarget = false;
       if (this.isSidebarMode()) {
+        opensSharedTarget = !sharedTargetConflicts(shared(TARGET_KEY), this.target(), Date.now());
         this.publishTarget();
       }
-      notify(labelToastForTarget(evaluation.toast, this.target()));
+      notify(toastForSender(labelToastForTarget(evaluation.toast, this.target()), { opensSharedTarget }));
       if (evaluation.sound) {
         playSound(evaluation.sound);
       }
@@ -526,8 +564,8 @@ export default class TokenmaxxMod extends View {
       // Raw props: the dialog re-validates them, so a bad `machine` errors there too.
       props: { view: "overlay", ccstatBin: own.ccstatBin ?? null, machine: own.machine ?? null },
       kind: "dialog",
-      width: 740,
-      height: 540,
+      width: 760,
+      height: 700,
     });
   }
 
@@ -633,235 +671,427 @@ export default class TokenmaxxMod extends View {
       );
   }
 
-  renderBucketRow(t, bucket, idx, nowMs) {
-    const state = bucket?.pacing?.state || "unknown";
-    const color = t[stateColorKey(state)] ?? t.muted;
-    const pctKnown = typeof bucket.remaining_pct === "number";
-    const pct = pctKnown ? Math.round(bucket.remaining_pct) : 0;
-    const pctText = formatPctText(bucket.remaining_pct);
-    const trackW = 132;
-    const fillW = Math.max(0, Math.min(trackW, Math.round((pct / 100) * trackW)));
-    const reset = formatCountdown(bucket.resets_in_secs, bucket.resets_at ?? null, nowMs);
-    const estimate = isEstimateBucket(bucket);
-    const providerLabel = shortProviderLabel(bucket, this.snapshot?.buckets);
-    // Scoped labels (`claude B/fable`, `claude/est`) already name their group.
-    const groupText =
-      bucket.group && bucket.group !== "local-est" && !providerLabel.includes("/")
-        ? ` · ${bucket.group}`
-        : "";
+  // Every colour below is ccstat's own pacing state for that bucket; nothing re-derives it.
+  tone(t, state) {
+    return t[stateColorKey(state)] ?? t.muted;
+  }
 
+  copyPrompt(cx) {
+    // Until ccstat renders this snapshot's prompt, Copy would hand over an older or built-in text.
+    if (!this.snapshot || this.promptTextLoading) return;
+    // Same gate as the USE NOW card: no copy of advice that went out of date or reset.
+    if (buildVerdicts(this.snapshot, Date.now()).useNow.length === 0) return;
+    // ccstat's render of the user's template; the built-in text when this ccstat has none.
+    cx.write_to_clipboard(this.promptText ?? buildKickoffPrompt(this.snapshot, Date.now()));
+    this.copied = true;
+    cx.notify();
+  }
+
+  closeMenu(cx) {
+    this.menuOpen = false;
+    this.menuClosedAt = Date.now();
+    cx.notify();
+  }
+
+  onOverlayKey(e, cx) {
+    const key = e.keystroke;
+    if (this.editingPrompt) {
+      // Letters belong to the prompt text box; Esc leaves the editor.
+      if (key !== "escape") return;
+      this.closePromptEditor(cx);
+    } else if (key === "escape") {
+      if (this.menuOpen) this.closeMenu(cx);
+      else if (props()?.overlay) closeOverlay(props().overlay);
+    } else if (key === "r") {
+      this.refresh(cx, { live: true, checkAlerts: true });
+    } else if (key === "c") {
+      this.copyPrompt(cx);
+    } else {
+      return;
+    }
+    cx.stop_propagation();
+  }
+
+  button(t, id, label, { primary = false, hint = null, tooltip = null, onClick }) {
     return h_flex()
-      .id(`tm-row-${idx}`)
-      .w_full()
-      .px(12)
-      .py(8)
-      .gap(12)
+      .id(id)
+      .flex_none()
+      .h(26)
+      .px(10)
+      .gap(8)
       .items_center()
-      .rounded(7)
-      .bg(t.surface)
+      .rounded(6)
       .border_1()
-      .border_color(t.border)
+      .border_color(primary ? t.solid : t.input)
+      .bg(primary ? t.solid : t.raised)
+      .text_size(12)
+      .font_medium()
+      .text_color(primary ? t.solid_foreground : t.foreground)
+      .cursor_pointer()
+      .hover((s) => s.opacity(0.88))
+      .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
+      .on_click(onClick)
+      .child(label)
+      .when(Boolean(hint), (el) => el.child(div().text_size(10.5).opacity(0.6).child(hint)));
+  }
+
+  renderMoreMenu(t) {
+    const p = props() ?? {};
+    const trigger = h_flex()
+      .id("tm-more")
+      .flex_none()
+      .w(28)
+      .h(26)
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .border_1()
+      .border_color(t.input)
+      .bg(this.menuOpen ? t.hover : t.raised)
+      .text_size(14)
+      .text_color(t.muted)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip("More actions")
+      .on_click((_e, cx) => {
+        // The press that closed the menu from outside lands here too; don't reopen it.
+        if (Date.now() - (this.menuClosedAt ?? 0) < 250) return;
+        this.menuOpen = !this.menuOpen;
+        cx.notify();
+      })
+      .child("⋯");
+    const item = (id, label, detail, onClick) =>
+      v_flex()
+        .id(id)
+        .px(10)
+        .py(6)
+        .gap(1)
+        .rounded(6)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click(onClick)
+        .child(div().text_size(12.5).text_color(t.foreground).child(label))
+        .child(div().text_size(11).text_color(t.dim).child(detail));
+    const menu = v_flex()
+      .id("tm-more-menu")
+      .w(240)
+      .mt(4)
+      .p(4)
+      .gap(2)
+      .rounded(8)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.input)
+      .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
       .child(
-        v_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(2)
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(div().size(7).rounded_full().flex_none().bg(color))
-              .child(
-                div()
-                  .truncate()
-                  .font_semibold()
-                  .text_size(13)
-                  .text_color(t.foreground)
-                  .child(`${providerLabel}${groupText}`),
-              )
-              .child(
-                div()
-                  .flex_none()
-                  .px(6)
-                  .py(1)
-                  .rounded(4)
-                  .bg(t.raised)
-                  .text_size(11)
-                  .text_color(t.muted)
-                  .child(
-                    estimate
-                      ? `${bucket.window_label} · local estimate`
-                      : bucket.plan_type
-                        ? `${bucket.window_label} · ${bucket.plan_type}`
-                        : bucket.window_label,
-                  ),
-              ),
-          )
-          .child(
-            div()
-              .truncate()
-              .text_size(11.5)
-              .text_color(t.muted)
-              .child(bucket?.pacing?.recommendation || ""),
-          ),
+        item("tm-edit-prompt", "Edit kickoff prompt", "Change the template Copy fills in", (_e, cx) => {
+          this.closeMenu(cx);
+          this.openPromptEditor(cx);
+        }),
       )
       .child(
-        v_flex()
-          .w(trackW)
-          .flex_none()
-          .gap(4)
-          .child(
-            h_flex()
-              .justify_between()
-              .text_size(11.5)
-              .child(div().font_semibold().text_color(t.foreground).child(`${pctText} left`))
-              .child(div().text_color(t.dim).child(reset === "-" ? "no reset" : `in ${reset}`)),
-          )
-          .child(
-            div()
-              .w(trackW)
-              .h(6)
-              .rounded(3)
-              .overflow_hidden()
-              .bg(t.raised)
-              .child(div().h_full().w(fillW).bg(color)),
-          ),
+        item("tm-alert", "Send test alert", "Toast the current alerts now", (_e, cx) => {
+          this.closeMenu(cx);
+          this.refresh(cx, { live: false, checkAlerts: true, forceAlert: true });
+        }),
+      )
+      .child(
+        item("tm-new-tab", "New tab for token-maxxing", "Closes this dialog", () => {
+          if (p.overlay) closeOverlay(p.overlay);
+          run("tab.new", { name: "tokenmaxx" });
+        }),
+      );
+    return Popup.new("tm-more-popup", trigger)
+      .anchor("top_right")
+      .when(Boolean(this.menuOpen), (el) => el.content(menu));
+  }
+
+  // Remaining-quota bar with an even-pace tick: the share of the window's time still left.
+  renderBar(t, id, bucket, color, nowMs, thickness) {
+    const pct = typeof bucket.remaining_pct === "number" ? bucket.remaining_pct : 0;
+    const tick = paceTickPct(bucket, nowMs);
+    const height = thickness + 6;
+    return div()
+      .id(id)
+      .flex_1()
+      .min_w(0)
+      .h(height)
+      .relative()
+      .when(tick !== null, (el) =>
+        el.tooltip(`Tick = even pace: ${Math.round(tick)}% of this window's time is left`),
       )
       .child(
         div()
-          .w(78)
-          .flex_none()
-          .px(8)
-          .py(4)
-          .rounded(6)
+          .absolute()
+          .left(0)
+          .right(0)
+          .top(3)
+          .h(thickness)
+          .rounded(thickness / 2)
+          .overflow_hidden()
           .bg(t.raised)
+          .child(div().h_full().w(`${pct}%`).bg(color)),
+      )
+      .when(tick !== null, (el) =>
+        el.child(
+          div()
+            .absolute()
+            .top(0)
+            .left(`${tick}%`)
+            .w(2)
+            .h(height)
+            .rounded(1)
+            .bg(t.foreground)
+            .opacity(0.7),
+        ),
+      );
+  }
+
+  renderWindowRow(t, row, nowMs) {
+    const b = row.bucket;
+    const color = this.tone(t, b.pacing?.state);
+    const label = row.model ? `${row.label} · ${row.model} cap` : row.label;
+    return h_flex()
+      .h(22)
+      .gap(12)
+      .items_center()
+      .child(
+        h_flex()
+          .w(150)
+          .flex_none()
+          .min_w(0)
+          .gap(6)
+          .items_center()
+          .child(div().flex_none().text_size(12.5).text_color(t.foreground).child(label))
+          .when(Boolean(row.pool), (el) =>
+            el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(row.pool)),
+          ),
+      )
+      .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, 6))
+      .child(
+        h_flex()
+          .w(196)
+          .flex_none()
+          .justify_end()
+          .gap(5)
+          .text_size(12)
+          .child(div().font_semibold().text_color(t.foreground).child(formatPctText(b.remaining_pct)))
+          .child(div().text_color(t.muted).child(`· ${formatResetText(b, nowMs)}`)),
+      );
+  }
+
+  renderCapRow(t, cap, nowMs) {
+    const b = cap.bucket;
+    const color = this.tone(t, b.pacing?.state);
+    const empty = b.pacing?.state === "exhausted";
+    return h_flex()
+      .h(18)
+      .gap(12)
+      .items_center()
+      .child(
+        div()
+          .w(150)
+          .flex_none()
+          .pl(14)
+          .truncate()
+          .text_size(11.5)
+          .text_color(empty ? color : t.muted)
+          .child(`↳ ${cap.model} cap`),
+      )
+      .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, 3))
+      .child(
+        h_flex()
+          .w(196)
+          .flex_none()
+          .justify_end()
+          .gap(5)
+          .text_size(11.5)
+          .child(div().text_color(empty ? color : t.muted).child(formatPctText(b.remaining_pct)))
+          .child(div().text_color(t.dim).child(`· ${formatResetText(b, nowMs)}`)),
+      );
+  }
+
+  renderLogin(t, login, nowMs) {
+    return v_flex()
+      .gap(3)
+      .child(
+        h_flex()
+          .gap(6)
+          .pb(2)
+          .items_center()
           .text_size(11)
           .font_semibold()
-          .text_color(color)
-          .child(stateShortTag(state)),
+          .child(div().text_color(t.muted).child(login.familyTitle.toUpperCase()))
+          .when(Boolean(login.name), (el) =>
+            el
+              .child(div().text_color(t.dim).child("·"))
+              .child(div().text_color(t.foreground).child(login.name)),
+          )
+          .child(div().flex_1())
+          .when(Boolean(login.plan), (el) =>
+            el.child(div().font_normal().text_color(t.dim).child(login.plan)),
+          ),
+      )
+      .children(
+        login.rows.flatMap((row) => [
+          this.renderWindowRow(t, row, nowMs),
+          ...row.caps.map((cap) => this.renderCapRow(t, cap, nowMs)),
+        ]),
       );
+  }
+
+  renderVerdictCard(t, key, label, color, items, action = null) {
+    const shown = items.slice(0, 3);
+    return v_flex()
+      .id(`tm-card-${key}`)
+      .flex_1()
+      .min_w(0)
+      .p(12)
+      .gap(8)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(div().text_size(10.5).font_semibold().text_color(color).child(label))
+      .children(
+        shown.map((item) =>
+          h_flex()
+            .gap(8)
+            .items_start()
+            .child(div().mt(5).size(6).flex_none().rounded_full().bg(this.tone(t, item.state)))
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(1)
+                .child(
+                  div()
+                    .truncate()
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .child(item.title),
+                )
+                .child(div().text_size(11.5).text_color(t.muted).child(item.detail)),
+            ),
+        ),
+      )
+      .when(items.length > shown.length, (el) =>
+        el.child(div().text_size(11).text_color(t.dim).child(`+${items.length - shown.length} more below`)),
+      )
+      .when(Boolean(action), (el) => el.child(h_flex().pt(2).child(action)));
   }
 
   renderOverlayView(t) {
     const p = props() ?? {};
     const nowMs = Date.now();
-    const summary = classifySummary(this.snapshot, nowMs);
-    const buckets = sortByAccountOrder(this.snapshot?.buckets ?? []);
-    const errors = this.snapshot?.provider_errors ?? [];
-    const hasPush = summary.pushBuckets.length > 0 || summary.upgradeBuckets.length > 0;
-    const promptText =
-      this.promptText ?? (this.snapshot ? buildKickoffPrompt(this.snapshot, nowMs) : "");
+    const snapshot = this.snapshot;
+    const { logins, noData } = groupQuotaByLogin(snapshot);
+    const verdicts = buildVerdicts(snapshot, nowMs);
+    const verdictNote = snapshot ? verdictStatusText(verdicts) : null;
+    const noDataLine = describeNoData(noData);
+    const errors = snapshot?.provider_errors ?? [];
+    const stale = snapshotIsStale(snapshot, nowMs);
+    const ageText = snapshot
+      ? `${formatDataAge(snapshot, nowMs)}${stale ? " · stale" : ""}`
+      : this.error
+        ? "could not read ccstat"
+        : "loading…";
 
-    const actionButton = (id, label, primary, onClick) =>
-      h_flex()
-        .id(id)
-        .h(28)
-        .px(10)
-        .items_center()
-        .rounded(6)
-        .border_1()
-        .border_color(primary ? t.solid : t.input)
-        .bg(primary ? t.solid : t.raised)
-        .text_size(12)
-        .font_medium()
-        .text_color(primary ? t.solid_foreground : t.foreground)
-        .cursor_pointer()
-        .hover((s) => s.opacity(0.88))
-        .on_click(onClick)
-        .child(label);
+    const cards = [];
+    if (verdicts.useNow.length > 0) {
+      cards.push(
+        this.renderVerdictCard(
+          t,
+          "use",
+          "USE NOW",
+          t.ansi2,
+          verdicts.useNow,
+          this.button(
+            t,
+            "tm-copy-prompt",
+            this.promptTextLoading ? "Preparing prompt…" : this.copied ? "Copied" : "Copy kickoff prompt",
+            {
+              primary: true,
+              hint: "C",
+              onClick: (_e, cx) => this.copyPrompt(cx),
+            },
+          ),
+        ),
+      );
+    }
+    if (verdicts.easeOff.length > 0) {
+      cards.push(this.renderVerdictCard(t, "ease", "EASE OFF", t.working, verdicts.easeOff));
+    }
+    if (verdicts.modelCap.length > 0) {
+      cards.push(this.renderVerdictCard(t, "cap", "MODEL CAP", t.blocked, verdicts.modelCap));
+    }
+    // The prompt editor reuses the dialog's button style.
+    const actionButton = (id, label, primary, onClick) => this.button(t, id, label, { primary, onClick });
 
     return v_flex()
       .id("tokenmaxx-overlay")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => this.onOverlayKey(e, cx))
       .size_full()
       .min_h(0)
-      .p(16)
-      .gap(12)
       .bg(t.popover)
       .text_size(13)
       .child(
         h_flex()
-          .gap(10)
+          .px(18)
+          .pt(14)
+          .pb(12)
+          .gap(8)
           .items_center()
-          .justify_between()
           .child(
-            v_flex()
+            h_flex()
               .flex_1()
               .min_w(0)
-              .gap(2)
-              .child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .child(
-                    div()
-                      .text_size(16)
-                      .font_semibold()
-                      .text_color(t.foreground)
-                      .child("Tokenmaxx Quota"),
-                  )
-                  .child(
-                    div()
-                      .px(7)
-                      .py(2)
-                      .rounded(5)
-                      .bg(t.raised)
-                      .text_size(11)
-                      .font_semibold()
-                      .text_color(
-                        summary.pushBuckets.length > 0
-                          ? t.working
-                          : summary.warningBuckets.length > 0
-                            ? t.blocked
-                            : t.done,
-                      )
-                      .child(summary.badge),
-                  ),
-              )
+              .gap(10)
+              .items_center()
+              .child(div().flex_none().text_size(15).font_semibold().text_color(t.foreground).child("Token budget"))
               .child(
                 div()
                   .truncate()
                   .text_size(12)
-                  .text_color(t.muted)
-                  .child(
-                    `${targetLabel(this.target())} · ${
-                      this.snapshot
-                        ? `${buckets.length} bucket(s) · ${this.snapshot.from_cache ? "cached" : "live"} · ${summary.alertCount} alert(s)${summary.isStale ? " · stale" : ""}`
-                        : this.error
-                          ? "Failed to load ccstat snapshot"
-                          : "Fetching quota windows…"
-                    }`,
-                  ),
+                  .text_color(stale ? t.working : t.dim)
+                  .child(`${targetLabel(this.target())} · ${ageText}`),
               ),
           )
           .child(
-            h_flex()
-              .gap(6)
-              .flex_none()
-              .child(
-                actionButton("tm-refresh", this.loading ? "Refreshing…" : "Refresh Live", false, (_e, cx) =>
-                  this.refresh(cx, { live: true, checkAlerts: true }),
-                ),
-              )
-              .child(
-                actionButton("tm-edit-prompt", "Edit Prompt", false, (_e, cx) =>
-                  this.editingPrompt ? this.closePromptEditor(cx) : this.openPromptEditor(cx),
-                ),
-              )
-              .child(
-                actionButton("tm-alert", "Test Alert", false, (_e, cx) =>
-                  this.refresh(cx, { live: false, checkAlerts: true, forceAlert: true }),
-                ),
-              )
-              .when(Boolean(p.overlay), (el) =>
-                el.child(
-                  actionButton("tm-close", "Close", false, () => closeOverlay(p.overlay)),
-                ),
-              ),
+            this.button(t, "tm-refresh", this.loading ? "Refreshing…" : "Refresh", {
+              hint: "R",
+              tooltip: "Ask ccstat for a live read",
+              onClick: (_e, cx) => this.refresh(cx, { live: true, checkAlerts: true }),
+            }),
+          )
+          .child(this.renderMoreMenu(t))
+          .when(Boolean(p.overlay), (el) =>
+            el.child(
+              h_flex()
+                .id("tm-close")
+                .flex_none()
+                .w(26)
+                .h(26)
+                .items_center()
+                .justify_center()
+                .rounded(6)
+                .text_size(13)
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Close (Esc)")
+                .on_click(() => closeOverlay(p.overlay))
+                .child("✕"),
+            ),
           ),
       )
       .when(Boolean(this.error), (el) =>
         el.child(
           div()
+            .mx(18)
+            .mb(10)
             .p(10)
             .rounded(7)
             .bg(t.surface)
@@ -873,93 +1103,60 @@ export default class TokenmaxxMod extends View {
         ),
       )
       .when(this.editingPrompt, (el) => el.child(this.renderPromptEditor(t, actionButton)))
-      .when(!this.editingPrompt && Boolean(this.snapshot && hasPush), (el) =>
-        el.child(
-          h_flex()
-            .p(12)
-            .gap(10)
-            .items_center()
-            .justify_between()
-            .rounded(8)
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.working)
-            .child(
-              v_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(2)
-                .child(
-                  div()
-                    .font_semibold()
-                    .text_size(12.5)
-                    .text_color(t.working)
-                    .child("Surplus Headroom Ready — Start Token-Maxxing"),
-                )
-                .child(
-                  div()
-                    .text_size(12)
-                    .text_color(t.muted)
-                    .child(
-                      this.snapshot?.alerts?.[0]?.detail ||
-                        `Recommended: ${actionLabel(summary.topBuckets[0]?.pacing?.suggested_action)}`,
-                    ),
-                ),
-            )
-            .child(
-              h_flex()
-                .gap(6)
-                .flex_none()
-                .child(
-                  actionButton("tm-copy-prompt", this.copied ? "Copied!" : "Copy Kickoff Prompt", true, (_e, cx) => {
-                    cx.write_to_clipboard(promptText);
-                    this.copied = true;
-                    cx.notify();
-                  }),
-                )
-                .child(
-                  actionButton("tm-new-tab", "New Tab", false, () => {
-                    if (p.overlay) closeOverlay(p.overlay);
-                    run("tab.new", { name: "tokenmaxx" });
-                  }),
-                ),
-            ),
-        ),
+      .when(!this.editingPrompt && cards.length > 0, (el) =>
+        el.child(h_flex().px(18).pb(14).gap(10).items_stretch().children(cards)),
+      )
+      .when(!this.editingPrompt && cards.length === 0 && Boolean(verdictNote), (el) =>
+        el.child(div().px(18).pb(12).text_size(12.5).text_color(t.muted).child(verdictNote)),
       )
       .when(!this.editingPrompt, (el) => el.child(
         v_flex()
           .id("tm-list")
           .flex_1()
           .min_h(0)
-          .gap(8)
+          .px(18)
+          .pt(12)
+          .pb(14)
+          .gap(12)
+          .border_t(1)
+          .border_color(t.border)
           .overflow_y_scrollbar()
-          .when(buckets.length > 0, (el) =>
-            el.children(buckets.map((b, i) => this.renderBucketRow(t, b, i, nowMs))),
-          )
-          .when(buckets.length === 0 && !this.loading && !this.error, (el) =>
+          .children(logins.map((login) => this.renderLogin(t, login, nowMs)))
+          .when(Boolean(snapshot) && logins.length === 0 && !this.loading, (el) =>
             el.child(
               div()
-                .p(14)
                 .text_color(t.muted)
-                .child("No active quota buckets discovered. Run `ccstat quota` in a terminal to verify providers."),
+                .child("No quota windows found. Run `ccstat quota` in a terminal to check providers."),
             ),
+          )
+          .when(Boolean(noDataLine), (el) =>
+            el.child(div().text_size(11.5).text_color(t.dim).child(noDataLine)),
           )
           .when(errors.length > 0, (el) =>
             el.children(
-              errors.map((err, idx) =>
-                div()
-                  .id(`tm-err-${idx}`)
-                  .px(10)
-                  .py(6)
-                  .rounded(6)
-                  .bg(t.surface)
-                  .text_size(11.5)
-                  .text_color(t.blocked)
-                  .child(`Warning · ${err.provider}: ${err.message}`),
+              errors.map((err) =>
+                div().text_size(11.5).text_color(t.blocked).child(`${err.provider}: ${err.message}`),
               ),
             ),
           ),
-      ));
+      ))
+      .child(
+        h_flex()
+          .px(18)
+          .py(7)
+          .gap(10)
+          .items_center()
+          .border_t(1)
+          .border_color(t.border)
+          .text_size(11)
+          .text_color(t.dim)
+          .child(
+            div()
+              .flex_1()
+              .child(this.editingPrompt ? "Esc close the editor" : "R refresh · C copy kickoff prompt · Esc close"),
+          )
+          .when(this.copied, (el) => el.child(div().text_color(t.ansi2).child("Kickoff prompt copied"))),
+      );
   }
 
   renderPromptDialog(t) {

@@ -40,16 +40,20 @@ export function stateShortTag(state) {
   }
 }
 
-/** Map pacing state to Herdr theme semantic color key (`working`, `done`, `blocked`, `accent`, `muted`). */
+/**
+ * Map ccstat's own pacing state to a Herdr theme color key: surplus (push/upgrade) is `ansi2`
+ * green (Herdr's `done` is blue in some themes), on pace `accent`, throttle `working` amber,
+ * exhausted `blocked` red, else `muted`.
+ */
 export function stateColorKey(state) {
   switch (state) {
     case "push_hard":
-      return "working";
     case "upgrade_tier":
-      return "accent";
+      return "ansi2";
     case "on_pace":
-      return "done";
+      return "accent";
     case "throttle":
+      return "working";
     case "exhausted":
     case "blocked":
       return "blocked";
@@ -93,6 +97,9 @@ export function formatCountdown(resetsInSecs, resetsAt = null, nowMs = Date.now(
   }
   if (secs <= 0) {
     return "now";
+  }
+  if (secs < 60) {
+    return "<1m";
   }
   if (secs < 3600) {
     return `${Math.floor(secs / 60)}m`;
@@ -229,9 +236,11 @@ export function accountLetters(index) {
 
 /**
  * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
- * so two unnamed OMP logins of one service read `claude A` / `claude B` (ordered by
- * account), and an OMP login reads `omp:claude` when a native `claude` bucket is also
- * present. A ccstat `account_name` (or `account_short` when `compact`) wins over the letter.
+ * so two OMP logins of one service read `claude A` / `claude B` (ordered by account),
+ * or by their ccstat `account_name` (`account_short` when `compact`) when set. A lone
+ * login of a service is just the service: its default name is the upstream org, which
+ * says nothing there (Codex reports a plan id such as `self_serve_business_prolite`).
+ * An OMP login reads `omp:claude` when a native `claude` bucket is also present.
  */
 export function shortProviderLabel(bucket, peers = null, { compact = false } = {}) {
   const prov = String(bucket?.provider || "quota");
@@ -245,16 +254,17 @@ export function shortProviderLabel(bucket, peers = null, { compact = false } = {
     if (peerList.some((p) => p?.provider && p.provider !== "omp" && nativeProviderBase(String(p.provider)) === base)) {
       base = `omp:${base}`;
     }
-    if (named) {
+    const accounts = [
+      ...new Set(
+        peerList
+          .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
+          .map((p) => String(p.account)),
+      ),
+    ].sort(naturalCompare);
+    const several = accounts.length > 1 || !Array.isArray(peers);
+    if (named && several) {
       acct = ` ${named}`;
     } else {
-      const accounts = [
-        ...new Set(
-          peerList
-            .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
-            .map((p) => String(p.account)),
-        ),
-      ].sort(naturalCompare);
       const idx = accounts.indexOf(String(bucket.account));
       if (accounts.length > 1 && idx >= 0) acct = ` ${accountLetters(idx)}`;
     }
@@ -275,6 +285,463 @@ export function shortProviderLabel(bucket, peers = null, { compact = false } = {
       ? `/${String(bucket.group).split(" · ").pop()}`
       : "";
   return `${base}${acct}${scope}`;
+}
+
+// ── Dialog model: logins in a fixed order, their windows, model caps, verdicts ──
+
+const FAMILY_ALIASES = {
+  anthropic: "claude",
+  "openai-codex": "codex",
+  "google-antigravity": "antigravity",
+  "github-copilot": "copilot",
+};
+const FAMILY_ORDER = ["claude", "codex", "antigravity", "copilot"];
+const FAMILY_TITLES = {
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  copilot: "Copilot",
+  cliproxy: "CLIProxy",
+  zai: "Z.ai",
+};
+const LABEL_MINUTES = { daily: 1_440, weekly: 10_080, monthly: 43_200 };
+const WINDOW_UNIT_MINUTES = { m: 1, h: 60, d: 1_440, w: 10_080 };
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The service a bucket's login belongs to (`claude`, `codex`, ...), through OMP's `<upstream>-<id>` accounts. */
+export function serviceFamily(bucket) {
+  const prov = String(bucket?.provider || "quota");
+  const service = prov === "omp" ? (ompService(bucket?.account) ?? prov) : prov;
+  return FAMILY_ALIASES[service] ?? service;
+}
+
+function familyTitle(family) {
+  return FAMILY_TITLES[family] ?? `${family.charAt(0).toUpperCase()}${family.slice(1)}`;
+}
+
+function windowMinutes(bucket) {
+  if (Number.isFinite(bucket?.window_minutes) && bucket.window_minutes > 0) return bucket.window_minutes;
+  const label = String(bucket?.window_label || "").trim().toLowerCase();
+  const m = /^(\d+)\s*([mhdw])$/.exec(label);
+  if (m) return Number(m[1]) * WINDOW_UNIT_MINUTES[m[2]];
+  return LABEL_MINUTES[label] ?? null;
+}
+
+/** Plain-words window name: `5 hours`, `Day`, `Week`, `Month`, else ccstat's label. */
+export function windowName(bucket) {
+  const minutes = windowMinutes(bucket);
+  if (minutes === null) return String(bucket?.window_label || "Window");
+  if (minutes === 1_440) return "Day";
+  if (minutes === 10_080) return "Week";
+  if (minutes >= 40_320 && minutes <= 44_640) return "Month";
+  if (minutes < 1_440 && minutes % 60 === 0) return minutes === 60 ? "1 hour" : `${minutes / 60} hours`;
+  if (minutes % 1_440 === 0) return `${minutes / 1_440} days`;
+  return String(bucket?.window_label || "Window");
+}
+
+function capitalize(text) {
+  return text ? `${text.charAt(0).toUpperCase()}${text.slice(1)}` : text;
+}
+
+/**
+ * The model a cap bucket limits, or `null` when `bucket` is not a model cap of `parent`.
+ * ccstat tags a model-scoped window by its `group`: the model alone when the login window
+ * has no group (`fable` under the all-models 7d), else `<login group> · <model>`.
+ */
+function capModelOf(bucket, parent) {
+  const group = bucket?.group;
+  if (!group || isEstimateBucket(bucket) || bucket === parent) return null;
+  if (parent) {
+    if (parent.window_label !== bucket.window_label || isEstimateBucket(parent)) return null;
+    if (!parent.group) return capitalize(String(group).split(" · ").pop());
+    const prefix = `${parent.group} · `;
+    return String(group).startsWith(prefix) ? capitalize(String(group).slice(prefix.length)) : null;
+  }
+  // OMP only sets `group` for a tier-scoped (per-model) window, even without its login window.
+  if (bucket.provider === "omp") return capitalize(String(group));
+  // Native Claude (and CLIProxy's Claude accounts, through the same parser) names a model-scoped window's id `<window>-<model>` and ends its group with
+  // that model (`opus`, `<login group> · opus`); its login window's group is the bare login group.
+  if (bucket.provider === "claude" || bucket.provider === "cliproxy") {
+    const tag = String(group).split(" · ").pop().trim();
+    return tag && String(bucket.id ?? "").toLowerCase().endsWith(`-${tag.toLowerCase()}`) ? capitalize(tag) : null;
+  }
+  return null;
+}
+
+/** A window ccstat could not pace and cannot say when it resets: nothing to act on. */
+function lacksResetData(bucket) {
+  const state = bucket?.pacing?.state;
+  const hasReset =
+    Number.isFinite(Date.parse(bucket?.resets_at ?? "")) || Number.isFinite(bucket?.resets_in_secs);
+  return !hasReset && (!state || state === "unknown" || state === "stale");
+}
+
+function poolName(bucket) {
+  if (isEstimateBucket(bucket)) return "estimate";
+  const group = typeof bucket?.group === "string" ? bucket.group.trim() : "";
+  return group ? group.replace(/\s+models?$/i, "") : null;
+}
+
+function loginName(rep, familyAccounts) {
+  const several = familyAccounts.length > 1;
+  // ccstat only sets `account_name` from the user's config, so it is always a chosen name.
+  const named = accountLabel(rep);
+  if (named) return named;
+  const account = String(rep?.account ?? "");
+  if (!several) {
+    return rep?.provider !== "omp" && account && account !== "default" && account !== rep?.provider
+      ? account
+      : null;
+  }
+  if (rep?.provider === "omp") {
+    const idx = familyAccounts.indexOf(account);
+    if (idx >= 0 && idx < 26) return String.fromCharCode(65 + idx);
+  }
+  return account || null;
+}
+
+function compareWindows(a, b) {
+  const ma = windowMinutes(a) ?? Number.POSITIVE_INFINITY;
+  const mb = windowMinutes(b) ?? Number.POSITIVE_INFINITY;
+  if (ma !== mb) return ma < mb ? -1 : 1;
+  const pa = isEstimateBucket(a) ? 1 : 0;
+  const pb = isEstimateBucket(b) ? 1 : 0;
+  if (pa !== pb) return pa - pb;
+  const ga = String(a?.group ?? "");
+  const gb = String(b?.group ?? "");
+  if (ga !== gb) return ga.localeCompare(gb);
+  return String(a?.id ?? "").localeCompare(String(b?.id ?? ""));
+}
+
+/**
+ * The bucket a login's name, plan and order come from, picked by a fixed precedence so it
+ * never depends on which window is most urgent: configured metadata, then a real reading
+ * over an estimate, then the native provider over OMP, then the bucket id.
+ */
+function loginRepresentative(members) {
+  const configured = (b) =>
+    accountLabel(b) !== null || Boolean(String(b?.account_short ?? "").trim()) || Number.isFinite(b?.account_order);
+  const rank = (b) => [configured(b) ? 0 : 1, isEstimateBucket(b) ? 1 : 0, b?.provider === "omp" ? 1 : 0];
+  let best = members[0];
+  for (const b of members.slice(1)) {
+    const [x, y] = [rank(b), rank(best)];
+    const cmp = x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || String(b?.id ?? "").localeCompare(String(best?.id ?? ""));
+    if (cmp < 0) best = b;
+  }
+  return best;
+}
+
+/**
+ * Group a snapshot's windows by login in a fixed order that never depends on the numbers:
+ * Claude logins (by `account_order`, then name), Codex, Antigravity, Copilot, then others.
+ * A login is its service plus `account_key` (else provider + account). Each login's windows
+ * run shortest first; model caps (`group` tags, see `capModelOf`) hang under their login
+ * window as `caps`. Windows without reset data and pacing go to `noData` instead.
+ */
+export function groupQuotaByLogin(snapshot) {
+  const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
+  const byKey = new Map();
+  for (const bucket of buckets) {
+    const family = serviceFamily(bucket);
+    const key = `${family}|${bucket?.account_key || `${bucket?.provider}:${bucket?.account}`}`;
+    if (!byKey.has(key)) byKey.set(key, { key, family, members: [] });
+    byKey.get(key).members.push(bucket);
+  }
+  for (const entry of byKey.values()) {
+    // Each configured field may come from a different source of the same login (a native row
+    // configured by `provider:account`, its OMP twin by key): take each from the first that has it.
+    const base = loginRepresentative(entry.members);
+    const pick = (has) => [base, ...entry.members].find(has);
+    entry.rep = {
+      ...base,
+      account_name: pick((b) => accountLabel(b) !== null)?.account_name ?? null,
+      account_short: pick((b) => Boolean(String(b?.account_short ?? "").trim()))?.account_short ?? null,
+      account_order: pick((b) => Number.isFinite(b?.account_order))?.account_order ?? null,
+    };
+  }
+
+  const numeric = (a, b) => a.localeCompare(b, undefined, { numeric: true });
+  const familyAccounts = new Map();
+  for (const entry of byKey.values()) {
+    const list = familyAccounts.get(entry.family) ?? [];
+    list.push(String(entry.rep?.account ?? ""));
+    familyAccounts.set(entry.family, list);
+  }
+  for (const list of familyAccounts.values()) list.sort(numeric);
+
+  const familyRank = (family) => {
+    const idx = FAMILY_ORDER.indexOf(family);
+    return idx >= 0 ? idx : FAMILY_ORDER.length;
+  };
+  const entries = [...byKey.values()].map((entry) => {
+    const rep = entry.rep;
+    const name = loginName(rep, familyAccounts.get(entry.family));
+    const title = familyTitle(entry.family);
+    const plan = typeof rep?.plan_type === "string" ? rep.plan_type.trim() : "";
+    return {
+      key: entry.key,
+      family: entry.family,
+      familyTitle: title,
+      name,
+      title: name ? `${title} ${name}` : title,
+      plan: plan && plan !== "est" && plan !== accountLabel(rep) ? plan : null,
+      order: Number.isFinite(rep?.account_order) ? rep.account_order : Number.POSITIVE_INFINITY,
+      account: String(rep?.account ?? ""),
+      members: entry.members,
+    };
+  });
+  entries.sort((a, b) => {
+    const fr = familyRank(a.family) - familyRank(b.family);
+    if (fr !== 0) return fr;
+    if (a.family !== b.family) return a.family.localeCompare(b.family);
+    if (a.order !== b.order) return a.order < b.order ? -1 : 1;
+    const na = a.name ?? "";
+    const nb = b.name ?? "";
+    if (na !== nb) return numeric(na, nb);
+    return numeric(a.account, b.account);
+  });
+
+  const logins = [];
+  const noData = [];
+  for (const entry of entries) {
+    const members = [...entry.members].sort(compareWindows);
+    const parentOf = new Map();
+    const capModel = new Map();
+    for (const bucket of members) {
+      const parent = members.find((p) => capModelOf(bucket, p) !== null) ?? null;
+      const model = capModelOf(bucket, parent);
+      if (model !== null) {
+        parentOf.set(bucket, parent);
+        capModel.set(bucket, model);
+      }
+    }
+    const rows = [];
+    const rowOf = new Map();
+    for (const bucket of members) {
+      if (capModel.has(bucket)) continue;
+      if (lacksResetData(bucket)) {
+        noData.push({ bucket, loginTitle: entry.title, pool: poolName(bucket), label: windowName(bucket) });
+        continue;
+      }
+      const row = { bucket, label: windowName(bucket), pool: poolName(bucket), model: null, caps: [] };
+      rows.push(row);
+      rowOf.set(bucket, row);
+    }
+    for (const bucket of members) {
+      const model = capModel.get(bucket);
+      if (model === undefined) continue;
+      const parentRow = rowOf.get(parentOf.get(bucket));
+      if (parentRow) {
+        parentRow.caps.push({ bucket, model });
+      } else {
+        rows.push({ bucket, label: windowName(bucket), pool: null, model, caps: [] });
+      }
+    }
+    rows.sort((a, b) => compareWindows(a.bucket, b.bucket));
+    for (const row of rows) row.caps.sort((a, b) => a.model.localeCompare(b.model));
+    if (rows.length > 0) {
+      const { members: _members, order: _order, account: _account, ...login } = entry;
+      logins.push({ ...login, rows });
+    }
+  }
+  return { logins, noData };
+}
+
+/** One muted line naming every window that has no reset data, or `null` when there is none. */
+export function describeNoData(noData) {
+  if (!Array.isArray(noData) || noData.length === 0) return null;
+  const parts = new Map();
+  for (const item of noData) {
+    const owner = item.pool ? `${item.loginTitle} ${item.pool}` : item.loginTitle;
+    const labels = parts.get(owner) ?? [];
+    labels.push(item.label);
+    parts.set(owner, labels);
+  }
+  const text = [...parts].map(([owner, labels]) => `${owner} (${labels.join(", ")})`).join("; ");
+  return `${noData.length} window${noData.length === 1 ? "" : "s"} without reset data: ${text}`;
+}
+
+function resetTargetMs(resetsInSecs, resetsAt, nowMs) {
+  const at = resetsAt ? Date.parse(resetsAt) : Number.NaN;
+  if (Number.isFinite(at)) return at;
+  return typeof resetsInSecs === "number" && Number.isFinite(resetsInSecs) ? nowMs + resetsInSecs * 1000 : null;
+}
+
+/**
+ * Local wall-clock reset time: `11:02` within a day, `Tue 09:14` within a week, else `Dec 27`.
+ * `null` when the reset is unknown.
+ */
+export function formatResetClock(resetsInSecs, resetsAt = null, nowMs = Date.now()) {
+  const target = resetTargetMs(resetsInSecs, resetsAt, nowMs);
+  if (target === null) return null;
+  const d = new Date(target);
+  const pad = (n) => String(n).padStart(2, "0");
+  const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const secs = (target - nowMs) / 1000;
+  if (secs < 86_400) return clock;
+  if (secs < 7 * 86_400) return `${DAY_NAMES[d.getDay()]} ${clock}`;
+  return `${MONTH_NAMES[d.getMonth()]} ${d.getDate()}`;
+}
+
+/** `11:02 (1h 29m)`, or `no reset` when ccstat does not know when the window resets. */
+export function formatResetText(bucket, nowMs = Date.now()) {
+  const clock = formatResetClock(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
+  if (clock === null) return "no reset";
+  return `${clock} (${formatCountdown(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs)})`;
+}
+
+/**
+ * Where an even-pace tick sits on a remaining-quota bar: the share of the window's time still
+ * left (ccstat's `pacing.time_remaining_pct`, else from the reset and window length), 0–100.
+ * A visual reference only; the bar's colour and every verdict come from `pacing.state`.
+ */
+export function paceTickPct(bucket, nowMs = Date.now()) {
+  const known = clampPctOrNull(bucket?.pacing?.time_remaining_pct);
+  if (known !== null) return known;
+  const minutes = windowMinutes(bucket);
+  const target = resetTargetMs(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
+  if (!minutes || target === null) return null;
+  return clampPctOrNull(((target - nowMs) / 1000 / (minutes * 60)) * 100);
+}
+
+/** `live` for a fresh uncached read, else `updated 2 min ago`; empty without a snapshot. */
+export function formatDataAge(snapshot, nowMs = Date.now()) {
+  if (!snapshot) return "";
+  const generated = Date.parse(snapshot.generated_at ?? "");
+  if (!Number.isFinite(generated)) return "age unknown";
+  const secs = Math.max(0, (nowMs - generated) / 1000);
+  if (!snapshot.from_cache && secs < 60) return "live";
+  if (secs < 60) return "updated just now";
+  if (secs < 3_600) return `updated ${Math.floor(secs / 60)} min ago`;
+  if (secs < 86_400) return `updated ${Math.floor(secs / 3_600)} h ago`;
+  return `updated ${Math.floor(secs / 86_400)} d ago`;
+}
+
+/**
+ * The answer first: what to use now (ccstat says push / surplus), what to ease off
+ * (throttle, or a login window that is empty) and which model caps are empty. Every
+ * verdict is ccstat's own `pacing.state`; items keep the fixed login order within a
+ * state, most urgent state first.
+ */
+/**
+ * Whether a snapshot is too old to act on, measured at `nowMs` (not when it was parsed):
+ * older than three of ccstat's `stale_after_secs`, as `parseQuotaSnapshot` marks `is_stale`.
+ */
+export function snapshotIsStale(snapshot, nowMs = Date.now()) {
+  if (!snapshot) return false;
+  const staleAfterSecs = Math.max(5, Number(snapshot.stale_after_secs) || 60);
+  const generatedMs = Date.parse(snapshot.generated_at ?? "");
+  if (!Number.isFinite(generatedMs)) return false;
+  return (nowMs - generatedMs) / 1000 > staleAfterSecs * 3;
+}
+
+/** A window whose reset time has passed: its numbers describe a window that is over. */
+function windowElapsed(bucket, nowMs) {
+  const target = resetTargetMs(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
+  return target !== null && target <= nowMs;
+}
+
+/** A saved reading ccstat serves while the provider's live read fails (e.g. `claude_oauth_api_last_good`). */
+function isFallbackReading(bucket) {
+  return /_last_good$/.test(String(bucket?.source ?? ""));
+}
+
+const CURRENT_STATES = new Set(["on_pace", "push_hard", "upgrade_tier", "throttle"]);
+
+/**
+ * Sort a snapshot's windows into what to do now. `status` says why the lists may be empty:
+ * `stale` (readings too old to advise on; every list is empty), `empty` (no windows),
+ * `on_pace` (every window reports on pace), or `quiet` (nothing actionable, but not every
+ * window is known to be on pace).
+ */
+export function buildVerdicts(snapshot, nowMs = Date.now()) {
+  const { logins, noData } = groupQuotaByLogin(snapshot);
+  const useNow = [];
+  const easeOff = [];
+  const modelCap = [];
+  if (snapshotIsStale(snapshot, nowMs)) {
+    return { useNow, easeOff, modelCap, status: "stale" };
+  }
+  const left = (b) => `${formatPctText(b.remaining_pct)} left · resets ${formatResetText(b, nowMs)}`;
+  let windows = 0;
+  let onPace = 0;
+
+  const place = (bucket, title, cap) => {
+    windows += 1;
+    // A window that already reset has no advice until ccstat reads the new one, and neither
+    // does a saved reading ccstat serves while the live read fails.
+    if (windowElapsed(bucket, nowMs) || isFallbackReading(bucket)) return;
+    const state = bucket?.pacing?.state;
+    if (state === "on_pace") onPace += 1;
+    const item = { id: bucket.id, state, title };
+    if (state === "push_hard" || state === "upgrade_tier") {
+      useNow.push({ ...item, detail: left(bucket) });
+    } else if (state === "throttle") {
+      easeOff.push({ ...item, detail: `burning fast · ${left(bucket)}` });
+    } else if (state === "exhausted" && cap) {
+      // Only vouch for the other models when every other limit on the login (each shared
+      // window and each other model cap) is a current reading with quota left.
+      const usable = (b) =>
+        CURRENT_STATES.has(b?.pacing?.state) &&
+        typeof b?.remaining_pct === "number" &&
+        b.remaining_pct > 0 &&
+        !windowElapsed(b, nowMs) &&
+        !isFallbackReading(b);
+      const others = cap.loginBuckets.filter((b) => b !== bucket);
+      const othersFine = Boolean(cap.parent) && others.length > 0 && others.every(usable);
+      modelCap.push({
+        ...item,
+        title: `${cap.model} on ${cap.owner}`,
+        detail: `until ${formatResetText(bucket, nowMs)}${othersFine ? " · other models fine" : ""}`,
+      });
+    } else if (state === "exhausted") {
+      easeOff.push({ ...item, detail: `empty · back ${formatResetText(bucket, nowMs)}` });
+    }
+  };
+
+  for (const login of logins) {
+    const owner = login.name ?? login.title;
+    const loginBuckets = login.rows.flatMap((row) => [row.bucket, ...row.caps.map((c) => c.bucket)]);
+    for (const row of login.rows) {
+      const where = `${login.title}${row.pool ? ` ${row.pool}` : ""}`;
+      place(
+        row.bucket,
+        row.model ? `${where} · ${row.model} ${row.label.toLowerCase()}` : `${where} · ${row.label}`,
+        row.model ? { model: row.model, owner, parent: null, loginBuckets } : null,
+      );
+      for (const cap of row.caps) {
+        place(cap.bucket, `${where} · ${cap.model} cap`, {
+          model: cap.model,
+          owner,
+          parent: row.bucket,
+          loginBuckets,
+        });
+      }
+    }
+  }
+  const byUrgency = (a, b) => stateUrgencyRank(b.state) - stateUrgencyRank(a.state);
+  useNow.sort(byUrgency);
+  easeOff.sort(byUrgency);
+  const known = windows === 0 ? "empty" : onPace === windows ? "on_pace" : "quiet";
+  // Windows without reset data are windows too: "every window is on pace" cannot hold over them.
+  const status = known !== "quiet" && noData.length > 0 ? "quiet" : known;
+  return { useNow, easeOff, modelCap, status };
+}
+
+/** The line shown when no verdict card applies, or `null` when a card is shown. */
+export function verdictStatusText(verdicts) {
+  if (!verdicts || verdicts.useNow.length + verdicts.easeOff.length + verdicts.modelCap.length > 0) return null;
+  switch (verdicts.status) {
+    case "stale":
+      return "Readings are out of date, so there is no advice until ccstat reads fresh numbers.";
+    case "on_pace":
+      return "Nothing to act on: every window is on pace.";
+    case "empty":
+      return null;
+    default:
+      return "Nothing to act on right now.";
+  }
 }
 
 /** Parse and normalize a `ccstat quota --json` snapshot with live countdowns and staleness. */
@@ -402,16 +869,6 @@ function pillStateRank(state) {
   }
 }
 
-const WINDOW_UNIT_MINUTES = { m: 1, h: 60, d: 1440, w: 10080 };
-
-function windowMinutes(bucket) {
-  if (typeof bucket?.window_minutes === "number" && Number.isFinite(bucket.window_minutes)) {
-    return bucket.window_minutes;
-  }
-  const m = /^(\d+)([mhdw])$/.exec(String(bucket?.window_label || ""));
-  return m ? Number(m[1]) * WINDOW_UNIT_MINUTES[m[2]] : Number.POSITIVE_INFINITY;
-}
-
 /**
  * Whether `a` should represent its account's pill over `b`: the more blocking
  * state (exhausted > throttle > push_hard > upgrade_tier > on_pace), then the
@@ -423,7 +880,7 @@ function isBetterPillBucket(a, b) {
   const ap = a?.remaining_pct ?? Number.POSITIVE_INFINITY;
   const bp = b?.remaining_pct ?? Number.POSITIVE_INFINITY;
   if (ap !== bp) return ap < bp;
-  return windowMinutes(a) < windowMinutes(b);
+  return (windowMinutes(a) ?? Number.POSITIVE_INFINITY) < (windowMinutes(b) ?? Number.POSITIVE_INFINITY);
 }
 
 /**
@@ -549,6 +1006,28 @@ export function resolveQuotaTarget(source) {
 /** Where a view's numbers come from, shown in the dialog header and remote toasts. */
 export function targetLabel(target) {
   return target?.machine ? `on ${target.machine}` : "local";
+}
+
+/**
+ * Drop a toast's click action when its sender cannot vouch for where the click goes.
+ * Herdr's `mod.open` carries no props, so the dialog it opens reads the shared sidebar
+ * target; only a sidebar card, which re-stamps that target as it sends, can promise it.
+ */
+export function toastForSender(toast, { opensSharedTarget = false } = {}) {
+  if (!toast || opensSharedTarget || !("action" in toast)) return toast;
+  const { action: _action, ...rest } = toast;
+  return rest;
+}
+
+/**
+ * Whether the shared sidebar target belongs to another live sidebar reading a different
+ * machine or ccstat: that sidebar may re-stamp it before a toast is clicked.
+ */
+export function sharedTargetConflicts(sharedTarget, target, nowMs, maxAgeMs = SHARED_TARGET_MAX_AGE_MS) {
+  const seenAt = sharedTarget?.seenAt;
+  if (!Number.isFinite(seenAt) || nowMs - seenAt > maxAgeMs) return false;
+  const theirs = resolveQuotaTarget(sharedTarget);
+  return theirs.machine !== (target?.machine ?? null) || theirs.ccstatBin !== (target?.ccstatBin ?? "ccstat");
 }
 
 /** Prefix a toast with its machine when the reporting card reads a remote one. */
