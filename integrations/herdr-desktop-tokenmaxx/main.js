@@ -110,9 +110,10 @@ export default class TokenmaxxMod extends View {
     return view === "sidebar" || view === "bar";
   }
 
+  // A sidebar card owns toasts unless its layout says `toastOwner: false`.
   isToastOwner() {
     const p = props() ?? {};
-    return Boolean(p.toastOwner === true || p.view === "sidebar");
+    return p.toastOwner === true || (p.view === "sidebar" && p.toastOwner !== false);
   }
 
   ccstatBin() {
