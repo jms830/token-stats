@@ -438,7 +438,9 @@ impl QuotaProvider for ClaudeQuotaProvider {
                 Err(err) => outcome.errors.push(err),
             }
 
-            if !outcome.errors.is_empty() {
+            // A login that changed while the request was in flight must not inherit the old
+            // login's saved reading.
+            if !outcome.errors.is_empty() && self.claude_code_account_key() == key_before {
                 let last_good = self.last_good_for(now, key_before.as_deref());
                 if !last_good.is_empty() {
                     outcome.buckets = last_good;

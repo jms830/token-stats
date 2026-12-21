@@ -429,8 +429,8 @@ impl QuotaConfig {
             ))
         })?;
 
-        if let Some(quota) = wrapper.quota {
-            return Self::validated(quota, path);
+        if wrapper.quota.is_some() {
+            return Self::validated(Self::merged_layout(contents, path)?, path);
         }
 
         let cfg = toml::from_str::<QuotaConfig>(contents).map_err(|e| {
@@ -440,6 +440,32 @@ impl QuotaConfig {
             ))
         })?;
         Self::validated(cfg, path)
+    }
+
+    /// Settings from a `[quota]` table, laid over any quota settings written at the root.
+    /// A root-level file that gains `[quota.accounts."…"]` keeps its root settings, while
+    /// `[quota]` wins where both set the same key.
+    fn merged_layout(contents: &str, path: &Path) -> Result<Self> {
+        let decode_err = |e: &dyn std::fmt::Display| {
+            CcstatError::Config(format!(
+                "Failed to decode quota config {}: {e}",
+                path.display()
+            ))
+        };
+        let mut root: toml::Table = toml::from_str(contents).map_err(|e| decode_err(&e))?;
+        let Some(toml::Value::Table(quota)) = root.remove("quota") else {
+            return Err(decode_err(&"`quota` must be a table"));
+        };
+        let mut merged = toml::Table::new();
+        for key in QUOTA_KEYS {
+            if let Some(value) = root.remove(key) {
+                merged.insert(key.to_string(), value);
+            }
+        }
+        merge_tables(&mut merged, quota);
+        toml::Value::Table(merged)
+            .try_into()
+            .map_err(|e| decode_err(&e))
     }
 
     fn validated(cfg: Self, path: &Path) -> Result<Self> {
@@ -452,10 +478,76 @@ impl QuotaConfig {
     }
 }
 
+/// Root keys that are quota settings (the fields of [`QuotaConfig`]); anything else at the
+/// root of the config file is not ours.
+const QUOTA_KEYS: [&str; 12] = [
+    "cache_ttl_secs",
+    "cache_path",
+    "thresholds",
+    "codex",
+    "antigravity",
+    "zai",
+    "cliproxy",
+    "claude",
+    "omp",
+    "alerts",
+    "t3code",
+    "accounts",
+];
+
+/// Recursively lay `over` onto `base`; `over` wins on conflicts.
+fn merge_tables(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(inner)), toml::Value::Table(over_inner)) => {
+                merge_tables(inner, over_inner);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn quota_keys_cover_every_config_field() {
+        let cfg = QuotaConfig {
+            cache_path: Some(PathBuf::from("/tmp/x")),
+            ..QuotaConfig::default()
+        };
+        let value = toml::Value::try_from(cfg).unwrap();
+        for key in value.as_table().unwrap().keys() {
+            assert!(
+                QUOTA_KEYS.contains(&key.as_str()),
+                "QUOTA_KEYS is missing `{key}`"
+            );
+        }
+    }
+
+    #[test]
+    fn root_settings_survive_an_added_quota_table() {
+        let body = r#"
+cache_ttl_secs = 30
+
+[omp]
+enabled = true
+
+[quota]
+cache_ttl_secs = 90
+
+[quota.accounts."claude:default"]
+name = "Work"
+"#;
+        let cfg = QuotaConfig::parse_toml(body, Path::new("mixed.toml")).unwrap();
+        assert!(cfg.omp.enabled, "root-level [omp] must not be dropped");
+        assert_eq!(cfg.cache_ttl_secs, 90, "[quota] wins on conflicts");
+        assert_eq!(cfg.accounts["claude:default"].name.as_deref(), Some("Work"));
+    }
 
     #[test]
     fn test_missing_explicit_config_errors() {
