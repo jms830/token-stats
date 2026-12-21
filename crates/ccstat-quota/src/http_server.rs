@@ -615,7 +615,6 @@ mod tests {
                     plan_type: Some("pro".to_string()),
                     source: "mock".to_string(),
                     observed_at: now,
-                    account_name: None,
                     account_key: None,
                 },
                 RawQuotaBucket {
@@ -631,7 +630,6 @@ mod tests {
                     plan_type: Some("pro".to_string()),
                     source: "mock".to_string(),
                     observed_at: now,
-                    account_name: None,
                     account_key: None,
                 },
             ])

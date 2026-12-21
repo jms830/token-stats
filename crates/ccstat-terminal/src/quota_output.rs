@@ -267,11 +267,25 @@ fn format_statusline_provider(bucket: &QuotaBucket) -> String {
     if bucket.provider == "cliproxy" && !bucket.account.trim().is_empty() {
         return format!("cpa:{}", bucket.account);
     }
-    format_provider_cell(bucket)
+    // The configured badge, else the configured name, else the account label.
+    provider_cell(
+        bucket,
+        bucket
+            .account_short
+            .as_deref()
+            .or(bucket.account_name.as_deref()),
+    )
 }
 
+/// Table cell: the configured account name when there is one, else the account label.
 fn format_provider_cell(bucket: &QuotaBucket) -> String {
-    let base = if bucket.account.is_empty()
+    provider_cell(bucket, bucket.account_name.as_deref())
+}
+
+fn provider_cell(bucket: &QuotaBucket, configured: Option<&str>) -> String {
+    let base = if let Some(label) = configured {
+        format!("{}:{label}", bucket.provider)
+    } else if bucket.account.is_empty()
         || bucket.account == bucket.provider
         || bucket.account == "default"
     {
@@ -789,6 +803,22 @@ mod tests {
         let json_str = format_quota_json(&snap);
         let decoded: QuotaSnapshot = serde_json::from_str(&json_str).unwrap();
         assert_eq!(decoded, snap);
+    }
+
+    #[test]
+    fn test_configured_account_name_and_badge_labels() {
+        let snap = sample_snapshot();
+        let mut b = snap.buckets[0].clone();
+        b.provider = "omp".to_string();
+        b.account = "anthropic-98".to_string();
+        b.group = None;
+        assert_eq!(format_provider_cell(&b), "omp:anthropic-98");
+        b.account_name = Some("Work".to_string());
+        assert_eq!(format_provider_cell(&b), "omp:Work");
+        assert_eq!(format_statusline_provider(&b), "omp:Work");
+        b.account_short = Some("W".to_string());
+        assert_eq!(format_provider_cell(&b), "omp:Work");
+        assert_eq!(format_statusline_provider(&b), "omp:W");
     }
 
     #[test]
