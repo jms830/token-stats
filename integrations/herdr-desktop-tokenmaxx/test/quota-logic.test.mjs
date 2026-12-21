@@ -271,11 +271,11 @@ test("account_name/account_short beat the A/B letters; null keeps old labels", (
   const peers = [omp("anthropic-98"), omp("anthropic-99")];
   assert.equal(shortProviderLabel(omp("anthropic-98"), peers), "claude A");
   assert.equal(shortProviderLabel({ ...omp("anthropic-98"), account_name: null, account_short: null }, peers), "claude A");
-  const named = { ...omp("anthropic-98"), account_name: "Seer 1", account_short: "1" };
-  assert.equal(shortProviderLabel(named, peers), "claude Seer 1");
+  const named = { ...omp("anthropic-98"), account_name: "Work 1", account_short: "1" };
+  assert.equal(shortProviderLabel(named, peers), "claude Work 1");
   assert.equal(shortProviderLabel(named, peers, { compact: true }), "claude 1");
-  assert.equal(shortProviderLabel({ ...named, account_short: null }, peers, { compact: true }), "claude Seer 1");
-  assert.equal(shortProviderLabel({ ...named, group: "fable" }, peers), "claude Seer 1/fable");
+  assert.equal(shortProviderLabel({ ...named, account_short: null }, peers, { compact: true }), "claude Work 1");
+  assert.equal(shortProviderLabel({ ...named, group: "fable" }, peers), "claude Work 1/fable");
   // Non-OMP providers keep `provider:account`, or use the name when one is set.
   assert.equal(shortProviderLabel({ provider: "cliproxy", account: "x" }), "cpa:x");
   assert.equal(shortProviderLabel({ provider: "cliproxy", account: "x", account_name: "Hub" }), "cpa:Hub");

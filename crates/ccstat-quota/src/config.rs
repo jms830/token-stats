@@ -745,7 +745,7 @@ webhook_timeout_secs = 4
             &path,
             r#"
 [quota.accounts."org:0123456789ab"]
-name = "Seer 1"
+name = "Work 1"
 short = "1"
 order = 1
 hidden = false
@@ -757,7 +757,7 @@ hidden = true
         .unwrap();
         let cfg = QuotaConfig::load(Some(&path)).unwrap();
         let by_key = &cfg.accounts["org:0123456789ab"];
-        assert_eq!(by_key.name.as_deref(), Some("Seer 1"));
+        assert_eq!(by_key.name.as_deref(), Some("Work 1"));
         assert_eq!(by_key.short.as_deref(), Some("1"));
         assert_eq!(by_key.order, Some(1));
         assert!(!by_key.hidden);

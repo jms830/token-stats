@@ -205,7 +205,7 @@ mod tests {
     fn config_by_key_and_by_provider_account() {
         let accounts = cfg(r#"
 ["org:aaaaaaaaaaaa"]
-name = "Seer 1"
+name = "Work 1"
 short = "1"
 order = 2
 ["omp:anthropic-99"]
@@ -219,7 +219,7 @@ hidden = true
             &accounts,
         );
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].account_name.as_deref(), Some("Seer 1"));
+        assert_eq!(out[0].account_name.as_deref(), Some("Work 1"));
         assert_eq!(out[0].account_short.as_deref(), Some("1"));
         assert_eq!(out[0].account_order, Some(2));
     }
