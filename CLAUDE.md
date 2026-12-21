@@ -1,7 +1,7 @@
 # Claude Code Project Instructions
 
 ## Project Overview
-This is the `ccstat` project - a CLI tool to analyze AI coding tool usage data from local log files. It supports multiple providers: Claude, Codex, OpenCode, Amp, and Pi.
+This is the `ccstat` project - a CLI tool to analyze AI coding tool usage data from local log files. It supports multiple providers: Claude, Codex, OpenCode, Amp, Pi, and oh-my-pi (OMP).
 
 ## Build and Test Commands
 
@@ -37,6 +37,7 @@ cargo run -- codex daily                    # Codex daily usage
 cargo run -- opencode monthly               # OpenCode monthly usage
 cargo run -- amp session                    # Amp session analysis
 cargo run -- pi daily                       # Pi Agent daily usage
+cargo run -- omp daily                      # oh-my-pi daily usage
 
 # Global options can be used without a command (defaults to daily)
 cargo run -- --json                         # Daily report in JSON
@@ -90,7 +91,7 @@ This is a Cargo workspace. The root `Cargo.toml` defines workspace members and s
   - `ccstat-provider-codex/` - Codex data loader
   - `ccstat-provider-opencode/` - OpenCode data loader
   - `ccstat-provider-amp/` - Amp data loader
-  - `ccstat-provider-pi/` - Pi Agent data loader
+  - `ccstat-provider-pi/` - Pi Agent data loader (also exports `OmpDataLoader` for oh-my-pi)
   - `ccstat-mcp/` - MCP server implementation (stub)
 
 ## Command-Line Options
@@ -152,7 +153,7 @@ Starts an MCP server. Currently a stub that returns "not implemented".
 
 ## Multi-Provider Support
 
-ccstat supports 5 providers. The provider is an optional first subcommand (defaults to `claude`):
+ccstat supports 6 providers. The provider is an optional first subcommand (defaults to `claude`):
 
 ```bash
 ccstat daily                    # Implicit Claude provider
@@ -161,17 +162,20 @@ ccstat codex daily              # Codex provider
 ccstat opencode monthly         # OpenCode provider
 ccstat amp session              # Amp provider
 ccstat pi daily                 # Pi Agent provider
+ccstat omp daily                # oh-my-pi provider (same session format as Pi)
 ```
 
 ### Provider-Report Matrix
-| Report | Claude | Codex | OpenCode | Amp | Pi |
-|--------|--------|-------|----------|-----|-----|
-| daily | yes | yes | yes | yes | yes |
-| weekly | yes | no | yes | no | no |
-| monthly | yes | yes | yes | yes | yes |
-| session | yes | yes | yes | yes | yes |
-| blocks | yes | no | no | no | no |
-| statusline | yes | no | no | no | no |
+| Report | Claude | Codex | OpenCode | Amp | Pi | OMP |
+|--------|--------|-------|----------|-----|-----|-----|
+| daily | yes | yes | yes | yes | yes | yes |
+| weekly | yes | no | yes | no | no | no |
+| monthly | yes | yes | yes | yes | yes | yes |
+| session | yes | yes | yes | yes | yes | yes |
+| yearly | yes | yes | yes | yes | yes | yes |
+| all-time | yes | yes | yes | yes | yes | yes |
+| blocks | yes | no | no | no | no | no |
+| statusline | yes | no | no | no | no | no |
 
 ### Provider Environment Variables
 - `CLAUDE_DATA_PATH` - Override Claude data directory
@@ -179,6 +183,15 @@ ccstat pi daily                 # Pi Agent provider
 - `OPENCODE_DATA_DIR` - Override OpenCode data directory (default: `~/.local/share/opencode`)
 - `AMP_DATA_DIR` - Override Amp data directory (default: `~/.local/share/amp`)
 - `PI_AGENT_DIR` - Override Pi Agent directory (default: `~/.pi/agent`)
+- `OMP_AGENT_DIR` - Override oh-my-pi agent directory (default: `~/.omp/agent`); ccstat reads `$OMP_AGENT_DIR/sessions`. OMP's own relocation settings (`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, named profiles, XDG paths) are not read: `PI_CODING_AGENT_DIR` is also upstream Pi's override, so honoring it here would relabel Pi sessions as OMP. If you relocated OMP, set `OMP_AGENT_DIR` to the same agent directory.
+
+### oh-my-pi notes
+- OMP routes one model through several providers, so OMP model names keep the provider (`[omp] github-copilot/gpt-4o`). Calculated costs use the provider-specific price when the catalog has one and fall back to the bare model; positive recorded costs still win in `auto` mode.
+- Auxiliary OMP calls journaled as top-level `model_usage` entries (title generation, compaction, ...) are counted alongside assistant messages by `ccstat omp`. A line's top-level `model_usage` usage and its assistant message are counted independently, so `ccstat omp` always counts what `ccstat pi` would. `ccstat pi` ignores `model_usage` usage, since Pi does not write it.
+- In `ccstat all`, no model call is counted twice when the Pi and OMP directories overlap, and nothing either provider would count on its own is lost. Pi runs first and reports exactly what `ccstat pi` reports; OMP then adds whatever Pi did not report. When the directories overlap (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`, or one sessions directory inside the other), both read the shared files: a message Pi reported (it passed `--since`/`--until`/`--project` and Pi's report succeeded) counts under Pi, with Pi's labels, projects and pricing, and OMP skips that same file line, adding its own `model_usage` records and any message Pi did not report. An overlap logs a warning. An entry copied between the two walks counts once the same way: under Pi when Pi's report counted it, otherwise under OMP. Known limits: entries without an `id` and `timestamp` are only matched by file line, never as copies (as in `ccstat pi`), so such an entry copied into another file, or a session file hard-linked into both directories, counts in each walk.
+- Copied entries are matched as on master: same `id`, `timestamp` and content, compared as parsed JSON (object keys in any order, a repeated key keeping its last value) plus the sorted integer literals too large for serde_json to hold exactly.
+- Table output shortens model names, so the same model from two providers (for example `[omp] anthropic/claude-sonnet-4-5` and `[omp] github-copilot/claude-sonnet-4-5`) can show the same label on separate rows; use `--full-model-names` or `--json` to tell them apart.
+- Only plain `*.jsonl` transcripts are read. Compressed archives such as `*.jsonl.gz` are skipped.
 
 ## Important Notes
 - Current version: 0.6.2

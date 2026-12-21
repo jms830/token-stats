@@ -511,6 +511,10 @@ async fn dispatch_provider_report(cli: &Cli, provider: Provider, report: &Report
         Provider::Pi => {
             dispatch_provider_with_loader::<ccstat_provider_pi::DataLoader>(cli, report, "pi").await
         }
+        Provider::Omp => {
+            dispatch_provider_with_loader::<ccstat_provider_pi::OmpDataLoader>(cli, report, "omp")
+                .await
+        }
         Provider::All => dispatch_all_report(cli, report).await,
     }
 }
@@ -696,11 +700,18 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
 
     // --- Generic providers ---
     macro_rules! load_generic {
-        ($loader_ty:ty, $name:expr) => {{
+        ($loader_ty:ty, $name:expr) => {
+            load_generic!(@loaded <$loader_ty>::new().await, $name)
+        };
+        (@loaded $loader:expr, $name:expr) => {
+            load_generic!(@hooked $loader, $name, |_loader, _filter| {}, {})
+        };
+        // `$prepare` runs with the loader and the report filter before loading;
+        // `$on_ok` runs only when the provider's report succeeded.
+        (@hooked $loader:expr, $name:expr, |$l:ident, $f:ident| $prepare:block, $on_ok:block) => {{
             let sp = false;
-            let loader = <$loader_ty>::new().await;
-            match loader {
-                Ok(loader) => {
+            match $loader {
+                Ok(mut loader) => {
                     let pricing_fetcher = Arc::new(PricingFetcher::new(false).await);
                     let cost_calculator = Arc::new(CostCalculator::new(pricing_fetcher));
                     let aggregator = create_aggregator_with_timezone(
@@ -710,16 +721,26 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
                         cli.utc,
                     )?;
                     let filter = build_usage_filter(cli, &aggregator)?;
+                    {
+                        let $l = &mut loader;
+                        let $f = &filter;
+                        $prepare
+                    }
                     let entries = loader.load_entries();
                     let filtered = filter.filter_stream(entries).await;
 
-                    if matches!(report, Report::Session(_)) {
+                    let ok = if matches!(report, Report::Session(_)) {
                         let sessions = aggregator.aggregate_sessions(filtered, cli.mode).await;
+                        let ok = sessions.is_ok();
                         collect_provider!(sessions, $name, &mut all_sessions);
+                        ok
                     } else {
                         let daily = aggregator.aggregate_daily(filtered, cli.mode).await;
+                        let ok = daily.is_ok();
                         collect_provider!(daily, $name, &mut all_daily);
-                    }
+                        ok
+                    };
+                    if ok $on_ok
                 }
                 Err(e) => {
                     warn!("Skipping {} provider: {}", $name, e);
@@ -731,7 +752,33 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
     load_generic!(ccstat_provider_codex::DataLoader, "codex");
     load_generic!(ccstat_provider_opencode::DataLoader, "opencode");
     load_generic!(ccstat_provider_amp::DataLoader, "amp");
-    load_generic!(ccstat_provider_pi::DataLoader, "pi");
+    // Pi and OMP roots can overlap (a symlinked or nested agent directory);
+    // resolve that so no model call is counted twice.
+    match (
+        ccstat_provider_pi::DataLoader::new().await,
+        ccstat_provider_pi::OmpDataLoader::new().await,
+    ) {
+        (Ok(pi), Ok(omp)) => {
+            let resolved = ccstat_provider_pi::resolve_overlap(pi, omp);
+            if let Some(note) = resolved.note {
+                warn!("{note}");
+            }
+            // Pi stages what its report counts (after the report filter); OMP
+            // skips it only if Pi's report succeeded.
+            load_generic!(@hooked Ok::<_, CcstatError>(resolved.pi), "pi",
+            |pi_loader, report_filter| {
+                pi_loader.stage_copies_matching(report_filter.clone());
+            },
+            {
+                resolved.copies.commit();
+            });
+            load_generic!(@loaded Ok::<_, CcstatError>(resolved.omp), "omp");
+        }
+        (pi, omp) => {
+            load_generic!(@loaded pi, "pi");
+            load_generic!(@loaded omp, "omp");
+        }
+    }
 
     // Sort deterministically for stable output
     all_daily.sort_by_key(|d| *d.date.inner());
