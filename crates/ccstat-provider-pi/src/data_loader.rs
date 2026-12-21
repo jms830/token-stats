@@ -17,7 +17,7 @@
 //! (`[omp] github-copilot/gpt-4o`) for provider-specific pricing.
 //!
 //! When both roots overlap, [`resolve_overlap`] keeps the `all` report from
-//! reading any file twice.
+//! counting any model call twice.
 
 use async_trait::async_trait;
 use ccstat_core::error::{CcstatError, Result};
@@ -58,22 +58,30 @@ fn sessions_dir_for(env_var: &str, home_subdir: &str, label: &str) -> Result<Pat
 }
 
 /// Report-scoped copy detection between the Pi and OMP loaders of one `all`
-/// report, so an entry copied from one tree into the other is counted once.
+/// report, so a model call is counted once even when both walks reach it.
 ///
-/// The Pi loader runs first and *stages* the keys of the entries it reports
-/// (those the report filter keeps, see [`DataLoader::stage_copies_matching`]).
-/// Only once Pi's report has succeeded does the caller [`commit`](Self::commit)
-/// them; the OMP loader then skips copies of committed entries. A Pi report
-/// that fails, or a Pi copy the filter drops, therefore never hides OMP's copy.
+/// The Pi loader runs first and *stages* what it reports (the entries the
+/// report filter keeps, see [`DataLoader::stage_copies_matching`]): each
+/// entry's copy key, and the position (file and line) of each message. Only
+/// once Pi's report has succeeded does the caller [`commit`](Self::commit)
+/// them; the OMP loader then skips the messages at committed positions (the
+/// same file read by both walks, when the roots overlap) and copies of
+/// committed entries. A Pi report that fails, or an entry the filter drops,
+/// therefore never hides anything from OMP.
 #[derive(Clone, Default)]
 pub struct CopyLedger(Arc<Mutex<LedgerState>>);
 
 #[derive(Default)]
 struct LedgerState {
-    staged: HashSet<DedupeKey>,
-    committed: HashSet<DedupeKey>,
-    /// Pi's report succeeded, so the messages it read are counted.
-    pi_reported: bool,
+    staged: Reported,
+    committed: Reported,
+}
+
+#[derive(Default)]
+struct Reported {
+    keys: HashSet<DedupeKey>,
+    /// Lines of reported messages, by canonical file path.
+    positions: HashMap<PathBuf, HashSet<usize>>,
 }
 
 impl CopyLedger {
@@ -81,20 +89,43 @@ impl CopyLedger {
     pub fn commit(&self) {
         let mut state = self.lock();
         let staged = std::mem::take(&mut state.staged);
-        state.committed.extend(staged);
-        state.pi_reported = true;
+        state.committed.keys.extend(staged.keys);
+        for (file, lines) in staged.positions {
+            state
+                .committed
+                .positions
+                .entry(file)
+                .or_default()
+                .extend(lines);
+        }
     }
 
-    fn stage(&self, key: DedupeKey) {
-        self.lock().staged.insert(key);
+    fn stage(&self, key: Option<DedupeKey>, position: Option<(&Path, usize)>) {
+        let mut state = self.lock();
+        if let Some(key) = key {
+            state.staged.keys.insert(key);
+        }
+        if let Some((file, line)) = position {
+            state
+                .staged
+                .positions
+                .entry(file.to_path_buf())
+                .or_default()
+                .insert(line);
+        }
     }
 
-    fn committed(&self) -> HashSet<DedupeKey> {
-        self.lock().committed.clone()
+    fn committed_keys(&self) -> HashSet<DedupeKey> {
+        self.lock().committed.keys.clone()
     }
 
-    fn pi_reported(&self) -> bool {
-        self.lock().pi_reported
+    fn committed_lines(&self, file: &Path) -> HashSet<usize> {
+        self.lock()
+            .committed
+            .positions
+            .get(file)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LedgerState> {
@@ -105,20 +136,15 @@ impl CopyLedger {
 /// A loader's part in copy detection across the Pi and OMP walks.
 enum Copies<'a> {
     None,
-    /// Pi: stage keys of reported entries (all of them without a filter).
+    /// Pi: stage what it reports (everything without a filter).
     Stage(&'a CopyLedger, Option<&'a UsageFilter>),
-    /// OMP: skip entries whose keys Pi committed and, once Pi's report
-    /// succeeded, the assistant messages of files Pi read (below Pi's root,
-    /// a canonical directory inside OMP's).
-    Skip(&'a CopyLedger, Option<&'a Path>),
+    /// OMP: skip what Pi committed.
+    Skip(&'a CopyLedger),
 }
 
 /// Data loader for Pi usage data.
 pub struct DataLoader {
     sessions_dir: PathBuf,
-    /// OMP's sessions root when it sits inside this one: its project
-    /// directories are left to the OMP loader.
-    exclude: Option<PathBuf>,
     copy_ledger: Option<CopyLedger>,
     copy_filter: Option<UsageFilter>,
 }
@@ -128,7 +154,6 @@ impl ProviderDataLoader for DataLoader {
     async fn new() -> Result<Self> {
         Ok(DataLoader {
             sessions_dir: sessions_dir_for("PI_AGENT_DIR", ".pi", "Pi")?,
-            exclude: None,
             copy_ledger: None,
             copy_filter: None,
         })
@@ -139,7 +164,7 @@ impl ProviderDataLoader for DataLoader {
             Some(ledger) => Copies::Stage(ledger, self.copy_filter.as_ref()),
             None => Copies::None,
         };
-        load_sessions(&self.sessions_dir, self.exclude.as_deref(), "pi", copies)
+        load_sessions(&self.sessions_dir, "pi", copies)
     }
 }
 
@@ -160,9 +185,6 @@ impl DataLoader {
 pub struct OmpDataLoader {
     sessions_dir: PathBuf,
     copy_ledger: Option<CopyLedger>,
-    /// Pi's sessions root when it is this one or inside it: Pi counts the
-    /// assistant messages of the files it reads there.
-    pi_root: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -171,16 +193,15 @@ impl ProviderDataLoader for OmpDataLoader {
         Ok(OmpDataLoader {
             sessions_dir: sessions_dir_for("OMP_AGENT_DIR", ".omp", "oh-my-pi")?,
             copy_ledger: None,
-            pi_root: None,
         })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
         let copies = match &self.copy_ledger {
-            Some(ledger) => Copies::Skip(ledger, self.pi_root.as_deref()),
+            Some(ledger) => Copies::Skip(ledger),
             None => Copies::None,
         };
-        load_sessions(&self.sessions_dir, None, "omp", copies)
+        load_sessions(&self.sessions_dir, "omp", copies)
     }
 }
 
@@ -204,41 +225,33 @@ pub struct ResolvedLoaders {
 }
 
 /// Make the Pi and OMP loaders count every model call once, without losing
-/// usage either loader would count on its own. Pi counts what `ccstat pi`
-/// counts; OMP adds the rest:
+/// usage either loader would count on its own: Pi reports exactly what
+/// `ccstat pi` reports, and OMP adds whatever Pi did not report.
 ///
-/// - Same root (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`), or Pi's root
-///   inside OMP's: for the files Pi reads, OMP counts only its `model_usage`
-///   records, which Pi does not parse; the assistant messages count under Pi,
-///   with Pi's labels, project attribution and pricing. If Pi's report fails,
-///   OMP counts those messages instead.
-/// - OMP's root inside Pi's: Pi skips OMP's project directories, which the OMP
-///   loader reads; files directly inside OMP's root sit above OMP's project
-///   level, so Pi keeps them.
-///
-/// In every case the loaders share a [`CopyLedger`], so an entry copied
-/// between the walks is counted once: Pi's copy when Pi's report counted it,
-/// otherwise OMP's.
+/// When the roots overlap (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`, or
+/// one sessions directory inside the other), both walks read the shared files.
+/// A message Pi reported there (it passed the report filter and Pi's report
+/// succeeded) counts under Pi, with Pi's labels, project and pricing; OMP
+/// skips it by its position and adds its own `model_usage` records, plus any
+/// message Pi did not report. Through the shared [`CopyLedger`], an entry
+/// copied between the walks is likewise counted once: Pi's copy when Pi's
+/// report counted it, otherwise OMP's.
 ///
 /// Missing roots never overlap.
 pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLoaders {
-    let mut note = None;
-    if let (Ok(pi_root), Ok(omp_root)) = (
+    let note = match (
         std::fs::canonicalize(&pi.sessions_dir),
         std::fs::canonicalize(&omp.sessions_dir),
     ) {
-        if pi_root.starts_with(&omp_root) {
-            note = Some(if pi_root == omp_root {
-                "pi and omp share one sessions directory; its messages count under pi, omp adds its model_usage records"
-            } else {
-                "pi sessions directory is inside omp's; its messages count under pi, omp adds its model_usage records"
-            });
-            omp.pi_root = Some(pi_root);
-        } else if omp_root.starts_with(&pi_root) {
-            pi.exclude = Some(omp_root);
-            note = Some("omp sessions directory is inside pi's; pi skips omp's projects");
+        (Ok(pi_root), Ok(omp_root))
+            if pi_root.starts_with(&omp_root) || omp_root.starts_with(&pi_root) =>
+        {
+            Some(
+                "pi and omp sessions directories overlap; messages pi reports are not counted again under omp",
+            )
         }
-    }
+        _ => None,
+    };
     let ledger = CopyLedger::default();
     pi.copy_ledger = Some(ledger.clone());
     omp.copy_ledger = Some(ledger.clone());
@@ -250,30 +263,19 @@ pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLo
     }
 }
 
-/// The walk path of `exclude` (a canonical directory) below `sessions_dir`, if
-/// it lies inside it. The walk does not follow symlinks, so a directory reached
-/// only through a symlink is never walked and needs no exclusion.
-fn excluded_walk_path(sessions_dir: &Path, exclude: Option<&Path>) -> Option<PathBuf> {
-    let exclude = exclude?;
-    let root = std::fs::canonicalize(sessions_dir).ok()?;
-    let rel = exclude.strip_prefix(&root).ok()?;
-    Some(sessions_dir.join(rel))
-}
-
-/// Stream every usage entry under `sessions_dir` (skipping the subdirectories
-/// of `exclude`), tagging models `[tool] name`, taking part in cross-loader
-/// copy detection as `copies` says.
+/// Stream every usage entry under `sessions_dir`, tagging models
+/// `[tool] name`, taking part in cross-loader copy detection as `copies` says.
 fn load_sessions<'a>(
     sessions_dir: &'a Path,
-    exclude: Option<&'a Path>,
     tool: &'a str,
     copies: Copies<'a>,
 ) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + 'a>> {
+    // Diagnostics keep master's wording for Pi.
+    let label = if tool == "pi" { "Pi" } else { "OMP" };
     Box::pin(async_stream::try_stream! {
         if !sessions_dir.exists() {
             return;
         }
-        let skip = excluded_walk_path(sessions_dir, exclude);
 
         let mut jsonl_files = Vec::new();
         // `follow_links(false)`: `file_type()` describes the entry itself, so a
@@ -283,14 +285,6 @@ fn load_sessions<'a>(
             .follow_links(false)
             .sort_by_file_name()
             .into_iter()
-            // Skip the inner root's subdirectories, which its own loader reads.
-            // Files directly inside it are not read by that loader (they sit
-            // above its project level), so this loader keeps them.
-            .filter_entry(|e| {
-                !(e.file_type().is_dir()
-                    && skip.is_some()
-                    && e.path().parent() == skip.as_deref())
-            })
             .filter_map(|e| e.ok())
         {
             // Files directly in the root have no project; only depth >= 2 counts.
@@ -303,54 +297,51 @@ fn load_sessions<'a>(
             }
         }
 
-        debug!("Found {} {} session files", jsonl_files.len(), tool);
+        debug!("Found {} {} session files", jsonl_files.len(), label);
 
         // A forked or relocated session copies earlier entries into another file.
         // Files are visited in sorted path order, so the first copy by path wins
         // the session/project attribution; later identical copies are skipped.
         // OMP starts from what Pi's successful report committed.
         let mut seen: HashSet<DedupeKey> = match &copies {
-            Copies::Skip(ledger, _) => ledger.committed(),
+            Copies::Skip(ledger) => ledger.committed_keys(),
             _ => HashSet::new(),
-        };
-        // Where Pi's successful report already counted the assistant messages:
-        // the files Pi reads, i.e. at depth >= 2 below Pi's root.
-        let pi_walk = match &copies {
-            Copies::Skip(ledger, pi_root) if ledger.pi_reported() => {
-                excluded_walk_path(sessions_dir, *pi_root)
-            }
-            _ => None,
         };
         for path in jsonl_files {
             let (project, session_id) = session_location(sessions_dir, &path);
+            // The same file reached by both walks has one canonical path.
+            let file = match &copies {
+                Copies::None => None,
+                _ => std::fs::canonicalize(&path).ok(),
+            };
+            let skip_lines = match (&copies, &file) {
+                (Copies::Skip(ledger), Some(file)) => ledger.committed_lines(file),
+                _ => HashSet::new(),
+            };
 
-            let messages = !pi_walk.as_deref().is_some_and(|walk| {
-                path.strip_prefix(walk)
-                    .is_ok_and(|rel| rel.components().count() >= 2)
-            });
             let entries = parse_session_file(
                 &path,
                 &session_id,
                 project.as_deref(),
                 tool,
-                messages,
+                &skip_lines,
                 &seen,
             )
             .await;
             match entries {
                 Ok((parsed, keys)) => {
                     seen.extend(keys);
-                    for (entry, key) in parsed {
-                        if let (Copies::Stage(ledger, filter), Some(key)) = (&copies, key)
+                    for (entry, key, line) in parsed {
+                        if let Copies::Stage(ledger, filter) = &copies
                             && filter.is_none_or(|f| f.matches(&entry))
                         {
-                            ledger.stage(key);
+                            ledger.stage(key, file.as_deref().map(|f| (f, line)));
                         }
                         yield entry;
                     }
                 }
                 Err(e) => {
-                    warn!("Failed to parse {} session {}: {}", tool, path.display(), e);
+                    warn!("Failed to parse {} session {}: {}", label, path.display(), e);
                 }
             }
         }
@@ -693,9 +684,12 @@ async fn parse_session_file(
     session_id: &str,
     project: Option<&str>,
     tool: &str,
-    messages: bool,
+    skip_message_lines: &HashSet<usize>,
     seen: &HashSet<DedupeKey>,
-) -> Result<(Vec<(UsageEntry, Option<DedupeKey>)>, HashSet<DedupeKey>)> {
+) -> Result<(
+    Vec<(UsageEntry, Option<DedupeKey>, usize)>,
+    HashSet<DedupeKey>,
+)> {
     let file = tokio::fs::File::open(path).await.map_err(|e| {
         CcstatError::Io(std::io::Error::new(
             e.kind(),
@@ -705,11 +699,15 @@ async fn parse_session_file(
     let reader = BufReader::new(file);
     let mut lines = reader.lines();
 
-    let mut parsed: Vec<(UsageEntry, Option<DedupeKey>)> = Vec::new();
+    let mut parsed: Vec<(UsageEntry, Option<DedupeKey>, usize)> = Vec::new();
     // Keys of entries kept from this file; merged into `seen` after a clean read.
     let mut pending: HashSet<DedupeKey> = HashSet::new();
 
+    // Line number of each record, so the OMP walk can skip the messages Pi
+    // reported from the same file.
+    let mut line_no = 0usize;
     while let Some(line) = lines.next_line().await? {
+        line_no += 1;
         if line.trim().is_empty() {
             continue;
         }
@@ -747,7 +745,7 @@ async fn parse_session_file(
             provider,
             model,
             usage,
-        } in model_calls(&entry, &meta, messages)
+        } in model_calls(&entry, &meta, !skip_message_lines.contains(&line_no))
         {
             // Skip zero-token entries
             if usage.input == 0 && usage.output == 0 {
@@ -791,6 +789,7 @@ async fn parse_session_file(
                     instance_id: None,
                 },
                 key,
+                line_no,
             ));
         }
     }
@@ -854,14 +853,14 @@ mod tests {
             "sess1",
             Some("my-project"),
             "pi",
-            true,
+            &HashSet::new(),
             &HashSet::new(),
         )
         .await
         .unwrap()
         .0
         .into_iter()
-        .map(|(entry, _)| entry)
+        .map(|(entry, _, _)| entry)
         .collect::<Vec<_>>();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].model.as_str(), "[pi] claude-opus-4");
@@ -920,14 +919,14 @@ mod tests {
             "sess2",
             Some("proj"),
             "pi",
-            true,
+            &HashSet::new(),
             &HashSet::new(),
         )
         .await
         .unwrap()
         .0
         .into_iter()
-        .map(|(entry, _)| entry)
+        .map(|(entry, _, _)| entry)
         .collect::<Vec<_>>();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].tokens.input_tokens, 200);
@@ -963,14 +962,14 @@ mod tests {
             "sess3",
             Some("proj"),
             "pi",
-            true,
+            &HashSet::new(),
             &HashSet::new(),
         )
         .await
         .unwrap()
         .0
         .into_iter()
-        .map(|(entry, _)| entry)
+        .map(|(entry, _, _)| entry)
         .collect::<Vec<_>>();
         assert_eq!(entries[0].model.as_str(), "[pi] claude-sonnet-4");
     }
@@ -997,7 +996,6 @@ mod tests {
     fn pi_loader(sessions_dir: PathBuf) -> DataLoader {
         DataLoader {
             sessions_dir,
-            exclude: None,
             copy_ledger: None,
             copy_filter: None,
         }
@@ -1007,7 +1005,6 @@ mod tests {
         OmpDataLoader {
             sessions_dir,
             copy_ledger: None,
-            pi_root: None,
         }
     }
 
@@ -1686,30 +1683,29 @@ mod tests {
                     "{ctx}: {:?}",
                     models(&all)
                 );
-                if !omp_inside_pi {
-                    // Pi inside OMP: Pi's messages keep Pi's labels and projects,
-                    // exactly as `ccstat pi` reports them.
-                    let key = |e: &UsageEntry| {
-                        (
-                            e.project.clone(),
-                            e.tokens.input_tokens,
-                            e.model.as_str().to_string(),
-                        )
-                    };
-                    let mut pi_alone: Vec<_> = collect_ok(pi_loader(inner.clone()).load_entries())
-                        .await
-                        .iter()
-                        .map(key)
-                        .collect();
-                    let mut pi_in_all: Vec<_> = all
-                        .iter()
-                        .filter(|e| e.model.as_str().starts_with("[pi]"))
-                        .map(key)
-                        .collect();
-                    pi_alone.sort();
-                    pi_in_all.sort();
-                    assert_eq!(pi_in_all, pi_alone, "{ctx}");
-                }
+                // Pi's messages keep Pi's labels and projects, exactly as
+                // `ccstat pi` reports them, whichever root is inside.
+                let key = |e: &UsageEntry| {
+                    (
+                        e.project.clone(),
+                        e.tokens.input_tokens,
+                        e.model.as_str().to_string(),
+                    )
+                };
+                let pi_root = if omp_inside_pi { &outer } else { &inner };
+                let mut pi_alone: Vec<_> = collect_ok(pi_loader(pi_root.clone()).load_entries())
+                    .await
+                    .iter()
+                    .map(key)
+                    .collect();
+                let mut pi_in_all: Vec<_> = all
+                    .iter()
+                    .filter(|e| e.model.as_str().starts_with("[pi]"))
+                    .map(key)
+                    .collect();
+                pi_alone.sort();
+                pi_in_all.sort();
+                assert_eq!(pi_in_all, pi_alone, "{ctx}");
             }
         }
     }
@@ -1719,13 +1715,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (pi, omp) = agent_dirs(dir.path());
         let resolved = resolve_overlap(pi_loader(pi), omp_loader(omp));
-        assert!(resolved.note.is_none() && resolved.omp.pi_root.is_none());
+        assert!(resolved.note.is_none());
         // Copy detection is report-wide, so separate roots share it too.
         assert!(resolved.pi.copy_ledger.is_some() && resolved.omp.copy_ledger.is_some());
 
         let missing = dir.path().join("missing");
         let resolved = resolve_overlap(pi_loader(missing.clone()), omp_loader(missing));
-        assert!(resolved.note.is_none() && resolved.omp.pi_root.is_none());
+        assert!(resolved.note.is_none());
     }
 
     fn copy_line(input: u64) -> String {
@@ -1869,5 +1865,76 @@ mod tests {
         assert!(load_all(sessions.clone()).await.is_empty());
         let omp = collect_ok(omp_loader(sessions).load_entries()).await;
         assert_eq!(input_sum(&omp), 4, "{:?}", models(&omp));
+    }
+
+    /// A project filter that Pi and OMP see differently (nested roots give one
+    /// file two projects): `all` counts what each loader alone counts for it.
+    #[tokio::test]
+    async fn test_project_filter_with_nested_roots_loses_nothing() {
+        for omp_inside_pi in [true, false] {
+            let dir = TempDir::new().unwrap();
+            // Outer root `logs`, inner root `logs/archive/sessions`; the file
+            // is `web` to the inner loader and `archive` to the outer one.
+            let outer = dir.path().join("logs");
+            let inner = outer.join("archive").join("sessions");
+            write_lines(&inner.join("web").join("s.jsonl"), &[copy_line(10)]);
+            let id_less = r#"{"timestamp":"2026-12-01T10:05:00Z","message":{"role":"assistant","model":"m","usage":{"input":5,"cost":{"total":0.01}}}}"#;
+            write_lines(&inner.join("web").join("t.jsonl"), &[id_less.to_string()]);
+            let (pi, omp) = if omp_inside_pi {
+                (outer.clone(), inner.clone())
+            } else {
+                (inner.clone(), outer.clone())
+            };
+            for project in ["archive", "web"] {
+                let ctx = format!("omp_inside_pi={omp_inside_pi} project={project}");
+                let filter = UsageFilter::new().with_project(project.to_string());
+                let alone = |entries: Vec<UsageEntry>| -> u64 {
+                    input_sum(
+                        &entries
+                            .into_iter()
+                            .filter(|e| filter.matches(e))
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let pi_alone = alone(collect_ok(pi_loader(pi.clone()).load_entries()).await);
+                let omp_alone = alone(collect_ok(omp_loader(omp.clone()).load_entries()).await);
+                let all = filtered_all(
+                    resolve_overlap(pi_loader(pi.clone()), omp_loader(omp.clone())),
+                    &filter,
+                    true,
+                )
+                .await;
+                // One loader sees the project, the other does not.
+                assert_eq!(pi_alone.max(omp_alone), 15, "{ctx}");
+                assert_eq!(pi_alone.min(omp_alone), 0, "{ctx}");
+                assert_eq!(input_sum(&all), 15, "{ctx}: {:?}", models(&all));
+            }
+            // Unfiltered: each message counts once, under Pi, the id-less one included.
+            let all = load_resolved(&resolve_overlap(pi_loader(pi), omp_loader(omp))).await;
+            assert_eq!(input_sum(&all), 15);
+            assert!(models(&all).iter().all(|m| m.starts_with("[pi]")));
+        }
+    }
+
+    /// OMP failing (its report fails) never takes Pi's messages with it.
+    #[tokio::test]
+    async fn test_omp_inside_pi_messages_count_under_pi() {
+        let dir = TempDir::new().unwrap();
+        let (pi, _) = agent_dirs(dir.path());
+        let omp = pi.join("nested").join("sessions");
+        write_lines(
+            &omp.join("q").join("s.jsonl"),
+            &[
+                copy_line(10),
+                r#"{"type":"model_usage","timestamp":"2026-12-01T10:00:00Z","model":"m","usage":{"input":3}}"#.to_string(),
+            ],
+        );
+        let resolved = resolve_overlap(pi_loader(pi), omp_loader(omp));
+        let pi_entries = collect_ok(resolved.pi.load_entries()).await;
+        assert_eq!(input_sum(&pi_entries), 10);
+        resolved.copies.commit();
+        // OMP adds only its model_usage record.
+        let omp_entries = collect_ok(resolved.omp.load_entries()).await;
+        assert_eq!(input_sum(&omp_entries), 3, "{:?}", models(&omp_entries));
     }
 }

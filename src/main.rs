@@ -763,9 +763,8 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
             if let Some(note) = resolved.note {
                 warn!("{note}");
             }
-            // Pi stages the copies its report counts (after the report filter);
-            // they (and the messages of files Pi read) are skipped by OMP only if Pi's report
-            // succeeded.
+            // Pi stages what its report counts (after the report filter); OMP
+            // skips it only if Pi's report succeeded.
             load_generic!(@hooked Ok::<_, CcstatError>(resolved.pi), "pi",
             |pi_loader, report_filter| {
                 pi_loader.stage_copies_matching(report_filter.clone());
