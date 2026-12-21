@@ -3,6 +3,10 @@
 //! OMP is not required: when the `omp` binary cannot be found the provider returns no
 //! buckets and no error, so machines without OMP see no change in output or exit codes.
 //! Errors are only reported when `omp` exists but the call fails or returns unusable output.
+//!
+//! Diagnostics are value-free: errors carry an exit status, byte counts, or a fixed category
+//! (plus a JSON line/column), never stderr text or fragments of the payload, because they flow
+//! into CLI/MCP output and the snapshot cache.
 
 use crate::config::OmpQuotaConfig;
 use crate::provider::{QuotaProvider, RawQuotaBucket};
@@ -16,10 +20,16 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 const OMP_SOURCE: &str = "omp_usage_cli";
-const MAX_ERR_LEN: usize = 200;
+/// Upper bound on `omp usage --json` stdout we are willing to buffer.
+const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on stderr we buffer; only its length is ever reported.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Longest window duration accepted from OMP; anything larger is treated as unknown.
+const MAX_WINDOW_MINUTES: u64 = 366 * 24 * 60;
 
 /// Collects per-account subscription quota windows from the local `omp` CLI.
 #[derive(Debug, Clone)]
@@ -36,11 +46,16 @@ impl OmpQuotaProvider {
     /// Locate the `omp` binary. `Ok(None)` means OMP is simply not installed.
     ///
     /// An explicitly configured path (config or `CCSTAT_OMP_BIN`) that does not exist is an
-    /// error, since the user asked for that binary specifically.
+    /// error, since the user asked for that binary specifically. Explicit paths are made
+    /// absolute (relative to the current directory) so the file we check is the file we run;
+    /// a bare name like `omp` would otherwise be checked in the cwd but resolved on `PATH`.
+    ///
+    /// Discovered candidates (`PATH`, `~/.local/bin`, `~/.bun/bin`) must be regular files and,
+    /// on Unix, carry an executable bit; anything else is skipped.
     fn resolve_binary(&self, search: &BinarySearch) -> Result<Option<PathBuf>, ProviderQuotaError> {
         if let Some(explicit) = &self.config.binary_path {
             if explicit.is_file() {
-                return Ok(Some(explicit.clone()));
+                return Ok(Some(absolutize(explicit)));
             }
             return Err(missing_binary_error(format!(
                 "OMP binary not found at {}",
@@ -53,7 +68,7 @@ impl OmpQuotaProvider {
         {
             let candidate = PathBuf::from(env_bin);
             if candidate.is_file() {
-                return Ok(Some(candidate));
+                return Ok(Some(absolutize(&candidate)));
             }
             return Err(missing_binary_error(format!(
                 "OMP binary from CCSTAT_OMP_BIN not found at {}",
@@ -101,16 +116,38 @@ impl OmpQuotaProvider {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let output = match tokio::time::timeout(timeout, cmd.output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
-                return Err(ProviderQuotaError {
-                    provider,
-                    message: format!("Failed to execute `{}`: {err}", binary.display()),
-                    retryable: err.kind() != std::io::ErrorKind::NotFound,
-                });
+        let mut child = cmd.spawn().map_err(|err| ProviderQuotaError {
+            provider: provider.clone(),
+            message: format!("Failed to execute `{}`: {err}", binary.display()),
+            retryable: err.kind() != std::io::ErrorKind::NotFound,
+        })?;
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            let _ = child.kill().await;
+            return Err(capture_error(provider, "OMP CLI pipes were not available"));
+        };
+
+        // Read both pipes concurrently with byte caps so a noisy or hostile `omp` cannot make
+        // us buffer unbounded output; the whole exchange shares one deadline.
+        let run = async {
+            let (out, err) = tokio::try_join!(
+                read_capped(stdout, MAX_STDOUT_BYTES, "stdout"),
+                read_capped(stderr, MAX_STDERR_BYTES, "stderr"),
+            )?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| CaptureFailure::Fixed("failed to wait for OMP CLI"))?;
+            Ok::<_, CaptureFailure>((status, out, err.len()))
+        };
+        let outcome = tokio::time::timeout(timeout, run).await;
+        let (status, stdout, stderr_len) = match outcome {
+            Ok(Ok(done)) => done,
+            Ok(Err(failure)) => {
+                let _ = child.kill().await;
+                return Err(capture_error(provider, &failure.message()));
             }
             Err(_) => {
+                let _ = child.kill().await;
                 return Err(ProviderQuotaError {
                     provider,
                     message: format!("`omp usage --json` timed out after {timeout_secs}s"),
@@ -119,24 +156,18 @@ impl OmpQuotaProvider {
             }
         };
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let snippet = sanitize_snippet(&stderr);
-            let detail = if snippet.is_empty() {
-                format!("exit status {}", output.status)
-            } else {
-                format!("exit status {}: {snippet}", output.status)
-            };
+        if !status.success() {
+            // Never echo stderr: it may contain account details despite `--redact`.
             return Err(ProviderQuotaError {
                 provider,
-                message: format!("OMP CLI failed ({detail})"),
+                message: format!("OMP CLI failed ({status}; {stderr_len} bytes on stderr)"),
                 retryable: true,
             });
         }
 
-        let stdout = String::from_utf8(output.stdout).map_err(|err| ProviderQuotaError {
+        let stdout = String::from_utf8(stdout).map_err(|_| ProviderQuotaError {
             provider,
-            message: format!("Invalid UTF-8 from OMP CLI: {err}"),
+            message: "OMP CLI output was not valid UTF-8".to_string(),
             retryable: false,
         })?;
 
@@ -175,13 +206,79 @@ fn find_omp_in_dir(dir: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     let names = ["omp"];
 
-    for name in names {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+    names
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+        .map(|candidate| absolutize(&candidate))
+}
+
+/// A regular file with at least one executable bit (Unix); existence as a file elsewhere.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn absolutize(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Why capturing the child's output failed. Messages are fixed strings plus byte caps.
+enum CaptureFailure {
+    Overflow { stream: &'static str, cap: usize },
+    Read(&'static str),
+    Fixed(&'static str),
+}
+
+impl CaptureFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::Overflow { stream, cap } => {
+                format!("OMP CLI {stream} exceeded {cap} bytes; process killed")
+            }
+            Self::Read(stream) => format!("failed to read OMP CLI {stream}"),
+            Self::Fixed(msg) => (*msg).to_string(),
         }
     }
-    None
+}
+
+fn capture_error(provider: String, message: &str) -> ProviderQuotaError {
+    ProviderQuotaError {
+        provider,
+        message: message.to_string(),
+        retryable: true,
+    }
+}
+
+/// Read `reader` to EOF, failing as soon as more than `cap` bytes arrive.
+async fn read_capped<R: AsyncRead + Unpin>(
+    reader: R,
+    cap: usize,
+    stream: &'static str,
+) -> Result<Vec<u8>, CaptureFailure> {
+    let mut buf = Vec::new();
+    reader
+        .take(cap as u64 + 1)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|_| CaptureFailure::Read(stream))?;
+    if buf.len() > cap {
+        return Err(CaptureFailure::Overflow { stream, cap });
+    }
+    Ok(buf)
 }
 
 #[async_trait]
@@ -276,8 +373,8 @@ struct OmpScope {
 
 /// Parse raw stdout from `omp usage --json` into normalized quota buckets.
 ///
-/// Each OMP login gets its own `account` label (`<upstream>-<credentialId>`, falling back to a
-/// per-upstream ordinal), so two accounts of one upstream provider stay distinct without
+/// Each OMP login gets its own `account` label (`<upstream>-<suffix>`, see [`credential_suffix`]
+/// for the suffix contract), so two accounts of one upstream provider stay distinct without
 /// exposing emails or account ids. Model-scoped windows (e.g. a Fable-only weekly cap) are
 /// tagged with that model as `group`. Limits that carry no real quota (a non-percent window
 /// with a zero limit, such as an unfunded spend cap) are skipped rather than reported as
@@ -296,10 +393,16 @@ pub fn parse_omp_usage_json(
         });
     }
 
+    // serde_json's Display can quote offending values, so report only category and position.
     let parsed: OmpUsageResponse =
         serde_json::from_str(trimmed).map_err(|err| ProviderQuotaError {
             provider: provider_name.clone(),
-            message: format!("Failed to parse `omp usage --json` output: {err}"),
+            message: format!(
+                "Failed to parse `omp usage --json` output ({} error at line {}, column {})",
+                json_error_category(&err),
+                err.line(),
+                err.column()
+            ),
             retryable: false,
         })?;
 
@@ -317,11 +420,7 @@ pub fn parse_omp_usage_json(
             *n
         };
         let metadata = report.metadata.unwrap_or_default();
-        let suffix = match metadata.credential_id.as_ref() {
-            Some(Value::Number(n)) => n.to_string(),
-            Some(Value::String(s)) if !sanitize_token(s).is_empty() => sanitize_token(s),
-            _ => ordinal.to_string(),
-        };
+        let suffix = credential_suffix(metadata.credential_id.as_ref(), ordinal);
         let account = format!("{upstream}-{suffix}");
         let plan_type = [
             metadata.subscription_plan,
@@ -364,10 +463,12 @@ pub fn parse_omp_usage_json(
 
             let window = limit.window.as_ref();
             let window_id = window.and_then(|w| non_empty(w.id.as_deref()));
+            // Implausible durations (> 366 days) are treated as an unknown window rather than
+            // fed into pacing math.
             let window_minutes = window
                 .and_then(|w| w.duration_ms)
                 .map(|ms| ms / 60_000)
-                .filter(|m| *m > 0);
+                .filter(|m| (1..=MAX_WINDOW_MINUTES).contains(m));
             let window_label = window_minutes
                 .map(format_window_label)
                 .or_else(|| window.and_then(|w| non_empty(w.label.as_deref())))
@@ -437,19 +538,62 @@ fn sanitize_token(raw: &str) -> String {
         .collect()
 }
 
-fn sanitize_snippet(raw: &str) -> String {
-    let collapsed: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = trimmed.chars().count();
-    if count <= MAX_ERR_LEN {
-        return trimmed;
+/// Account-label suffix for one OMP login.
+///
+/// Contract (shared with consumers such as Herdr Desktop): the account label is
+/// `format!("{upstream}-{suffix}")` and `suffix` never contains `-`, so consumers recover the
+/// upstream by splitting at the **last** dash.
+///
+/// - Non-negative integer `credentialId` -> its decimal string (`98` -> `98`).
+/// - String `credentialId` -> kept as-is when it is non-empty and consists only of ASCII
+///   alphanumerics and `_`. Otherwise (empty, or any character that would need to be stripped,
+///   including `-`, whitespace, or non-ASCII) -> `h` + the first 8 lowercase hex digits of the
+///   64-bit FNV-1a hash of the raw string's UTF-8 bytes. Hashing instead of stripping keeps ids
+///   such as `a-b` and `ab` distinct.
+/// - Any other number (negative or fractional) -> the same hashed form of its JSON text.
+/// - Missing/`null`/other JSON types -> the 1-based ordinal of the login within its upstream.
+fn credential_suffix(credential_id: Option<&Value>, ordinal: usize) -> String {
+    match credential_id {
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) => v.to_string(),
+            None => hashed_suffix(&n.to_string()),
+        },
+        Some(Value::String(raw)) => {
+            let kept: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if kept.is_empty() || kept != *raw {
+                hashed_suffix(raw)
+            } else {
+                kept
+            }
+        }
+        _ => ordinal.to_string(),
     }
-    let mut out: String = trimmed.chars().take(MAX_ERR_LEN - 3).collect();
-    out.push_str("...");
-    out
+}
+
+fn hashed_suffix(raw: &str) -> String {
+    let hex = format!("{:016x}", fnv1a64(raw.as_bytes()));
+    format!("h{}", &hex[..8])
+}
+
+/// 64-bit FNV-1a: deterministic across runs and platforms (unlike `DefaultHasher`).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes
+        .iter()
+        .fold(OFFSET, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(PRIME))
+}
+
+fn json_error_category(err: &serde_json::Error) -> &'static str {
+    match err.classify() {
+        serde_json::error::Category::Io => "I/O",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "schema",
+        serde_json::error::Category::Eof => "unexpected end of input",
+    }
 }
 
 #[cfg(test)]
@@ -598,6 +742,62 @@ mod tests {
     }
 
     #[test]
+    fn credential_suffix_contract() {
+        use serde_json::json;
+        let s = |v: Value| credential_suffix(Some(&v), 7);
+
+        assert_eq!(s(json!(98)), "98");
+        assert_eq!(s(json!("abc_123")), "abc_123");
+        assert_eq!(credential_suffix(None, 7), "7");
+        assert_eq!(s(Value::Null), "7");
+
+        // Pin the hash: FNV-1a 64 of "a" is af63dc4c8601ec8c; of "" is the offset basis.
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(s(json!("")), "hcbf29ce4");
+
+        // Ids that sanitization would alter are hashed, so `a-b` cannot collide with `ab`
+        // or `a_b`, and no suffix ever contains a dash.
+        let dashed = s(json!("a-b"));
+        assert!(dashed.starts_with('h') && dashed.len() == 9);
+        assert_ne!(dashed, s(json!("ab")));
+        assert_ne!(dashed, s(json!("a_b")));
+        assert_eq!(s(json!("a_b")), "a_b");
+        assert_ne!(s(json!("a-b")), s(json!("a.b")));
+        assert_eq!(s(json!("a-b")), s(json!("a-b")), "deterministic");
+        for v in [
+            json!("a-b"),
+            json!(" x "),
+            json!("é"),
+            json!(-5),
+            json!(1.5),
+        ] {
+            let out = s(v);
+            assert!(!out.contains('-') && !out.is_empty(), "{out}");
+        }
+
+        // End to end: a dashed id still yields a label that splits at the last dash.
+        let json = r#"{"reports":[{"provider":"github-copilot","metadata":{"credentialId":"x-y"},
+          "limits":[{"id":"c:m","amount":{"usedFraction":0.1,"unit":"percent"}}]}]}"#;
+        let buckets = parse_omp_usage_json(json, now()).unwrap();
+        let (upstream, suffix) = buckets[0].account.rsplit_once('-').unwrap();
+        assert_eq!(upstream, "github-copilot");
+        assert_eq!(suffix, s(json!("x-y")));
+    }
+
+    #[test]
+    fn parse_errors_do_not_quote_payload_values() {
+        for bad in [
+            r#"{"reports":"SECRET-VALUE-1"}"#,
+            r#"{"reports":[{"provider":"a","limits":[{"amount":{"used":"SECRET-VALUE-2"}}]}]}"#,
+            r#"{"reports":[{"provider":SECRET-VALUE-3}]}"#,
+        ] {
+            let err = parse_omp_usage_json(bad, now()).unwrap_err();
+            assert!(!err.message.contains("SECRET"), "{}", err.message);
+            assert!(err.message.contains("line 1"), "{}", err.message);
+        }
+    }
+
+    #[test]
     fn rejects_empty_and_bad_json() {
         assert!(parse_omp_usage_json("   ", now()).is_err());
         let err = parse_omp_usage_json("not json", now()).unwrap_err();
@@ -605,6 +805,39 @@ mod tests {
         assert!(err.message.contains("parse"));
         // Valid JSON that is not a usage payload is also an error.
         assert!(parse_omp_usage_json(r#"{"foo":1}"#, now()).is_err());
+    }
+
+    #[test]
+    fn oversized_window_duration_does_not_panic_in_parse_or_pacing() {
+        use crate::pacing::PacingThresholds;
+        use crate::pacing::compute_pacing;
+
+        let huge = [
+            u64::MAX.to_string(),
+            (i64::MAX as u64).to_string(),
+            // ~1000 years: inside chrono's TimeDelta range but beyond any real quota window.
+            (1000u64 * 366 * 86_400_000).to_string(),
+        ];
+        for duration in huge {
+            let json = format!(
+                r#"{{"reports":[{{"provider":"anthropic","limits":[{{"id":"anthropic:x",
+                "window":{{"id":"x","durationMs":{duration},"resetsAt":1797926400000}},
+                "amount":{{"usedFraction":0.5,"unit":"percent"}}}}]}}]}}"#
+            );
+            let buckets = parse_omp_usage_json(&json, now()).unwrap();
+            assert_eq!(buckets.len(), 1);
+            let b = &buckets[0];
+            assert_eq!(b.window_minutes, None, "durationMs={duration}");
+            let _ = compute_pacing(
+                b.used_pct,
+                b.window_minutes,
+                b.resets_at,
+                now(),
+                &b.provider,
+                &b.window_label,
+                &PacingThresholds::default(),
+            );
+        }
     }
 
     #[test]
@@ -677,6 +910,134 @@ mod tests {
         .fetch()
         .await
         .unwrap_err();
-        assert!(err.message.contains("boom"));
+        // Value-free: exit status and byte count only, never stderr text.
+        assert!(!err.message.contains("boom"), "{}", err.message);
+        assert!(err.message.contains("exit status"), "{}", err.message);
+        assert!(err.message.contains("5 bytes on stderr"), "{}", err.message);
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    async fn fetch_script(path: PathBuf) -> Result<Vec<RawQuotaBucket>, ProviderQuotaError> {
+        OmpQuotaProvider::new(OmpQuotaConfig {
+            binary_path: Some(path),
+            timeout_secs: 20,
+            ..Default::default()
+        })
+        .fetch()
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_bounded_and_overflow_kills_child() {
+        let dir = TempDir::new().unwrap();
+
+        // Endless stdout: must stop at the cap and kill, not wait for the timeout.
+        let flood = write_script(dir.path(), "omp-flood", "exec yes SECRET-STDOUT");
+        let started = std::time::Instant::now();
+        let err = fetch_script(flood).await.unwrap_err();
+        assert!(err.message.contains("stdout exceeded"), "{}", err.message);
+        assert!(!err.message.contains("SECRET"), "{}", err.message);
+        assert!(started.elapsed() < Duration::from_secs(15));
+
+        // Oversized stderr with exit 0 is also rejected without echoing it.
+        let noisy = write_script(
+            dir.path(),
+            "omp-noisy",
+            "head -c 100000 /dev/zero | tr '\\0' S >&2\nprintf '{\"reports\":[]}'",
+        );
+        let err = fetch_script(noisy).await.unwrap_err();
+        assert!(err.message.contains("stderr exceeded"), "{}", err.message);
+        assert!(!err.message.contains("SSS"), "{}", err.message);
+
+        // Normal output with a little stderr still succeeds.
+        let ok = write_script(
+            dir.path(),
+            "omp-ok",
+            "echo SECRET-NOTE >&2\nprintf '{\"reports\":[]}'",
+        );
+        assert!(fetch_script(ok).await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_requires_executable_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let path_dir = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let search = BinarySearch {
+            env_bin: None,
+            path: Some(path_dir.path().into()),
+            home: Some(home.path().to_path_buf()),
+        };
+        let provider = OmpQuotaProvider::new(OmpQuotaConfig::default());
+
+        // A directory named `omp` and a non-executable file are both ignored.
+        std::fs::create_dir(path_dir.path().join("omp")).unwrap();
+        let bun = home.path().join(".bun/bin");
+        std::fs::create_dir_all(&bun).unwrap();
+        let plain = bun.join("omp");
+        std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(provider.resolve_binary(&search).unwrap().is_none());
+
+        // Once executable it is found, as an absolute path.
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = provider.resolve_binary(&search).unwrap().unwrap();
+        assert!(found.is_absolute());
+        assert!(found.ends_with(".bun/bin/omp"));
+    }
+
+    #[test]
+    fn explicit_relative_binary_path_is_made_absolute() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("omp");
+        std::fs::write(&file, "").unwrap();
+        let search = BinarySearch {
+            env_bin: None,
+            path: None,
+            home: None,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        // A relative path to an existing file resolves to that same file, not a PATH lookup.
+        let relative = pathdiff_from(&cwd, &file);
+        let provider = OmpQuotaProvider::new(OmpQuotaConfig {
+            binary_path: Some(relative),
+            ..Default::default()
+        });
+        let resolved = provider.resolve_binary(&search).unwrap().unwrap();
+        assert!(resolved.is_absolute());
+        assert_eq!(
+            std::fs::canonicalize(resolved).unwrap(),
+            std::fs::canonicalize(&file).unwrap()
+        );
+    }
+
+    /// Relative path from `base` to `target` built from `..` components (test helper).
+    fn pathdiff_from(base: &Path, target: &Path) -> PathBuf {
+        let base = std::fs::canonicalize(base).unwrap();
+        let target = std::fs::canonicalize(target).unwrap();
+        let common = base
+            .components()
+            .zip(target.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut out = PathBuf::new();
+        for _ in base.components().skip(common) {
+            out.push("..");
+        }
+        for c in target.components().skip(common) {
+            out.push(c);
+        }
+        out
     }
 }
