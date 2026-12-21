@@ -11,6 +11,10 @@
 //!
 //! oh-my-pi (a Pi fork) writes the same format under `~/.omp/agent/sessions`;
 //! [`OmpDataLoader`] reuses the same parsing with an `[omp]` model prefix.
+//! OMP also journals auxiliary model calls (title generation, compaction, ...)
+//! as top-level `model_usage` entries, which are counted too. OMP routes one
+//! model through several providers, so its model names keep the provider
+//! (`[omp] github-copilot/gpt-4o`) for provider-specific pricing.
 
 use async_trait::async_trait;
 use ccstat_core::error::{CcstatError, Result};
@@ -65,6 +69,13 @@ impl ProviderDataLoader for DataLoader {
     }
 }
 
+impl DataLoader {
+    /// Sessions root this loader reads.
+    pub fn sessions_dir(&self) -> &Path {
+        &self.sessions_dir
+    }
+}
+
 /// Data loader for oh-my-pi usage data (`~/.omp/agent`, override `OMP_AGENT_DIR`).
 pub struct OmpDataLoader {
     sessions_dir: PathBuf,
@@ -80,6 +91,26 @@ impl ProviderDataLoader for OmpDataLoader {
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
         load_sessions(&self.sessions_dir, "omp")
+    }
+}
+
+impl OmpDataLoader {
+    /// Sessions root this loader reads.
+    pub fn sessions_dir(&self) -> &Path {
+        &self.sessions_dir
+    }
+
+    /// Whether this loader would read the same directory as `pi`, e.g. when
+    /// `~/.omp/agent` is a symlink to `~/.pi/agent`. Loading both would count
+    /// every entry twice. Missing directories never match.
+    pub fn shares_root_with(&self, pi: &DataLoader) -> bool {
+        match (
+            std::fs::canonicalize(&self.sessions_dir),
+            std::fs::canonicalize(&pi.sessions_dir),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -161,6 +192,8 @@ fn session_location(sessions_dir: &Path, path: &Path) -> (Option<String>, String
 
 #[derive(Deserialize)]
 struct PiEntry {
+    #[serde(default, rename = "type")]
+    entry_type: Option<String>,
     /// Entry id, unique within a session; copies keep it along with the timestamp.
     #[serde(default, deserialize_with = "lenient_id")]
     id: Option<String>,
@@ -168,6 +201,13 @@ struct PiEntry {
     timestamp: Option<String>,
     #[serde(default)]
     message: Option<PiMessage>,
+    /// OMP `model_usage` entries keep provider, model and usage at the top level.
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    usage: Option<PiUsage>,
 }
 
 /// Accept a string or numeric id; anything else is treated as no id rather
@@ -188,9 +228,45 @@ struct PiMessage {
     #[serde(default)]
     role: Option<String>,
     #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     usage: Option<PiUsage>,
+}
+
+/// Provider, model and usage of an entry that records a model call: an
+/// assistant `message`, or an OMP `model_usage` record (an auxiliary call such
+/// as title generation or compaction, outside the transcript).
+fn model_call(entry: &PiEntry) -> Option<(Option<&str>, Option<&str>, &PiUsage)> {
+    if entry.entry_type.as_deref() == Some("model_usage") {
+        return Some((
+            entry.provider.as_deref(),
+            entry.model.as_deref(),
+            entry.usage.as_ref()?,
+        ));
+    }
+    let message = entry.message.as_ref()?;
+    if message.role.as_deref() != Some("assistant") {
+        return None;
+    }
+    Some((
+        message.provider.as_deref(),
+        message.model.as_deref(),
+        message.usage.as_ref()?,
+    ))
+}
+
+/// Display/pricing model name. OMP keeps the provider (`[omp] github-copilot/gpt-4o`)
+/// so pricing can prefer the provider-specific rate; Pi output is unchanged.
+fn model_name(tool: &str, provider: Option<&str>, model: Option<&str>) -> String {
+    let model = model.unwrap_or("unknown");
+    match provider.filter(|p| !p.is_empty()) {
+        Some(p) if tool == "omp" && !model.starts_with(&format!("{p}/")) => {
+            format!("[{tool}] {p}/{model}")
+        }
+        _ => format!("[{tool}] {model}"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -225,7 +301,7 @@ struct PiCost {
 struct DedupeKey {
     id: String,
     timestamp: String,
-    model: Option<String>,
+    model: String,
     tokens: [u64; 4],
     cost_bits: Option<u64>,
 }
@@ -262,15 +338,7 @@ async fn parse_session_file(
             Err(_) => continue,
         };
 
-        let Some(message) = &entry.message else {
-            continue;
-        };
-
-        // Only process assistant messages with usage data
-        if message.role.as_deref() != Some("assistant") {
-            continue;
-        }
-        let Some(usage) = &message.usage else {
+        let Some((provider, model, usage)) = model_call(&entry) else {
             continue;
         };
 
@@ -290,12 +358,13 @@ async fn parse_session_file(
         };
 
         let total_cost = usage.cost.as_ref().and_then(|c| c.total);
+        let model_name = model_name(tool, provider, model);
 
         let key = match (&entry.id, &entry.timestamp) {
             (Some(id), Some(ts)) => Some(DedupeKey {
                 id: id.clone(),
                 timestamp: ts.clone(),
-                model: message.model.clone(),
+                model: model_name.clone(),
                 tokens: [
                     usage.input,
                     usage.output,
@@ -306,13 +375,6 @@ async fn parse_session_file(
             }),
             _ => None,
         };
-
-        // Add [tool] prefix to model name
-        let model_name = message
-            .model
-            .as_deref()
-            .map(|m| format!("[{tool}] {m}"))
-            .unwrap_or_else(|| format!("[{tool}] unknown"));
 
         parsed.push((
             key,
@@ -747,5 +809,97 @@ mod tests {
 
         let entries = load_all(sessions).await;
         assert_eq!(entries.len(), 2);
+    }
+
+    /// Both OMP entry shapes: an assistant `message` and a top-level
+    /// `model_usage` record (format from oh-my-pi `docs/session.md`).
+    const OMP_FIXTURE: &str = r#"{"type":"session","version":3,"id":"sess","timestamp":"2026-12-01T09:59:00.000Z","cwd":"/work"}
+{"type":"message","id":"a1b2c3d4","parentId":null,"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"assistant","api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":100,"output":20,"cacheRead":5,"cacheWrite":0,"totalTokens":125,"cost":{"total":0.001}},"stopReason":"stop"}}
+{"type":"model_usage","id":"4e1e5bcf","parentId":"a1b2c3d4","timestamp":"2026-12-01T10:00:05.000Z","purpose":"title","role":"smol","api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":824,"output":87,"cacheRead":0,"cacheWrite":0,"totalTokens":911,"cost":{"total":0.0000346}},"stopReason":"stop","duration":212}
+{"type":"model_usage","id":"5f2f6cd0","parentId":"a1b2c3d4","timestamp":"2026-12-01T10:00:09.000Z","purpose":"compaction:soft","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":3000,"output":400,"cacheRead":0,"cacheWrite":0,"totalTokens":3400,"cost":{"total":0}},"stopReason":"stop"}
+{"type":"model_usage","purpose":"title","duration":640,"ttft":410,"completion":{"prompt":"<user>x</user>","reply":"<title>X</title>"}}
+"#;
+
+    #[tokio::test]
+    async fn test_omp_counts_model_usage_records() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let file = sessions.join("proj").join("s1.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, OMP_FIXTURE).unwrap();
+
+        let loader = OmpDataLoader {
+            sessions_dir: sessions,
+        };
+        let entries = collect_ok(loader.load_entries()).await;
+        assert_eq!(entries.len(), 3);
+        let input: u64 = entries.iter().map(|e| e.tokens.input_tokens).sum();
+        let output: u64 = entries.iter().map(|e| e.tokens.output_tokens).sum();
+        assert_eq!(input, 100 + 824 + 3000);
+        assert_eq!(output, 20 + 87 + 400);
+        assert_eq!(
+            entries[1].model.as_str(),
+            "[omp] anthropic/claude-haiku-4-5"
+        );
+        assert_eq!(entries[1].total_cost, Some(0.0000346));
+    }
+
+    #[tokio::test]
+    async fn test_omp_model_keeps_provider_pi_does_not() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("proj").join("s1.jsonl"),
+            &[
+                r#"{"id":"a","timestamp":"2026-12-01T10:00:00Z","message":{"role":"assistant","provider":"github-copilot","model":"gpt-4o","usage":{"input":10,"output":1}}}"#.to_string(),
+                r#"{"id":"b","timestamp":"2026-12-01T10:01:00Z","message":{"role":"assistant","provider":"openrouter","model":"openrouter/auto","usage":{"input":10,"output":1}}}"#.to_string(),
+            ],
+        );
+        let omp = OmpDataLoader {
+            sessions_dir: sessions.clone(),
+        };
+        let omp_models: Vec<String> = collect_ok(omp.load_entries())
+            .await
+            .iter()
+            .map(|e| e.model.as_str().to_string())
+            .collect();
+        assert_eq!(
+            omp_models,
+            ["[omp] github-copilot/gpt-4o", "[omp] openrouter/auto"]
+        );
+        assert_eq!(load_all(sessions).await[0].model.as_str(), "[pi] gpt-4o");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_omp_shares_root_with_symlinked_pi() {
+        let dir = TempDir::new().unwrap();
+        let pi_agent = dir.path().join("pi").join("agent");
+        std::fs::create_dir_all(pi_agent.join("sessions")).unwrap();
+        std::fs::create_dir_all(dir.path().join("omp")).unwrap();
+        let omp_agent = dir.path().join("omp").join("agent");
+        std::os::unix::fs::symlink(&pi_agent, &omp_agent).unwrap();
+
+        let pi = DataLoader {
+            sessions_dir: pi_agent.join("sessions"),
+        };
+        let omp = OmpDataLoader {
+            sessions_dir: omp_agent.join("sessions"),
+        };
+        assert!(omp.shares_root_with(&pi));
+
+        let separate = OmpDataLoader {
+            sessions_dir: dir.path().join("other").join("sessions"),
+        };
+        std::fs::create_dir_all(separate.sessions_dir()).unwrap();
+        assert!(!separate.shares_root_with(&pi));
+        // Missing roots never match, even if equal as paths.
+        let missing = DataLoader {
+            sessions_dir: dir.path().join("missing"),
+        };
+        let missing_omp = OmpDataLoader {
+            sessions_dir: dir.path().join("missing"),
+        };
+        assert!(!missing_omp.shares_root_with(&missing));
     }
 }

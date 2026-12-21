@@ -606,7 +606,14 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
     load_generic!(ccstat_provider_opencode::DataLoader, "opencode");
     load_generic!(ccstat_provider_amp::DataLoader, "amp");
     load_generic!(ccstat_provider_pi::DataLoader, "pi");
-    load_generic!(ccstat_provider_pi::OmpDataLoader, "omp");
+    if omp_duplicates_pi().await {
+        warn!(
+            "Skipping omp provider: its sessions directory is the same as pi's, \
+             so its usage is already counted under pi"
+        );
+    } else {
+        load_generic!(ccstat_provider_pi::OmpDataLoader, "omp");
+    }
 
     // Sort deterministically for stable output
     all_daily.sort_by_key(|d| *d.date.inner());
@@ -662,6 +669,19 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Whether the Pi and OMP sessions roots resolve to the same directory (for
+/// example `~/.omp/agent` symlinked to `~/.pi/agent`), in which case the `all`
+/// report must load only one of them.
+async fn omp_duplicates_pi() -> bool {
+    match (
+        ccstat_provider_pi::DataLoader::new().await,
+        ccstat_provider_pi::OmpDataLoader::new().await,
+    ) {
+        (Ok(pi), Ok(omp)) => omp.shares_root_with(&pi),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -231,7 +231,7 @@ claude = "claudeAgent"
 | `CCSTAT_SERVE_TOKEN` | Bearer token that protects the `/v1/*` routes of `ccstat serve` |
 | `CCSTAT_BIN` | Path to `ccstat` for the Pi, Herdr, and T3 plugins. Without it they look on `PATH`; the Pi plugin also checks `~/.cargo/bin` and `~/.local/bin` |
 | `T3_TOKENMAXX_WEBHOOK_URL` / `T3_TOKENMAXX_WEBHOOK_SECRET` | Target and signing secret for the T3 alert helper |
-| `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR`, `OMP_AGENT_DIR` | Override where provider data is read from (same as upstream, plus `OMP_AGENT_DIR` for oh-my-pi) |
+| `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR`, `OMP_AGENT_DIR` | Override where provider data is read from (same as upstream, plus `OMP_AGENT_DIR` for oh-my-pi; OMP's `PI_CODING_AGENT_DIR` is not read, so set `OMP_AGENT_DIR` if you relocated OMP) |
 | `RUST_LOG` | Log level, e.g. `RUST_LOG=ccstat=debug` |
 
 `ccstat mcp` and `ccstat serve` write logs only to stderr. Credentials are never printed, cached, or included in webhook payloads.
