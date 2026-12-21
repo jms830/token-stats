@@ -14,8 +14,8 @@ use crate::types::{ProviderQuotaError, QuotaProviderKind, format_window_label};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use serde::Deserialize;
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::value::RawValue;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -37,6 +37,9 @@ const MAX_BUCKETS: usize = 512;
 const MAX_TEXT_CHARS: usize = 128;
 /// Appended to the label of a window whose reported duration was rejected.
 const REJECTED_MARK: &str = " (?)";
+/// Appended to a fallback limit id whose label already ends in a mark, so marked and
+/// unmarked fallback ids can never be equal (see [`fallback_limit_id`]).
+const ESCAPE_MARK: &str = " (=)";
 /// Longest string `credentialId` kept verbatim as a suffix; longer ids are hashed.
 const MAX_CREDENTIAL_ID_CHARS: usize = 64;
 
@@ -429,8 +432,10 @@ struct OmpReport {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct OmpMetadata {
+    /// Kept as the raw JSON literal: integers past `u64::MAX` would otherwise be rounded to
+    /// the same `f64` before the suffix is derived.
     #[serde(default)]
-    credential_id: Option<Value>,
+    credential_id: Option<Box<RawValue>>,
     #[serde(default)]
     plan: Option<String>,
     #[serde(default)]
@@ -545,7 +550,7 @@ pub fn parse_omp_usage_json(
             *n
         };
         let metadata = report.metadata.unwrap_or_default();
-        let suffix = credential_suffix(metadata.credential_id.as_ref(), ordinal);
+        let suffix = credential_suffix(metadata.credential_id.as_deref(), ordinal);
         let account = format!("{upstream}-{suffix}");
         let plan_type = [
             metadata.subscription_plan,
@@ -622,17 +627,12 @@ pub fn parse_omp_usage_json(
                 .and_then(|w| w.resets_at)
                 .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
 
-            let raw_id = non_empty(limit.id.as_deref())
-                .or_else(|| window_id.clone())
-                // Keep the mark in the identity too, so a rejected `7d` window never shares
-                // its id with a real one.
-                .unwrap_or_else(|| {
-                    if rejected {
-                        format!("{full_label}{REJECTED_MARK}")
-                    } else {
-                        full_label
-                    }
-                });
+            let explicit_id = non_empty(limit.id.as_deref()).or_else(|| window_id.clone());
+            // The window's identity before any mark; the tier check below reads it.
+            let source_id = explicit_id.as_deref().unwrap_or(&full_label);
+            let raw_id = explicit_id
+                .clone()
+                .unwrap_or_else(|| fallback_limit_id(&full_label, rejected));
             // Strip `{provider}:` without building that prefix per limit (the provider name
             // can be most of a 4 MiB payload).
             let short_id = bounded_ident(
@@ -646,7 +646,7 @@ pub fn parse_omp_usage_json(
             // per-model cap, not whole-account exhaustion.
             let group = limit.scope.as_ref().and_then(|s| {
                 let tier = non_empty(s.tier.as_deref())?;
-                (s.shared != Some(true) && raw_id.ends_with(&format!(":{tier}")))
+                (s.shared != Some(true) && source_id.ends_with(&format!(":{tier}")))
                     .then(|| bounded_ident(&tier))
             });
 
@@ -678,6 +678,8 @@ pub fn parse_omp_usage_json(
         }
     }
 
+    dedupe_bucket_ids(&mut buckets);
+
     if capped {
         // Value-free: only the cap, never payload text.
         tracing::warn!(
@@ -686,6 +688,44 @@ pub fn parse_omp_usage_json(
     }
 
     Ok(buckets)
+}
+
+/// Fallback limit id for a window that has no id: its full, untruncated label.
+///
+/// A window whose duration was rejected gets [`REJECTED_MARK`], so it never shares an id with
+/// a real window of the same label. An unmarked label that already ends in [`REJECTED_MARK`] or
+/// [`ESCAPE_MARK`] gets [`ESCAPE_MARK`] appended. Marked ids therefore always end in
+/// [`REJECTED_MARK`] and escaped or marked-looking unmarked ids never do, so a literal `7d (?)`
+/// label without a duration cannot take a rejected `7d` window's id.
+fn fallback_limit_id(full_label: &str, rejected: bool) -> String {
+    if rejected {
+        format!("{full_label}{REJECTED_MARK}")
+    } else if full_label.ends_with(REJECTED_MARK) || full_label.ends_with(ESCAPE_MARK) {
+        format!("{full_label}{ESCAPE_MARK}")
+    } else {
+        full_label.to_string()
+    }
+}
+
+/// Bucket ids key alert cooldown state, so they must be unique within one run. Windows that
+/// still share an id (two idless windows with the same label, or an explicit id equal to a
+/// fallback one) keep it for the first occurrence; later ones get `~2`, `~3`, ... in payload
+/// order, skipping any spelling another bucket already uses.
+fn dedupe_bucket_ids(buckets: &mut [RawQuotaBucket]) {
+    let mut taken: HashSet<String> = buckets.iter().map(|b| b.id.clone()).collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(buckets.len());
+    for bucket in buckets.iter_mut() {
+        if seen.insert(bucket.id.clone()) {
+            continue;
+        }
+        let unique = (2usize..)
+            .map(|n| format!("{}~{n}", bucket.id))
+            .find(|candidate| !taken.contains(candidate))
+            .expect("an unused suffix exists");
+        taken.insert(unique.clone());
+        seen.insert(unique.clone());
+        bucket.id = unique;
+    }
 }
 
 fn non_empty(s: Option<&str>) -> Option<String> {
@@ -757,42 +797,50 @@ fn sanitize_token(raw: &str) -> String {
 /// `format!("{upstream}-{suffix}")` and `suffix` never contains `-`, so consumers recover the
 /// upstream by splitting at the **last** dash.
 ///
-/// - Non-negative integer `credentialId` -> its decimal string (`98` -> `98`).
+/// The id is read as its raw JSON literal, so numbers are classified from the text as written.
+///
+/// - Non-negative integer `credentialId` up to `u64::MAX` -> its decimal string (`98` -> `98`).
 /// - String `credentialId` -> kept as-is when it is non-empty, at most 64 characters long,
 ///   consists only of ASCII alphanumerics and `_`, and does not have the shape of another
 ///   class (all digits, `o` + digits, or `h`/`n` + 16 lowercase hex). Otherwise -> `h` + the
 ///   16 lowercase hex digits of the 64-bit FNV-1a hash of the raw string. Hashing instead of
 ///   stripping keeps ids such as `a-b` and `ab` distinct, and the reserved shapes keep the
 ///   classes disjoint (a string `"98"` or `"o2"` never equals a numeric or ordinal suffix).
-/// - Any other number (negative or fractional) -> `n` + the same 16-digit hash of its JSON
-///   text. The JSON type is in the prefix, outside the digest, so a hashed number can never
+/// - Any other number (negative, fractional, exponent form, or past `u64::MAX`) -> `n` + the
+///   same 16-digit hash of its JSON literal as written, so `18446744073709551616` and
+///   `18446744073709551617` stay distinct. The JSON type is in the prefix, outside the digest, so a hashed number can never
 ///   equal a hashed string.
 /// - Missing/`null`/other JSON types -> `o` + the 1-based ordinal of the login among that
 ///   upstream's logins that have limits (`o1`, `o2`, ...). The `o` prefix keeps it from
 ///   colliding with a numeric `credentialId`. Ordinals are positional: if an earlier login of
 ///   the same upstream gains or loses limits, later ordinal-labelled logins are renumbered.
-fn credential_suffix(credential_id: Option<&Value>, ordinal: usize) -> String {
-    match credential_id {
-        Some(Value::Number(n)) => match n.as_u64() {
-            Some(v) => v.to_string(),
-            None => hashed_suffix('n', &n.to_string()),
-        },
-        Some(Value::String(raw)) => {
-            let kept: String = raw
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if kept.is_empty()
-                || kept != *raw
-                || kept.len() > MAX_CREDENTIAL_ID_CHARS
-                || has_reserved_suffix_shape(&kept)
-            {
-                hashed_suffix('h', raw)
-            } else {
-                kept
-            }
+fn credential_suffix(credential_id: Option<&RawValue>, ordinal: usize) -> String {
+    let literal = credential_id.map(|raw| raw.get().trim()).unwrap_or("null");
+    if literal.starts_with('"') {
+        // serde_json already validated the literal; decoding it cannot fail.
+        let Ok(raw) = serde_json::from_str::<String>(literal) else {
+            return format!("o{ordinal}");
+        };
+        let kept: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if kept.is_empty()
+            || kept != raw
+            || kept.len() > MAX_CREDENTIAL_ID_CHARS
+            || has_reserved_suffix_shape(&kept)
+        {
+            hashed_suffix('h', &raw)
+        } else {
+            kept
         }
-        _ => format!("o{ordinal}"),
+    } else if literal.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
+        match literal.parse::<u64>() {
+            Ok(v) if literal.bytes().all(|b| b.is_ascii_digit()) => v.to_string(),
+            _ => hashed_suffix('n', literal),
+        }
+    } else {
+        format!("o{ordinal}")
     }
 }
 
@@ -1077,6 +1125,75 @@ mod tests {
     }
 
     #[test]
+    fn fallback_ids_are_unique_and_marks_cannot_be_forged() {
+        let parse = |limits: &str| {
+            let json = format!(r#"{{"reports":[{{"provider":"anthropic","limits":[{limits}]}}]}}"#);
+            parse_omp_usage_json(&json, now())
+                .unwrap()
+                .into_iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>()
+        };
+        let amount = r#""amount":{"usedFraction":0.1,"unit":"percent"}"#;
+        let week = |resets: u64| {
+            format!(r#"{{"window":{{"durationMs":604800000,"resetsAt":{resets}}},{amount}}}"#)
+        };
+        // Two idless weekly windows with different resets no longer share cooldown state.
+        assert_eq!(
+            parse(&format!("{},{}", week(1), week(2))),
+            ["omp:anthropic-o1:7d", "omp:anthropic-o1:7d~2"]
+        );
+
+        // A rejected `7d` and a literal `7d (?)` label without a duration get different ids,
+        // whatever their order.
+        let rejected = format!(
+            r#"{{"window":{{"label":"7d","durationMs":{}}},{amount}}}"#,
+            MAX_WINDOW_MS + 1
+        );
+        let literal = format!(r#"{{"window":{{"label":"7d (?)"}},{amount}}}"#);
+        let ab = parse(&format!("{rejected},{literal}"));
+        let ba = parse(&format!("{literal},{rejected}"));
+        assert_eq!(
+            ab,
+            ["omp:anthropic-o1:7d (?)", "omp:anthropic-o1:7d (?) (=)"]
+        );
+        assert_eq!(ba, [ab[1].clone(), ab[0].clone()]);
+        assert_eq!(fallback_limit_id("x (=)", false), "x (=) (=)");
+        assert_eq!(fallback_limit_id("x", false), "x");
+
+        // Generated suffixes skip spellings another bucket already uses.
+        let explicit = |id: &str| format!(r#"{{"id":"{id}",{amount}}}"#);
+        assert_eq!(
+            parse(&[explicit("x"), explicit("x"), explicit("x~2")].join(",")),
+            [
+                "omp:anthropic-o1:x",
+                "omp:anthropic-o1:x~3",
+                "omp:anthropic-o1:x~2"
+            ]
+        );
+    }
+
+    #[test]
+    fn rejected_tier_window_keeps_its_tier_group() {
+        let json = r#"{"reports":[{"provider":"anthropic","limits":[{"scope":{"tier":"fable"},
+            "window":{"label":"7d:fable","durationMs":1},"amount":{"usedFraction":1,"unit":"percent"}}]}]}"#;
+        let b = &parse_omp_usage_json(json, now()).unwrap()[0];
+        assert_eq!(b.window_label, "7d:fable (?)");
+        assert_eq!(b.group.as_deref(), Some("fable"));
+    }
+
+    #[test]
+    fn huge_numeric_credential_ids_stay_distinct() {
+        let json = r#"{"reports":[
+          {"provider":"anthropic","metadata":{"credentialId":18446744073709551616},"limits":[{"id":"anthropic:5h","amount":{"usedFraction":0.2,"unit":"percent"}}]},
+          {"provider":"anthropic","metadata":{"credentialId":18446744073709551617},"limits":[{"id":"anthropic:5h","amount":{"usedFraction":0.3,"unit":"percent"}}]}]}"#;
+        let buckets = parse_omp_usage_json(json, now()).unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert_ne!(buckets[0].account, buckets[1].account);
+        assert_ne!(buckets[0].id, buckets[1].id);
+    }
+
+    #[test]
     fn window_bound_is_checked_before_rounding() {
         let parse = |ms: u64| {
             let json = format!(
@@ -1126,8 +1243,11 @@ mod tests {
 
     #[test]
     fn credential_suffix_contract() {
-        use serde_json::json;
-        let s = |v: Value| credential_suffix(Some(&v), 7);
+        use serde_json::{Value, json};
+        let s =
+            |v: Value| credential_suffix(Some(&serde_json::value::to_raw_value(&v).unwrap()), 7);
+        let lit =
+            |t: &str| credential_suffix(Some(&RawValue::from_string(t.to_string()).unwrap()), 7);
 
         assert_eq!(s(json!(98)), "98");
         assert_eq!(s(json!("abc_123")), "abc_123");
@@ -1175,6 +1295,18 @@ mod tests {
         assert_eq!(s(json!("-5")), format!("h{:016x}", fnv1a64(b"-5")));
         // A pair whose 32-bit prefixes collided under the old 8-digit form.
         assert_ne!(s(json!(-143773)), s(json!("22382")));
+        // Numbers are classified from the literal: integers past u64::MAX, which an f64
+        // would round together, stay distinct; u64::MAX itself stays decimal.
+        assert_eq!(lit("18446744073709551615"), "18446744073709551615");
+        let (a, b) = (lit("18446744073709551616"), lit("18446744073709551617"));
+        assert!(
+            a.starts_with('n') && b.starts_with('n') && a.len() == 17,
+            "{a}"
+        );
+        assert_ne!(a, b);
+        assert_eq!(lit(" 98 "), "98");
+        assert_ne!(lit("-0"), lit("0"));
+        assert_ne!(lit("1e2"), lit("100"));
 
         // Ids that sanitization would alter are hashed, so `a-b` cannot collide with `ab`
         // or `a_b`, and no suffix ever contains a dash.
@@ -1305,17 +1437,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_fetch_kills_wrapper_descendants() {
         let dir = TempDir::new().unwrap();
-        let ready = dir.path().join("ready");
-        let marker = dir.path().join("survived");
-        let script = write_script(
-            dir.path(),
-            "omp-wrapper",
-            &format!(
-                "(touch '{}'; sleep 3; touch '{}') &\nsleep 30",
-                ready.display(),
-                marker.display()
-            ),
-        );
+        let (script, mut reader) = fifo_wrapper(dir.path());
         let provider = OmpQuotaProvider::new(OmpQuotaConfig {
             binary_path: Some(script),
             // Far past the test: only the drop guard can stop the wrapper here.
@@ -1323,38 +1445,25 @@ mod tests {
             ..Default::default()
         });
         let task = tokio::spawn(async move { provider.fetch().await });
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !ready.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "descendant never started"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let mut got = Vec::new();
+        assert!(
+            poll_fifo(&mut reader, &mut got, false).await,
+            "descendant never started"
+        );
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        assert!(!marker.exists(), "wrapper descendant survived cancellation");
+        assert!(
+            poll_fifo(&mut reader, &mut got, true).await,
+            "wrapper descendant survived cancellation"
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_wrapper_descendants() {
         let dir = TempDir::new().unwrap();
-        let ready = dir.path().join("ready");
-        let marker = dir.path().join("survived");
-        // A wrapper that backgrounds a grandchild which signals readiness, then would write
-        // the marker after the timeout; the wrapper then blocks until it is killed. Killing
-        // only the direct child would leave the grandchild running.
-        let script = write_script(
-            dir.path(),
-            "omp-wrapper",
-            &format!(
-                "(touch '{}'; sleep 5; touch '{}') &\nsleep 30",
-                ready.display(),
-                marker.display()
-            ),
-        );
+        // Killing only the direct child would leave the backgrounded descendant running.
+        let (script, mut reader) = fifo_wrapper(dir.path());
         let started = std::time::Instant::now();
         let err = OmpQuotaProvider::new(OmpQuotaConfig {
             binary_path: Some(script),
@@ -1367,11 +1476,72 @@ mod tests {
         .unwrap_err();
         assert!(err.message.contains("timed out"), "{}", err.message);
         assert!(started.elapsed() < Duration::from_secs(15));
-        // The descendant really started before the timeout, so the check below is meaningful.
-        assert!(ready.exists(), "wrapper descendant never started");
-        // Past the point where a surviving descendant would have written the marker.
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        assert!(!marker.exists(), "wrapper descendant survived the timeout");
+        let mut got = Vec::new();
+        assert!(
+            poll_fifo(&mut reader, &mut got, false).await,
+            "wrapper descendant never started"
+        );
+        assert!(
+            poll_fifo(&mut reader, &mut got, true).await,
+            "wrapper descendant survived the timeout"
+        );
+    }
+
+    /// A wrapper whose backgrounded descendant opens a FIFO, writes `ready`, then blocks with
+    /// the write end still open; the wrapper itself blocks too. The test holds the
+    /// non-blocking read end, so EOF means every writer, the descendant included, has exited.
+    /// No timing assumption is involved.
+    #[cfg(unix)]
+    fn fifo_wrapper(dir: &Path) -> (PathBuf, std::fs::File) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fifo = dir.join("ready.fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Opened first, so the descendant's blocking open for writing finds a reader.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let script = write_script(
+            dir,
+            "omp-wrapper",
+            &format!(
+                "(exec 3>'{}'; echo ready >&3; exec sleep 60) &\nsleep 60",
+                fifo.display()
+            ),
+        );
+        (script, reader)
+    }
+
+    /// Polls the FIFO for up to 20 s. Without `want_eof`, true once `ready` arrived; with it,
+    /// true once EOF follows `ready` (EOF before any writer connected does not count).
+    #[cfg(unix)]
+    async fn poll_fifo(reader: &mut std::fs::File, got: &mut Vec<u8>, want_eof: bool) -> bool {
+        use std::io::Read;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut buf = [0u8; 64];
+        while std::time::Instant::now() < deadline {
+            let ready = got.windows(5).any(|w| w == b"ready");
+            match reader.read(&mut buf) {
+                Ok(0) if ready => return true,
+                Ok(0) => {}
+                Ok(n) => {
+                    got.extend_from_slice(&buf[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("reading the readiness FIFO failed: {e}"),
+            }
+            if ready && !want_eof {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
     }
 
     #[cfg(unix)]
