@@ -8,6 +8,7 @@ Native JavaScript GPUI mod for **Herdr Desktop (`v0.1.21+`)** displaying live `c
 
 - **Compact Sidebar Card (`view: "sidebar"`)**: Theme-aware status dot, top surplus headline (`PUSH!`), compact provider remaining pills (`codex 5h 88% · agy 5h 85%`), proportional progress bar, and live reset countdowns.
 - **Interactive Overlay Dashboard (`mod.open {"name": "tokenmaxx"}`)**: Full scrollable provider/window table, live refresh (`Refresh Live`), alert test (`Test Alert`), one-click **Copy Kickoff Prompt** to paste into flagship/fast-mode sessions, and **New Tab** shortcut.
+- **Editable kickoff prompt**: **Edit Prompt** in the dashboard (or `Tokenmaxx: Edit Kickoff Prompt` in the command palette) opens the template in a text box with **Save Prompt** and **Reset to Default**. **Copy Kickoff Prompt** fills that template with live quota through `ccstat quota prompt`. The template is shared with Pi and the Herdr TUI plugin (see [the kickoff prompt](../../README.md#the-kickoff-prompt)). Herdr Desktop loads mod changes when it opens a new copy of the mod, so after updating, reopen the dashboard; the sidebar card picks them up when Herdr restarts.
 - **Clickable In-App Toasts + Sound**: Reads OS-specific cache files (`~/Library/Caches/ccstat/quota-snapshot.json` on macOS, `~/.cache/ccstat/quota-snapshot.json` on Linux, `%LOCALAPPDATA%\ccstat\quota-snapshot.json` on Windows) and falls back to `ccstat quota --json` with independent 30-minute cooldown deduplication in `localStorage`. Clicking a toast opens the full quota dialog; `playSound("done" | "blocked")` cues urgency. A sidebar card sends them by default; `"toastOwner": false` in its layout props stops its automatic toasts (an explicit **Test Alert** still toasts). The dock badge follows `dockBadge` on its own, whether or not the card owns toasts.
 - **Opt-in Dock Badge (macOS)**: Set `"dockBadge": true` in layout props to display `"MAX"` when `push_hard` capacity is ready or `"!"` when throttled/exhausted.
 - **Safe offline check (`checking()`)**: Passes `herdr-app check` with zero background spawns or file mutations.
@@ -78,4 +79,5 @@ Claude rows (`claude 5h`, `claude 7d`, `claude/fable 7d`, ...) are your Claude C
 ```bash
 herdr-app do tokenmaxx.refresh
 herdr-app do tokenmaxx.alert
+herdr-app do tokenmaxx.prompt   # open the kickoff prompt editor (handled by the sidebar card)
 ```

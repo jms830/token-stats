@@ -32,7 +32,7 @@ const SNAPSHOT = JSON.stringify({
 const element = "const el = () => new Proxy(function () {}, { get: () => el, apply: () => el() });";
 const stubs = {
   "gpui-kit": `${element}\nexport class View {}\nexport const div = el;`,
-  "gpui-base": `${element}\nexport const v_flex = el, h_flex = el;`,
+  "gpui-base": `${element}\nexport const v_flex = el, h_flex = el, TextareaState = el, Textarea = el;`,
   herdr: `
 export const host = { props: {}, shared: {}, execs: [], reads: [], overlay: null, toasts: [] };
 export const exec = async (command, args, options) => {
@@ -155,7 +155,12 @@ test("a palette dialog keeps the target it opened with when another sidebar late
     host.props = {};
     await refreshOnce(dialog);
 
-    assert.equal(host.execs.length, 2);
+    assert.deepEqual(host.execs.map(({ args }) => args), [
+      ["quota", "--json"],
+      ["quota", "prompt"],
+      ["quota", "--json"],
+      ["quota", "prompt"],
+    ]);
     for (const run of host.execs) {
       assert.equal(run.options.on, "linux-box");
       assert.equal(run.command, "ccstat");
@@ -177,7 +182,7 @@ test("a dialog opened from a local card stays local even if another sidebar set 
 
     const dialog = mount(Mod, host, host.overlay.props);
     await refreshOnce(dialog);
-    assert.equal(host.execs.length, 1);
+    assert.equal(host.execs.length, 2);
     assert.equal(host.execs[0].options?.on ?? null, null);
     assert.ok(host.reads.length > 0, "a local dialog still reads the local cache");
   } finally {
@@ -202,9 +207,14 @@ for (const bad of [42, true, { name: "linux-box" }, "", "   ", ["linux-box"]]) {
       await refreshOnce(fromCard);
       const fromPalette = mount(Mod, host, {});
       await refreshOnce(fromPalette);
+      host.props = { view: "sidebar", machine: bad };
+      card.openPromptDialog();
+      const fromPrompt = mount(Mod, host, host.overlay.props);
+      const prompt = await fromPrompt.runCcstat(["--json", "quota", "prompt", "show"]);
       assert.equal(host.execs.length, 0);
       assert.match(fromCard.error, /Invalid "machine" prop/);
       assert.match(fromPalette.error, /Invalid "machine" prop/);
+      assert.match(prompt.error, /Invalid "machine" prop/);
     } finally {
       cleanup();
     }
@@ -238,7 +248,7 @@ test("a palette dialog ignores a target left by a sidebar that stopped re-stampi
     };
     const dialog = mount(Mod, host, {});
     await refreshOnce(dialog);
-    assert.equal(host.execs.length, 1);
+    assert.equal(host.execs.length, 2);
     assert.equal(host.execs[0].options.on, null);
     assert.equal(host.execs[0].command, "ccstat");
   } finally {
@@ -252,9 +262,25 @@ test("an overlay with its own ccstatBin and no machine runs that binary locally"
     mount(Mod, host, { view: "sidebar", machine: "linux-box", ccstatBin: "/remote/ccstat" });
     const overlay = mount(Mod, host, { view: "overlay", ccstatBin: "/local/ccstat" });
     await refreshOnce(overlay);
-    assert.equal(host.execs.length, 1);
+    assert.equal(host.execs.length, 2);
     assert.equal(host.execs[0].options.on, null);
     assert.equal(host.execs[0].command, "/local/ccstat");
+  } finally {
+    cleanup();
+  }
+});
+
+test("the prompt editor keeps the machine and binary of the sidebar that opened it", async () => {
+  const { Mod, host, cleanup } = await loadMod();
+  try {
+    const sidebar = mount(Mod, host, { view: "sidebar", machine: "linux-box", ccstatBin: "/remote/ccstat" });
+    sidebar.openPromptDialog();
+    assert.equal(host.overlay.props.view, "prompt");
+    assert.equal(host.overlay.props.machine, "linux-box");
+    const dialog = mount(Mod, host, host.overlay.props);
+    await dialog.runCcstat(["--json", "quota", "prompt", "show"]);
+    assert.equal(host.execs[0].command, "/remote/ccstat");
+    assert.equal(host.execs[0].options.on, "linux-box");
   } finally {
     cleanup();
   }

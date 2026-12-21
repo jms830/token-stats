@@ -3,7 +3,7 @@
 use crate::alerts::{AlertStore, dispatch_alert_webhook};
 use crate::cache::QuotaCache;
 use crate::config::QuotaConfig;
-use crate::pacing::{build_alerts, compute_pacing};
+use crate::pacing::{apply_weekly_limits, build_alerts, compute_pacing};
 use crate::provider::QuotaProvider;
 use crate::providers::{
     AntigravityQuotaProvider, ClaudeQuotaProvider, CliproxyQuotaProvider, CodexQuotaProvider,
@@ -82,7 +82,22 @@ impl QuotaEngine {
         no_cache: bool,
         now: DateTime<Utc>,
     ) -> Result<QuotaSnapshot> {
-        if !no_cache && let Some(cached) = self.cache.read_fresh(now, self.config.cache_ttl_secs) {
+        if !no_cache
+            && let Some(mut cached) = self.cache.read_fresh(now, self.config.cache_ttl_secs)
+        {
+            for bucket in &mut cached.buckets {
+                bucket.pacing = compute_pacing(
+                    bucket.used_pct,
+                    bucket.window_minutes,
+                    bucket.resets_at,
+                    now,
+                    &bucket.provider,
+                    &bucket.window_label,
+                    &self.config.thresholds,
+                );
+            }
+            apply_weekly_limits(&mut cached.buckets);
+            cached.alerts = build_alerts(&cached.buckets, cached.generated_at);
             return Ok(match filter {
                 Some(kind) => filter_snapshot(cached, kind),
                 None => cached,
@@ -153,6 +168,7 @@ impl QuotaEngine {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        apply_weekly_limits(&mut buckets);
         let alerts = build_alerts(&buckets, now);
         let snapshot = QuotaSnapshot {
             schema_version: QUOTA_SCHEMA_VERSION,

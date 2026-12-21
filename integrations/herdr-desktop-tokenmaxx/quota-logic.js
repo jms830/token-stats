@@ -31,6 +31,8 @@ export function stateShortTag(state) {
       return "THROTTLE";
     case "exhausted":
       return "EMPTY";
+    case "blocked":
+      return "BLOCKED";
     case "stale":
       return "STALE";
     default:
@@ -49,6 +51,7 @@ export function stateColorKey(state) {
       return "done";
     case "throttle":
     case "exhausted":
+    case "blocked":
       return "blocked";
     default:
       return "muted";

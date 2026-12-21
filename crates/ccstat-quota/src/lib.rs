@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod http_server;
 pub mod pacing;
+pub mod prompt;
 pub mod provider;
 pub mod providers;
 pub mod types;
@@ -25,6 +26,10 @@ pub use http_server::{
     snapshot_to_t3_http_quota,
 };
 pub use pacing::{PacingThresholds, build_alerts, compute_pacing};
+pub use prompt::{
+    DEFAULT_PROMPT_TEMPLATE, PROMPT_TEMPLATE_FILE, PromptTemplate, load_prompt_template,
+    prompt_template_path, render_kickoff_prompt, reset_prompt_template, save_prompt_template,
+};
 pub use provider::{ProviderFetchOutcome, QuotaProvider, RawQuotaBucket};
 pub use types::{
     PacingMetrics, PacingState, ProviderQuotaError, QUOTA_SCHEMA_VERSION, QuotaBucket,

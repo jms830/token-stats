@@ -9,6 +9,7 @@ Terminal plugin for **Herdr TUI (`0.9.1+`)** backed by `ccstat quota`.
 - **`[ui] tab_bar_right` array syntax**: Uses Herdr `0.9.1`'s tagged command entry array (`type = "command"`, `interval_seconds = 15`, `timeout_seconds = 3`) and strictly caps output at **78 chars** (inside Herdr's 80-char hard limit).
 - **Cache-first statusline**: Reads the OS cache written by `ccstat` (`~/Library/Caches/ccstat/quota-snapshot.json` on macOS, `~/.cache/ccstat/quota-snapshot.json` on Linux, `%LOCALAPPDATA%\ccstat\quota-snapshot.json` on Windows) directly when fresh (sub-5ms), recomputes reset countdowns live from `resets_at`, and falls back to `[STALE]` cache output if `ccstat` times out.
 - **Sidebar `$quota` metadata sync**: `[[startup]]` and `[[events]]` (`workspace.created`) populate `$quota` on workspaces via `herdr workspace report-metadata --source plugin:ccstat.tokenmaxx`.
+- **Kickoff prompt actions**: `Tokenmaxx: copy kickoff prompt` copies the prompt (filled with live quota) and confirms with a toast. `Tokenmaxx: edit kickoff prompt` opens the template in `$VISUAL`/`$EDITOR` in a popup. The template is shared with Pi and Herdr Desktop (see [the kickoff prompt](../../README.md#the-kickoff-prompt)).
 - **Rate-limit-safe alert coalescing & delivery tracking**: Coalesces simultaneous alerts into one `herdr notification show` call (1-second API rate limit), invokes `ccstat quota --alerts-only --json --no-cooldown --no-webhook` so dry-runs never burn shared cooldowns, checks `result.shown` before recording local state (`herdr-tui-alerts.json`), and supports optional `--wake-desktop` / `--notify-os`.
 
 ## Install per Platform
@@ -59,6 +60,12 @@ node ./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs notify [--dry-run] [
 
 # Quiet summary toast
 node ./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs summary [--dry-run]
+
+# Copy the kickoff prompt to the clipboard (pbcopy, wl-copy, xclip or xsel), or print it with --dry-run
+node ./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs copy-prompt [--dry-run]
+
+# Edit the kickoff prompt template in $VISUAL / $EDITOR
+node ./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs edit-prompt
 
 # Background watcher polling every 5 minutes
 node ./integrations/herdr-tokenmaxx/bin/herdr-tokenmaxx.mjs watch [--interval 300] [--wake-desktop] [--notify-os]

@@ -21,7 +21,11 @@ import {
   mapAlertToNotification,
   mapSnapshotToSummaryNotification,
   parseHerdrNotificationResult,
+  clipboardCommands,
+  copyTextToClipboard,
   renderPopupDashboard,
+  runCopyPromptFlow,
+  runEditPromptFlow,
   runNotifyFlow,
   runStatuslineFlow,
   runSummaryFlow,
@@ -670,4 +674,68 @@ test("statusline tags model-scoped Claude windows", () => {
   const line = formatCompactSnapshotStatusline(snap, { nowMs, maxLen: 78 });
   assert.match(line, /claude\/fable 7d 96%/);
   assert.match(line, /claude 7d 66%/);
+});
+
+test("copy-prompt renders through ccstat, copies, and confirms with a Herdr toast", async () => {
+  const calls = [];
+  const prompt = "Go now:\n- claude (default/7d · fable): 96% left, resets in 10h — Push flagship / fast mode\nApproved repos only.";
+  const execCommand = async (bin, args) => {
+    calls.push([bin, ...args]);
+    if (args[0] === "quota") return { ok: true, code: 0, stdout: `${prompt}\n`, stderr: "" };
+    return { ok: true, code: 0, stdout: "{}", stderr: "" };
+  };
+  let copied = null;
+  const res = await runCopyPromptFlow({
+    execCommand,
+    copy: async (text) => {
+      copied = text;
+      return "pbcopy";
+    },
+    ccstatBin: "ccstat",
+    herdrBin: "herdr",
+  });
+  assert.equal(res.ok, true);
+  assert.equal(copied, prompt);
+  assert.deepEqual(calls[0], ["ccstat", "quota", "prompt"]);
+  const toast = calls[1];
+  assert.equal(toast[0], "herdr");
+  assert.equal(toast[3], "Tokenmaxx: kickoff prompt copied");
+  assert.match(toast[5], /^claude \(default\/7d · fable\): 96% left/);
+
+  const failed = await runCopyPromptFlow({
+    execCommand: async () => ({ ok: false, code: 2, stdout: "", stderr: "unrecognized subcommand 'prompt'" }),
+    copy: async () => "pbcopy",
+  });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /prompt/);
+});
+
+test("clipboard falls back through the Linux tools and reports none when all fail", async () => {
+  assert.deepEqual(clipboardCommands("darwin"), [["pbcopy", []]]);
+  const tried = [];
+  const used = await copyTextToClipboard("hi", {
+    platform: "linux",
+    write: async (bin) => {
+      tried.push(bin);
+      return bin === "xclip";
+    },
+  });
+  assert.equal(used, "xclip");
+  assert.deepEqual(tried, ["wl-copy", "xclip"]);
+  assert.equal(await copyTextToClipboard("hi", { platform: "linux", write: async () => false }), null);
+});
+
+test("edit-prompt hands the terminal to ccstat quota prompt edit", () => {
+  let seen = null;
+  const ok = runEditPromptFlow({
+    ccstatBin: "/x/ccstat",
+    spawnImpl: (bin, args, opts) => {
+      seen = { bin, args, stdio: opts.stdio };
+      return { status: 0 };
+    },
+  });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(seen, { bin: "/x/ccstat", args: ["quota", "prompt", "edit"], stdio: "inherit" });
+  const bad = runEditPromptFlow({ spawnImpl: () => ({ error: new Error("ENOENT") }) });
+  assert.equal(bad.ok, false);
 });

@@ -1,10 +1,11 @@
 // Native Herdr Desktop (dev.herdr.app) GPUI mod for `ccstat quota`.
 // Supports both compact sidebar placement (`view: "sidebar"`) and full
 // interactive overlay details (`view: "overlay"`), clickable toasts, and
-// one-click kickoff prompt copy.
+// one-click kickoff prompt copy, and an in-app editor for the kickoff prompt
+// template (shared with Pi and the Herdr TUI plugin through `ccstat quota prompt`).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import {
   exec,
   readTextFile,
@@ -78,6 +79,14 @@ export default class TokenmaxxMod extends View {
     // app-wide badge, clearing one a replaced card may have left behind.
     this.lastDockBadge = undefined;
     this.dialogTarget = null;
+    // Kickoff prompt rendered by ccstat from the user's template (null until loaded,
+    // or when this ccstat predates `quota prompt`; the built-in text is used then).
+    this.promptText = null;
+    this.editingPrompt = false;
+    this.promptInfo = null;
+    this.promptState = null;
+    this.promptBusy = false;
+    this.promptNote = null;
 
     if (checking()) {
       return;
@@ -119,11 +128,34 @@ export default class TokenmaxxMod extends View {
           this.refresh(cmdCx, { live: true, checkAlerts: true });
         } else if (command === "alert") {
           this.refresh(cmdCx, { live: true, checkAlerts: true, forceAlert: true });
+        } else if (command === "prompt" && this.isToastOwner()) {
+          // One instance (the sidebar card) answers the palette entry.
+          this.openPromptDialog();
         }
       }
     });
 
+    if (this.isPromptDialog()) {
+      this.openPromptEditor(cx);
+      return;
+    }
+
     this.refresh(cx, { live: false, checkAlerts: true });
+  }
+
+  isPromptDialog() {
+    return props()?.view === "prompt";
+  }
+
+  openPromptDialog() {
+    const own = props() ?? {};
+    openOverlay({
+      mod: "tokenmaxx",
+      props: { view: "prompt", ccstatBin: own.ccstatBin ?? null, machine: own.machine ?? null },
+      kind: "dialog",
+      width: 680,
+      height: 460,
+    });
   }
 
   isSidebarMode() {
@@ -231,6 +263,9 @@ export default class TokenmaxxMod extends View {
       if (parsed) {
         this.snapshot = parsed;
         this.error = null;
+        if (!this.isSidebarMode()) {
+          this.loadPromptText(asyncCx);
+        }
         if (checkAlerts || forceAlert) {
           this.applyAlerts(parsed, { force: forceAlert });
         }
@@ -239,6 +274,206 @@ export default class TokenmaxxMod extends View {
       }
       asyncCx.notify();
     });
+  }
+
+  /** Run `ccstat <args>`; resolves { ok, stdout, error }. Never throws. */
+  async runCcstat(args) {
+    const target = this.target();
+    if (target.error) return { ok: false, stdout: "", error: target.error };
+    try {
+      const res = await exec(target.ccstatBin, args, { timeout: 15_000, on: target.machine });
+      if (res.code === 0) return { ok: true, stdout: res.stdout || "", error: null };
+      return {
+        ok: false,
+        stdout: "",
+        error: (res.stderr || res.stdout || `ccstat exited ${res.code}`).trim(),
+      };
+    } catch (err) {
+      return { ok: false, stdout: "", error: err?.message ? String(err.message) : String(err) };
+    }
+  }
+
+  /** Fill the kickoff prompt from the cached snapshot and the user's template. */
+  loadPromptText(cx) {
+    cx.spawn(async (asyncCx) => {
+      const res = await this.runCcstat(["quota", "prompt"]);
+      this.promptText = res.ok && res.stdout.trim() ? res.stdout.trim() : null;
+      asyncCx.notify();
+    });
+  }
+
+  openPromptEditor(cx) {
+    this.editingPrompt = true;
+    this.promptBusy = true;
+    this.promptNote = null;
+    cx.notify();
+    cx.spawn(async (asyncCx) => {
+      const res = await this.runCcstat(["--json", "quota", "prompt", "show"]);
+      this.promptBusy = false;
+      let info = null;
+      if (res.ok) {
+        try {
+          info = JSON.parse(res.stdout);
+        } catch {}
+      }
+      if (!info || typeof info.template !== "string") {
+        this.promptNote = {
+          error: true,
+          text: res.error || "This ccstat has no `quota prompt` command. Update ccstat, then try again.",
+        };
+        asyncCx.notify();
+        return;
+      }
+      this.promptInfo = info;
+      if (!this.promptState) {
+        this.promptState = TextareaState.new({ value: info.template, rows: 12 });
+      } else {
+        this.promptState.set_value(info.template);
+      }
+      this.promptState.focus();
+      asyncCx.notify();
+    });
+  }
+
+  closePromptEditor(cx) {
+    const overlay = props()?.overlay;
+    if (this.isPromptDialog() && overlay) {
+      closeOverlay(overlay);
+      return;
+    }
+    this.editingPrompt = false;
+    this.promptNote = null;
+    this.promptState?.blur();
+    cx.notify();
+  }
+
+  savePrompt(cx, { reset = false } = {}) {
+    if (this.promptBusy) return;
+    const text = reset ? "" : (this.promptState?.value() ?? "");
+    const resetting = reset || text.trim() === "";
+    this.promptBusy = true;
+    this.promptNote = null;
+    cx.notify();
+    cx.spawn(async (asyncCx) => {
+      // `--text=` keeps text that starts with "-" from being read as a flag.
+      const res = await this.runCcstat(
+        resetting ? ["quota", "prompt", "reset"] : ["quota", "prompt", "set", `--text=${text}`],
+      );
+      this.promptBusy = false;
+      if (!res.ok) {
+        this.promptNote = { error: true, text: res.error };
+        asyncCx.notify();
+        return;
+      }
+      if (resetting && this.promptInfo) {
+        this.promptState?.set_value(this.promptInfo.default_template);
+      }
+      this.promptInfo = this.promptInfo
+        ? {
+            ...this.promptInfo,
+            custom: !resetting,
+            template: resetting ? this.promptInfo.default_template : text,
+          }
+        : this.promptInfo;
+      this.promptNote = {
+        error: false,
+        text: resetting
+          ? "Reset to the default prompt."
+          : text.includes("{{targets}}")
+            ? "Saved. Pi and the Herdr plugin use this prompt too."
+            : "Saved, but without {{targets}} the prompt won't list quota windows.",
+      };
+      this.loadPromptText(asyncCx);
+      asyncCx.notify();
+    });
+  }
+
+  renderPromptEditor(t, actionButton) {
+    const info = this.promptInfo;
+    return v_flex()
+      .id("tm-prompt-editor")
+      .flex_1()
+      .min_h(0)
+      .gap(8)
+      .p(12)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            div()
+              .font_semibold()
+              .text_size(12.5)
+              .text_color(t.foreground)
+              .child(info ? (info.custom ? "Kickoff prompt (custom)" : "Kickoff prompt (default)") : "Kickoff prompt"),
+          )
+          .child(
+            div()
+              .truncate()
+              .min_w(0)
+              .text_size(11)
+              .text_color(t.dim)
+              .child(info?.template_path ?? ""),
+          ),
+      )
+      .child(
+        div()
+          .text_size(11.5)
+          .text_color(t.muted)
+          .child("{{targets}} becomes the list of quota windows to spend. Clear it all to go back to the default."),
+      )
+      .child(
+        this.promptState
+          ? div()
+              .id("tm-prompt-textarea")
+              .flex_1()
+              .min_h(0)
+              .p(8)
+              .rounded(6)
+              .border_1()
+              .border_color(t.input)
+              .bg(t.background)
+              .cursor_text()
+              .child(Textarea.new(this.promptState).size_full().text_size(12).text_color(t.foreground))
+          : div()
+              .flex_1()
+              .p(8)
+              .text_size(12)
+              .text_color(t.dim)
+              .child(this.promptBusy ? "Loading template…" : ""),
+      )
+      .when(Boolean(this.promptNote), (el) =>
+        el.child(
+          div()
+            .text_size(11.5)
+            .text_color(this.promptNote.error ? t.blocked : t.done)
+            .child(this.promptNote.text),
+        ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .justify_end()
+          .child(
+            actionButton("tm-prompt-reset", "Reset to Default", false, (_e, cx) =>
+              this.savePrompt(cx, { reset: true }),
+            ),
+          )
+          .child(actionButton("tm-prompt-cancel", "Close", false, (_e, cx) => this.closePromptEditor(cx)))
+          .child(
+            actionButton(
+              "tm-prompt-save",
+              this.promptBusy ? "Saving…" : "Save Prompt",
+              true,
+              (_e, cx) => this.savePrompt(cx),
+            ),
+          ),
+      );
   }
 
   applyAlerts(snapshot, { force = false } = {}) {
@@ -512,7 +747,8 @@ export default class TokenmaxxMod extends View {
     const buckets = this.snapshot?.buckets ?? [];
     const errors = this.snapshot?.provider_errors ?? [];
     const hasPush = summary.pushBuckets.length > 0 || summary.upgradeBuckets.length > 0;
-    const promptText = this.snapshot ? buildKickoffPrompt(this.snapshot, nowMs) : "";
+    const promptText =
+      this.promptText ?? (this.snapshot ? buildKickoffPrompt(this.snapshot, nowMs) : "");
 
     const actionButton = (id, label, primary, onClick) =>
       h_flex()
@@ -605,6 +841,11 @@ export default class TokenmaxxMod extends View {
                 ),
               )
               .child(
+                actionButton("tm-edit-prompt", "Edit Prompt", false, (_e, cx) =>
+                  this.editingPrompt ? this.closePromptEditor(cx) : this.openPromptEditor(cx),
+                ),
+              )
+              .child(
                 actionButton("tm-alert", "Test Alert", false, (_e, cx) =>
                   this.refresh(cx, { live: false, checkAlerts: true, forceAlert: true }),
                 ),
@@ -629,7 +870,8 @@ export default class TokenmaxxMod extends View {
             .child(this.error),
         ),
       )
-      .when(Boolean(this.snapshot && hasPush), (el) =>
+      .when(this.editingPrompt, (el) => el.child(this.renderPromptEditor(t, actionButton)))
+      .when(!this.editingPrompt && Boolean(this.snapshot && hasPush), (el) =>
         el.child(
           h_flex()
             .p(12)
@@ -682,7 +924,7 @@ export default class TokenmaxxMod extends View {
             ),
         ),
       )
-      .child(
+      .when(!this.editingPrompt, (el) => el.child(
         v_flex()
           .id("tm-list")
           .flex_1()
@@ -715,13 +957,46 @@ export default class TokenmaxxMod extends View {
               ),
             ),
           ),
-      );
+      ));
+  }
+
+  renderPromptDialog(t) {
+    const button = (id, label, primary, onClick) =>
+      h_flex()
+        .id(id)
+        .h(28)
+        .px(10)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(primary ? t.solid : t.input)
+        .bg(primary ? t.solid : t.raised)
+        .text_size(12)
+        .font_medium()
+        .text_color(primary ? t.solid_foreground : t.foreground)
+        .cursor_pointer()
+        .hover((s) => s.opacity(0.88))
+        .on_click(onClick)
+        .child(label);
+    return v_flex()
+      .id("tokenmaxx-prompt-dialog")
+      .size_full()
+      .min_h(0)
+      .p(16)
+      .gap(12)
+      .bg(t.popover)
+      .text_size(13)
+      .child(div().text_size(16).font_semibold().text_color(t.foreground).child("Tokenmaxx Kickoff Prompt"))
+      .child(this.renderPromptEditor(t, button));
   }
 
   render() {
     const t = theme();
     if (this.isSidebarMode()) {
       return this.renderSidebarCard(t);
+    }
+    if (this.isPromptDialog()) {
+      return this.renderPromptDialog(t);
     }
     return this.renderOverlayView(t);
   }
