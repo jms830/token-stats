@@ -85,7 +85,14 @@ impl QuotaEngine {
         no_cache: bool,
         now: DateTime<Utc>,
     ) -> Result<QuotaSnapshot> {
-        if !no_cache && let Some(cached) = self.cache.read_fresh(now, self.config.cache_ttl_secs) {
+        if !no_cache
+            && let Some(mut cached) = self.cache.read_fresh(now, self.config.cache_ttl_secs)
+        {
+            // A snapshot cached while OMP was enabled must not keep showing its rows after the
+            // user turns OMP off.
+            if !self.config.omp.enabled {
+                drop_provider(&mut cached, QuotaProviderKind::Omp);
+            }
             return Ok(match filter {
                 Some(kind) => filter_snapshot(cached, kind),
                 None => cached,
@@ -236,6 +243,13 @@ impl QuotaEngine {
     }
 }
 
+fn drop_provider(snapshot: &mut QuotaSnapshot, kind: QuotaProviderKind) {
+    let target = kind.as_str();
+    snapshot.buckets.retain(|b| b.provider != target);
+    snapshot.alerts.retain(|a| a.provider != target);
+    snapshot.provider_errors.retain(|e| e.provider != target);
+}
+
 fn filter_snapshot(mut snapshot: QuotaSnapshot, kind: QuotaProviderKind) -> QuotaSnapshot {
     let target = kind.as_str();
     snapshot.buckets.retain(|b| b.provider == target);
@@ -350,6 +364,48 @@ mod tests {
             .await
             .unwrap();
         assert!(!snap3.from_cache);
+    }
+
+    #[tokio::test]
+    async fn test_cached_omp_rows_hidden_once_omp_disabled() {
+        let dir = TempDir::new().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let resets_at = now + Duration::minutes(60);
+        let mut cfg = QuotaConfig {
+            cache_ttl_secs: 60,
+            cache_path: Some(dir.path().join("cache.json")),
+            ..QuotaConfig::default()
+        };
+        cfg.omp.enabled = true;
+        let providers = || -> Vec<Box<dyn QuotaProvider>> {
+            vec![
+                Box::new(OkProvider {
+                    kind: QuotaProviderKind::Omp,
+                    used_pct: 50.0,
+                    resets_at,
+                }),
+                Box::new(OkProvider {
+                    kind: QuotaProviderKind::Codex,
+                    used_pct: 50.0,
+                    resets_at,
+                }),
+            ]
+        };
+
+        let first = QuotaEngine::with_providers(cfg.clone(), providers())
+            .collect_at(None, false, now)
+            .await
+            .unwrap();
+        assert!(first.buckets.iter().any(|b| b.provider == "omp"));
+
+        cfg.omp.enabled = false;
+        let later = now + Duration::seconds(10);
+        let engine = QuotaEngine::with_providers(cfg, providers());
+        let cached = engine.collect_at(None, false, later).await.unwrap();
+        assert!(cached.from_cache);
+        assert!(cached.buckets.iter().all(|b| b.provider != "omp"));
+        assert!(cached.alerts.iter().all(|a| a.provider != "omp"));
+        assert!(cached.buckets.iter().any(|b| b.provider == "codex"));
     }
 
     #[tokio::test]

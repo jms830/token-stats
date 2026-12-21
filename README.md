@@ -31,7 +31,7 @@ For each provider and window, `ccstat quota` reads how much quota is left and wh
 | **Z.ai Coding Plan** | Z.ai monitor API | Requires `ZAI_API_KEY`; secrets are redacted in all output |
 | **CLIProxyAPI** | Management API (v0 and v8) | One or more hubs; can optionally read hubs from T3 Code settings (read-only) |
 | **Claude** | Your Claude Code login's real usage (OAuth usage API: session, week, model-scoped weeks) | Token found automatically: `CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`, or the macOS Keychain item `Claude Code-credentials`. ccstat never refreshes the token. If it has expired, the last good reading is shown until its window resets; run `claude` once to refresh. Without a login, it falls back to an offline estimate (`claude/est`) of the 5-hour block, which never raises alerts. |
-| **oh-my-pi** (optional) | `omp usage --json --redact` | Only used if the `omp` CLI is installed; otherwise silently skipped. One set of rows per oh-my-pi login, which can repeat accounts Codex/Claude already show; set `[quota.omp] enabled = false` to hide them |
+| **oh-my-pi** (opt-in) | `omp usage --json --redact` | Off by default: ccstat never runs `omp` until you set `[quota.omp] enabled = true`. Once enabled, it is silently skipped when the `omp` CLI is not installed. One set of rows per oh-my-pi login (see [oh-my-pi account labels](#oh-my-pi-account-labels)), which can repeat accounts Codex/Claude already show |
 
 A failing provider does not hide the others: its error is reported on its own row. Snapshots are cached (60 s by default) so status bars stay fast.
 
@@ -204,8 +204,9 @@ auto_oauth = true              # use the real usage API whenever a Claude Code l
 fallback_local_blocks = true   # without a login, estimate the 5-hour block from local logs
 
 [quota.omp]
-# enabled = true               # false skips `omp usage`; it is skipped silently when omp is not installed
-# binary_path = "/path/to/omp" # or set CCSTAT_OMP_BIN
+# enabled = true               # opt-in (default false); skipped silently when omp is not installed
+# binary_path = "/path/to/omp" # or set CCSTAT_OMP_BIN; relative paths resolve against the cwd, not PATH
+# timeout_secs = 20
 
 [quota.alerts]
 cooldown_secs = 1800
@@ -233,6 +234,7 @@ claude = "claudeAgent"
 |---|---|
 | `ZAI_API_KEY` | Z.ai Coding Plan quota |
 | `CCSTAT_SERVE_TOKEN` | Bearer token that protects the `/v1/*` routes of `ccstat serve` |
+| `CCSTAT_OMP_BIN` | Exact path to the `omp` binary for the opt-in oh-my-pi provider (relative paths resolve against the cwd) |
 | `CCSTAT_BIN` | Path to `ccstat` for the Pi, Herdr, and T3 plugins. Without it they look on `PATH`; the Pi plugin also checks `~/.cargo/bin` and `~/.local/bin` |
 | `T3_TOKENMAXX_WEBHOOK_URL` / `T3_TOKENMAXX_WEBHOOK_SECRET` | Target and signing secret for the T3 alert helper |
 | `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR` | Override where provider data is read from (same as upstream) |
@@ -268,6 +270,19 @@ claude = "claudeAgent"
 `import_t3_settings = true` picks up hubs from T3 Code only when their key is stored in plaintext. T3 keeps keys in its own secret store, so those hubs are skipped; add them here instead.
 
 Keep `config.toml` out of any git checkout.
+
+### oh-my-pi account labels
+
+The oh-my-pi provider is opt-in (`[quota.omp] enabled = true`). Each oh-my-pi login becomes rows with `account = "<upstream>-<suffix>"`, for example `anthropic-98` or `github-copilot-48`. Upstream names can contain dashes, but the suffix never does, so split at the **last** dash to recover the upstream. The suffix comes from oh-my-pi's `credentialId`:
+
+| `credentialId` | Suffix |
+|---|---|
+| Non-negative integer | The number in decimal (`98`) |
+| String of only ASCII letters, digits, and `_` | The string unchanged (`work_1`) |
+| Any other string (empty, or containing `-`, spaces, non-ASCII, ...) or other number | `h` + the first 8 lowercase hex digits of the 64-bit FNV-1a hash of the raw value (`a-b` and `ab` stay distinct) |
+| Missing | Position of the login among that upstream's logins (`1`, `2`, ...) |
+
+When PATH and home-directory discovery look for `omp`, they accept only regular files with an executable bit (Unix). Errors from `omp` report its exit status and byte counts, never its stderr or payload text.
 
 ---
 
