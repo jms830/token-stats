@@ -30,6 +30,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{debug, warn};
 
@@ -55,10 +56,18 @@ fn sessions_dir_for(env_var: &str, home_subdir: &str, label: &str) -> Result<Pat
     Ok(sessions_dir)
 }
 
+/// Dedupe keys shared by the Pi and OMP loaders when one root is inside the
+/// other, so an entry copied across the two walks is counted once. The `all`
+/// report consumes the Pi stream before the OMP one, so Pi's copy wins.
+type SharedSeen = Arc<Mutex<HashSet<DedupeKey>>>;
+
 /// Data loader for Pi usage data.
 pub struct DataLoader {
     sessions_dir: PathBuf,
+    /// OMP's sessions root when it sits inside this one: its project
+    /// directories are left to the OMP loader.
     exclude: Option<PathBuf>,
+    shared_seen: Option<SharedSeen>,
 }
 
 #[async_trait]
@@ -67,11 +76,17 @@ impl ProviderDataLoader for DataLoader {
         Ok(DataLoader {
             sessions_dir: sessions_dir_for("PI_AGENT_DIR", ".pi", "Pi")?,
             exclude: None,
+            shared_seen: None,
         })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
-        load_sessions(&self.sessions_dir, self.exclude.as_deref(), "pi")
+        load_sessions(
+            &self.sessions_dir,
+            self.exclude.as_deref(),
+            "pi",
+            self.shared_seen.clone(),
+        )
     }
 }
 
@@ -85,7 +100,7 @@ impl DataLoader {
 /// Data loader for oh-my-pi usage data (`~/.omp/agent`, override `OMP_AGENT_DIR`).
 pub struct OmpDataLoader {
     sessions_dir: PathBuf,
-    exclude: Option<PathBuf>,
+    shared_seen: Option<SharedSeen>,
 }
 
 #[async_trait]
@@ -93,12 +108,12 @@ impl ProviderDataLoader for OmpDataLoader {
     async fn new() -> Result<Self> {
         Ok(OmpDataLoader {
             sessions_dir: sessions_dir_for("OMP_AGENT_DIR", ".omp", "oh-my-pi")?,
-            exclude: None,
+            shared_seen: None,
         })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
-        load_sessions(&self.sessions_dir, self.exclude.as_deref(), "omp")
+        load_sessions(&self.sessions_dir, None, "omp", self.shared_seen.clone())
     }
 }
 
@@ -110,25 +125,29 @@ impl OmpDataLoader {
 }
 
 /// What the `all` report should load after resolving overlapping Pi and OMP roots.
+/// Load `pi` (if any) to completion before `omp`.
 pub struct ResolvedLoaders {
-    /// `None` when Pi's root is the same directory as OMP's (OMP reads it).
+    /// `None` when OMP reads Pi's root (same directory, or Pi's inside OMP's).
     pub pi: Option<DataLoader>,
     pub omp: OmpDataLoader,
     /// Human-readable note about an overlap that was resolved, for a warning.
     pub note: Option<&'static str>,
 }
 
-/// Make the Pi and OMP loaders read disjoint files.
+/// Make the Pi and OMP loaders count every file once, without losing usage
+/// either loader would count on its own.
 ///
-/// - Same root (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`): only OMP loads
-///   it. OMP parsing is a superset of Pi's (it also counts `model_usage`
-///   records), so no usage is lost, but Pi-written messages are then labelled
-///   and priced as OMP ones (`[omp] github-copilot/gpt-4o` rather than
-///   `[pi] gpt-4o`), which can change their calculated cost.
-/// - One root inside the other: the outer loader skips the inner root's
-///   subdirectories, which its own loader reads. Files directly inside the
-///   inner root sit above that loader's project level, so the outer loader
-///   counts them.
+/// OMP parsing is a superset of Pi's: it reads the same assistant messages
+/// and also OMP's `model_usage` records. So:
+///
+/// - Same root (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`), or Pi's root
+///   inside OMP's: only OMP loads it. Pi-written messages are then labelled,
+///   attributed and priced from OMP's point of view (`[omp] github-copilot/gpt-4o`
+///   rather than `[pi] gpt-4o`), which can change their calculated cost.
+/// - OMP's root inside Pi's: Pi skips OMP's project directories, which the OMP
+///   loader reads; files directly inside OMP's root sit above OMP's project
+///   level, so Pi keeps them. The two loaders share dedupe state, so an entry
+///   copied between the walks is counted once (Pi's copy, as Pi loads first).
 ///
 /// Missing roots never overlap.
 pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLoaders {
@@ -149,13 +168,20 @@ pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLo
             note: Some("pi and omp share one sessions directory; counting it once, under omp"),
         };
     }
+    if pi_root.starts_with(&omp_root) {
+        return ResolvedLoaders {
+            pi: None,
+            omp,
+            note: Some("pi sessions directory is inside omp's; counting it under omp"),
+        };
+    }
     let mut note = None;
     if omp_root.starts_with(&pi_root) {
+        let shared = SharedSeen::default();
         pi.exclude = Some(omp_root);
-        note = Some("omp sessions directory is inside pi's; pi skips it");
-    } else if pi_root.starts_with(&omp_root) {
-        omp.exclude = Some(pi_root);
-        note = Some("pi sessions directory is inside omp's; omp skips it");
+        pi.shared_seen = Some(Arc::clone(&shared));
+        omp.shared_seen = Some(shared);
+        note = Some("omp sessions directory is inside pi's; pi skips omp's projects");
     }
     ResolvedLoaders {
         pi: Some(pi),
@@ -174,12 +200,14 @@ fn excluded_walk_path(sessions_dir: &Path, exclude: Option<&Path>) -> Option<Pat
     Some(sessions_dir.join(rel))
 }
 
-/// Stream every usage entry under `sessions_dir` (skipping the `exclude`
-/// subtree), tagging models `[tool] name`.
+/// Stream every usage entry under `sessions_dir` (skipping the subdirectories
+/// of `exclude`), tagging models `[tool] name`. With `shared_seen`, entries
+/// already counted by the other loader are skipped and new keys are shared.
 fn load_sessions<'a>(
     sessions_dir: &'a Path,
     exclude: Option<&'a Path>,
     tool: &'a str,
+    shared_seen: Option<SharedSeen>,
 ) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + 'a>> {
     Box::pin(async_stream::try_stream! {
         if !sessions_dir.exists() {
@@ -220,15 +248,21 @@ fn load_sessions<'a>(
         // A forked or relocated session copies earlier entries into another file.
         // Files are visited in sorted path order, so the first copy by path wins
         // the session/project attribution; later identical copies are skipped.
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<DedupeKey> = shared_seen
+            .as_ref()
+            .map(|s| lock_seen(s).clone())
+            .unwrap_or_default();
         for path in jsonl_files {
             let (project, session_id) = session_location(sessions_dir, &path);
 
             let entries =
-                parse_session_file(&path, &session_id, project.as_deref(), tool, &mut seen)
-                    .await;
+                parse_session_file(&path, &session_id, project.as_deref(), tool, &seen).await;
             match entries {
-                Ok(parsed) => {
+                Ok((parsed, keys)) => {
+                    if let Some(shared) = &shared_seen {
+                        lock_seen(shared).extend(keys.iter().cloned());
+                    }
+                    seen.extend(keys);
                     for entry in parsed {
                         yield entry;
                     }
@@ -239,6 +273,10 @@ fn load_sessions<'a>(
             }
         }
     })
+}
+
+fn lock_seen(shared: &SharedSeen) -> std::sync::MutexGuard<'_, HashSet<DedupeKey>> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Project and session for a file under `sessions_dir`: the first two path
@@ -270,8 +308,6 @@ fn session_location(sessions_dir: &Path, path: &Path) -> (Option<String>, String
 
 #[derive(Deserialize)]
 struct PiEntry {
-    #[serde(default, rename = "type", deserialize_with = "lenient_string")]
-    entry_type: Option<String>,
     /// Entry id, unique within a session; copies keep it along with the timestamp.
     #[serde(default, deserialize_with = "lenient_id")]
     id: Option<String>,
@@ -281,17 +317,37 @@ struct PiEntry {
     message: Option<PiMessage>,
 }
 
-/// An OMP `model_usage` entry: an auxiliary model call (title generation,
-/// compaction, ...) outside the transcript, with provider, model and usage at
-/// the top level. Parsed only by the OMP loader.
-#[derive(Deserialize)]
-struct ModelUsageRecord {
+/// OMP-only fields, read in a separate lenient pass so Pi's own schema (and
+/// what `ccstat pi` counts) stays exactly as before. A line this pass cannot
+/// read just has no OMP metadata.
+#[derive(Default, Deserialize)]
+struct OmpMeta {
+    #[serde(default, rename = "type", deserialize_with = "lenient_string")]
+    entry_type: Option<String>,
+    /// Top-level fields of a `model_usage` record (an auxiliary model call
+    /// such as title generation or compaction, outside the transcript).
     #[serde(default, deserialize_with = "lenient_string")]
     provider: Option<String>,
     #[serde(default, deserialize_with = "lenient_string")]
     model: Option<String>,
     #[serde(default)]
     usage: Option<PiUsage>,
+    #[serde(default)]
+    message: Option<Box<serde_json::value::RawValue>>,
+}
+
+impl OmpMeta {
+    fn parse(line: &str) -> Self {
+        serde_json::from_str(line).unwrap_or_default()
+    }
+
+    /// `message.provider` when `message` is an object holding a string there.
+    fn message_provider(&self) -> Option<String> {
+        let message = self.message.as_ref()?;
+        let fields: std::collections::HashMap<String, &serde_json::value::RawValue> =
+            serde_json::from_str(message.get()).ok()?;
+        serde_json::from_str(fields.get("provider")?.get()).ok()
+    }
 }
 
 /// A string, or `None` for any other JSON value, so an odd-shaped optional
@@ -323,8 +379,6 @@ where
 struct PiMessage {
     #[serde(default)]
     role: Option<String>,
-    #[serde(default, deserialize_with = "lenient_string")]
-    provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -334,23 +388,22 @@ struct PiMessage {
 /// A model call recorded by one session line.
 struct ModelCall<'a> {
     kind: RecordKind,
-    provider: Option<&'a str>,
+    provider: Option<String>,
     model: Option<&'a str>,
     usage: &'a PiUsage,
 }
 
-/// The model call an entry records: its OMP `model_usage` record when one was
-/// parsed, else its assistant `message`.
-fn model_call<'a>(
-    entry: &'a PiEntry,
-    record: Option<&'a ModelUsageRecord>,
-) -> Option<ModelCall<'a>> {
-    if let Some(record) = record {
+/// The model call a line records: an OMP `model_usage` record (only when `meta`
+/// was read, i.e. for OMP), else an assistant `message`.
+fn model_call<'a>(entry: &'a PiEntry, meta: &'a OmpMeta) -> Option<ModelCall<'a>> {
+    if meta.entry_type.as_deref() == Some("model_usage")
+        && let Some(usage) = meta.usage.as_ref()
+    {
         return Some(ModelCall {
             kind: RecordKind::ModelUsage,
-            provider: record.provider.as_deref(),
-            model: record.model.as_deref(),
-            usage: record.usage.as_ref()?,
+            provider: meta.provider.clone(),
+            model: meta.model.as_deref(),
+            usage,
         });
     }
     let message = entry.message.as_ref()?;
@@ -359,7 +412,7 @@ fn model_call<'a>(
     }
     Some(ModelCall {
         kind: RecordKind::Message,
-        provider: message.provider.as_deref(),
+        provider: meta.message_provider(),
         model: message.model.as_deref(),
         usage: message.usage.as_ref()?,
     })
@@ -424,65 +477,208 @@ enum RecordKind {
     ModelUsage,
 }
 
-/// Deepest nesting hashed for dedupe; deeper content is simply not deduped.
-const MAX_HASH_DEPTH: usize = 128;
+/// JSON parsed once into a form that hashes independently of object key order
+/// and whitespace. Numbers keep serde_json's formatting (so a re-serialized
+/// copy matches), except integer literals that do not fit `i64`/`u64`: serde_json
+/// rounds those to `f64`, so the literal text is kept instead.
+enum Canon {
+    Null,
+    Bool(bool),
+    Num(String),
+    BigInt(String),
+    Str(String),
+    Array(Vec<Canon>),
+    /// In document order; repeated keys are all kept.
+    Object(Vec<(String, Canon)>),
+}
 
-/// Hash raw JSON text independently of object key order and whitespace.
-/// Numbers hash as serde_json formats them, so a re-serialized copy matches,
-/// except integer literals that do not fit `i64`/`u64`: serde_json would round
-/// those to `f64`, so they hash verbatim, in place. `None` when the text holds
-/// a number serde_json cannot represent (e.g. `1e400`) or nests too deep.
-fn hash_raw_json<H: Hasher>(raw: &str, h: &mut H, depth: usize) -> Option<()> {
-    use serde_json::value::RawValue;
-    if depth > MAX_HASH_DEPTH {
+impl Canon {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        match self {
+            Canon::Null => 0u8.hash(h),
+            Canon::Bool(b) => (1u8, b).hash(h),
+            Canon::Num(n) => (2u8, n).hash(h),
+            Canon::Str(s) => (3u8, s).hash(h),
+            Canon::Array(items) => {
+                (4u8, items.len()).hash(h);
+                items.iter().for_each(|item| item.hash(h));
+            }
+            Canon::Object(fields) => {
+                (5u8, fields.len()).hash(h);
+                // Stable sort: repeated keys keep their document order.
+                let mut sorted: Vec<&(String, Canon)> = fields.iter().collect();
+                sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                for (key, value) in sorted {
+                    key.hash(h);
+                    value.hash(h);
+                }
+            }
+            Canon::BigInt(n) => (6u8, n).hash(h),
+        }
+    }
+}
+
+/// Number literals in raw JSON text, in document order (text inside strings is
+/// skipped). serde_json visits numbers in the same order, so the n-th number it
+/// reports is the n-th literal here.
+fn number_literals(raw: &str) -> Vec<&str> {
+    let b = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                out.push(&raw[start..i]);
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// An integer literal outside `i64` and `u64`, which serde_json would round.
+fn is_lossy_integer(literal: &str) -> bool {
+    let digits = literal.strip_prefix('-').unwrap_or(literal);
+    !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+        && literal.parse::<i64>().is_err()
+        && literal.parse::<u64>().is_err()
+}
+
+/// Builds a [`Canon`] in one serde pass, pairing each number with its literal.
+struct CanonSeed<'s, 'r> {
+    literals: &'s mut std::slice::Iter<'r, &'r str>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for CanonSeed<'_, '_> {
+    type Value = Canon;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Canon, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl CanonSeed<'_, '_> {
+    fn number<E: serde::de::Error>(self, formatted: String) -> std::result::Result<Canon, E> {
+        let literal = self
+            .literals
+            .next()
+            .ok_or_else(|| E::custom("number literal out of step"))?;
+        Ok(if is_lossy_integer(literal) {
+            Canon::BigInt((*literal).to_string())
+        } else {
+            Canon::Num(formatted)
+        })
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for CanonSeed<'_, '_> {
+    type Value = Canon;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Canon, E> {
+        Ok(Canon::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Canon, E> {
+        Ok(Canon::Bool(v))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Canon, E> {
+        self.number(v.to_string())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Canon, E> {
+        self.number(v.to_string())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Canon, E> {
+        let formatted =
+            serde_json::Number::from_f64(v).map_or_else(|| v.to_string(), |n| n.to_string());
+        self.number(formatted)
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Canon, E> {
+        Ok(Canon::Str(v.to_string()))
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<Canon, E> {
+        Ok(Canon::Str(v))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Canon, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(CanonSeed {
+            literals: &mut *self.literals,
+        })? {
+            items.push(item);
+        }
+        Ok(Canon::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Canon, A::Error> {
+        let mut fields = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(CanonSeed {
+                literals: &mut *self.literals,
+            })?;
+            fields.push((key, value));
+        }
+        Ok(Canon::Object(fields))
+    }
+}
+
+/// Canonical hash of raw JSON text. `None` when it is not valid JSON, holds a
+/// number serde_json cannot represent (e.g. `1e400`) or nests deeper than
+/// serde_json's recursion limit.
+fn hash_json(raw: &str) -> Option<u64> {
+    use serde::de::DeserializeSeed;
+    let literals = number_literals(raw);
+    let mut iter = literals.iter();
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let canon = CanonSeed {
+        literals: &mut iter,
+    }
+    .deserialize(&mut de)
+    .ok()?;
+    de.end().ok()?;
+    if iter.next().is_some() {
         return None;
     }
-    let raw = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
-    match raw.as_bytes().first()? {
-        b'{' => {
-            // Sorted keys; a repeated key keeps its last value, as serde_json does.
-            let map: std::collections::BTreeMap<String, &RawValue> =
-                serde_json::from_str(raw).ok()?;
-            5u8.hash(h);
-            map.len().hash(h);
-            for (key, value) in &map {
-                key.hash(h);
-                hash_raw_json(value.get(), h, depth + 1)?;
-            }
-        }
-        b'[' => {
-            let items: Vec<&RawValue> = serde_json::from_str(raw).ok()?;
-            4u8.hash(h);
-            items.len().hash(h);
-            for item in &items {
-                hash_raw_json(item.get(), h, depth + 1)?;
-            }
-        }
-        b'"' => {
-            3u8.hash(h);
-            serde_json::from_str::<String>(raw).ok()?.hash(h);
-        }
-        b't' | b'f' => {
-            1u8.hash(h);
-            serde_json::from_str::<bool>(raw).ok()?.hash(h);
-        }
-        b'n' => {
-            serde_json::from_str::<()>(raw).ok()?;
-            0u8.hash(h);
-        }
-        _ => {
-            let n: serde_json::Number = serde_json::from_str(raw).ok()?;
-            let digits = raw.strip_prefix('-').unwrap_or(raw);
-            if digits.bytes().all(|c| c.is_ascii_digit()) && !n.is_i64() && !n.is_u64() {
-                6u8.hash(h);
-                raw.hash(h);
-            } else {
-                2u8.hash(h);
-                n.to_string().hash(h);
-            }
-        }
-    }
-    Some(())
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    canon.hash(&mut h);
+    Some(h.finish())
 }
 
 /// Content hash of an entry: its raw `message` JSON for a transcript message,
@@ -501,22 +697,21 @@ fn content_hash(line: &str, kind: RecordKind) -> Option<u64> {
             .get(),
         RecordKind::ModelUsage => line,
     };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    hash_raw_json(raw, &mut h, 0)?;
-    Some(h.finish())
+    hash_json(raw)
 }
 
 /// Parse one session file. `seen` holds keys of entries already counted, so an
-/// entry copied into several files is counted once. Keys are committed to
-/// `seen` only after the whole file was read, so a file that fails midway
-/// leaves no keys behind to suppress healthy copies elsewhere.
+/// entry copied into several files is counted once. The file's own new keys
+/// are returned for the caller to commit only after the whole file was read,
+/// so a file that fails midway leaves no keys behind to suppress healthy
+/// copies elsewhere.
 async fn parse_session_file(
     path: &PathBuf,
     session_id: &str,
     project: Option<&str>,
     tool: &str,
-    seen: &mut HashSet<DedupeKey>,
-) -> Result<Vec<UsageEntry>> {
+    seen: &HashSet<DedupeKey>,
+) -> Result<(Vec<UsageEntry>, HashSet<DedupeKey>)> {
     let file = tokio::fs::File::open(path).await.map_err(|e| {
         CcstatError::Io(std::io::Error::new(
             e.kind(),
@@ -540,21 +735,19 @@ async fn parse_session_file(
             Err(_) => continue,
         };
 
-        // Only OMP journals `model_usage` records; the Pi loader ignores them.
-        let record = if tool == "omp" && entry.entry_type.as_deref() == Some("model_usage") {
-            match serde_json::from_str::<ModelUsageRecord>(&line) {
-                Ok(r) => Some(r),
-                Err(_) => continue,
-            }
+        // Only OMP writes `model_usage` records and message providers; the Pi
+        // loader reads exactly what it always did.
+        let meta = if tool == "omp" {
+            OmpMeta::parse(&line)
         } else {
-            None
+            OmpMeta::default()
         };
         let Some(ModelCall {
             kind,
             provider,
             model,
             usage,
-        }) = model_call(&entry, record.as_ref())
+        }) = model_call(&entry, &meta)
         else {
             continue;
         };
@@ -593,7 +786,7 @@ async fn parse_session_file(
             continue;
         }
 
-        let model_name = model_name(tool, provider, model);
+        let model_name = model_name(tool, provider.as_deref(), model);
 
         parsed.push(UsageEntry {
             session_id: SessionId::new(session_id.to_string()),
@@ -611,8 +804,7 @@ async fn parse_session_file(
         });
     }
 
-    seen.extend(pending);
-    Ok(parsed)
+    Ok((parsed, pending))
 }
 
 #[cfg(test)]
@@ -671,10 +863,11 @@ mod tests {
             "sess1",
             Some("my-project"),
             "pi",
-            &mut HashSet::new(),
+            &HashSet::new(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].model.as_str(), "[pi] claude-opus-4");
         assert_eq!(entries[0].tokens.input_tokens, 500);
@@ -727,15 +920,11 @@ mod tests {
         )
         .unwrap();
 
-        let entries = parse_session_file(
-            &session_file,
-            "sess2",
-            Some("proj"),
-            "pi",
-            &mut HashSet::new(),
-        )
-        .await
-        .unwrap();
+        let entries =
+            parse_session_file(&session_file, "sess2", Some("proj"), "pi", &HashSet::new())
+                .await
+                .unwrap()
+                .0;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].tokens.input_tokens, 200);
     }
@@ -765,15 +954,11 @@ mod tests {
         )
         .unwrap();
 
-        let entries = parse_session_file(
-            &session_file,
-            "sess3",
-            Some("proj"),
-            "pi",
-            &mut HashSet::new(),
-        )
-        .await
-        .unwrap();
+        let entries =
+            parse_session_file(&session_file, "sess3", Some("proj"), "pi", &HashSet::new())
+                .await
+                .unwrap()
+                .0;
         assert_eq!(entries[0].model.as_str(), "[pi] claude-sonnet-4");
     }
 
@@ -800,13 +985,14 @@ mod tests {
         DataLoader {
             sessions_dir,
             exclude: None,
+            shared_seen: None,
         }
     }
 
     fn omp_loader(sessions_dir: PathBuf) -> OmpDataLoader {
         OmpDataLoader {
             sessions_dir,
-            exclude: None,
+            shared_seen: None,
         }
     }
 
@@ -1029,9 +1215,7 @@ mod tests {
     }
 
     fn raw_hash(raw: &str) -> Option<u64> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        hash_raw_json(raw, &mut h, 0)?;
-        Some(h.finish())
+        hash_json(raw)
     }
 
     #[test]
@@ -1053,6 +1237,19 @@ mod tests {
         // Re-serialized ordinary numbers still match.
         assert_eq!(raw_hash(r#"[2.5e3,10]"#), raw_hash(r#"[2500.0,10]"#));
         assert_eq!(raw_hash(r#"{"a":1e400}"#), None);
+        // Negative zero, however spelled, is one value.
+        assert!(raw_hash(r#"{"x":-0}"#).is_some());
+        assert_eq!(raw_hash(r#"{"x":-0}"#), raw_hash(r#"{"x":-0.0}"#));
+        // Repeated keys keep every value, so a big integer they hide still counts.
+        assert_ne!(
+            raw_hash(&format!(r#"{{"x":{x},"x":0}}"#)),
+            raw_hash(&format!(r#"{{"x":{y},"x":0}}"#))
+        );
+        // Numbers inside strings are not number literals.
+        assert_eq!(
+            number_literals(r#"{"a":"1 \" 2","b":[3,-4.5e1]}"#),
+            ["3", "-4.5e1"]
+        );
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         assert_eq!(raw_hash(&deep), None);
     }
@@ -1070,6 +1267,43 @@ mod tests {
         write_lines(&sessions.join("p1").join("s1.jsonl"), &[line(x, y)]);
         write_lines(&sessions.join("p2").join("s2.jsonl"), &[line(y, x)]);
         assert_eq!(load_all(sessions).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_pi_schema_matches_master() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("p").join("s.jsonl"),
+            &[
+                // Repeated keys in fields Pi never read.
+                r#"{"type":7,"type":null,"id":"a","timestamp":"2026-12-01T10:00:00Z","message":{"role":"assistant","provider":"x","provider":"y","model":"m","usage":{"input":10,"output":1}}}"#.to_string(),
+                // A message written as an array deserializes positionally.
+                r#"{"id":"b","timestamp":"2026-12-01T10:01:00Z","message":["assistant","m",{"input":5,"output":1}]}"#.to_string(),
+            ],
+        );
+        for entries in [
+            load_all(sessions.clone()).await,
+            collect_ok(omp_loader(sessions.clone()).load_entries()).await,
+        ] {
+            assert_eq!(entries.len(), 2, "{:?}", models(&entries));
+            assert!(entries.iter().all(|e| e.model.as_str().ends_with("] m")));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_model_usage_tag_without_usage_falls_back_to_message() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("p").join("s.jsonl"),
+            &[r#"{"type":"model_usage","timestamp":"2026-12-01T10:00:00Z","message":{"role":"assistant","model":"m","usage":{"input":10,"output":1}}}"#.to_string()],
+        );
+        assert_eq!(load_all(sessions.clone()).await.len(), 1);
+        assert_eq!(
+            collect_ok(omp_loader(sessions).load_entries()).await.len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1356,42 +1590,83 @@ mod tests {
         );
     }
 
+    /// `all` for the resolved loaders: Pi to completion, then OMP.
+    async fn load_resolved(resolved: &ResolvedLoaders) -> Vec<UsageEntry> {
+        let mut all = match &resolved.pi {
+            Some(pi) => collect_ok(pi.load_entries()).await,
+            None => Vec::new(),
+        };
+        all.extend(collect_ok(resolved.omp.load_entries()).await);
+        all
+    }
+
+    fn input_sum(entries: &[UsageEntry]) -> u64 {
+        entries.iter().map(|e| e.tokens.input_tokens).sum()
+    }
+
     #[tokio::test]
-    async fn test_nested_roots_are_not_double_counted() {
-        for omp_inside_pi in [true, false] {
-            let dir = TempDir::new().unwrap();
-            let (outer, _) = agent_dirs(dir.path());
-            let inner = outer.join("proj-x").join("nested").join("sessions");
-            write_lines(
-                &outer.join("proj").join("s.jsonl"),
-                &[entry_with_id("o1", "2026-12-01T10:00:00Z", 10)],
-            );
-            write_lines(
-                &inner.join("p2").join("s.jsonl"),
-                &[entry_with_id("i1", "2026-12-01T10:00:00Z", 20)],
-            );
-            // Directly inside the inner root: above the inner loader's project
-            // level, so only the outer loader can count it.
-            write_lines(
-                &inner.join("stray.jsonl"),
-                &[entry_with_id("r1", "2026-12-01T10:00:00Z", 40)],
-            );
-            let (pi, omp) = if omp_inside_pi {
-                (pi_loader(outer.clone()), omp_loader(inner.clone()))
-            } else {
-                (pi_loader(inner.clone()), omp_loader(outer.clone()))
-            };
-            let resolved = resolve_overlap(pi, omp);
-            assert!(resolved.note.is_some());
-            let mut all = collect_ok(resolved.pi.as_ref().unwrap().load_entries()).await;
-            all.extend(collect_ok(resolved.omp.load_entries()).await);
-            let input: u64 = all.iter().map(|e| e.tokens.input_tokens).sum();
-            assert_eq!(
-                input,
-                70,
-                "omp_inside_pi={omp_inside_pi}: {:?}",
-                models(&all)
-            );
+    async fn test_nested_roots_count_what_each_loader_would() {
+        // Inner root at outer depth 1, 2 and 3, in both directions.
+        for depth in 1..=3 {
+            for omp_inside_pi in [true, false] {
+                let dir = TempDir::new().unwrap();
+                let (outer, _) = agent_dirs(dir.path());
+                let mut inner = outer.clone();
+                for i in 1..depth {
+                    inner = inner.join(format!("d{i}"));
+                }
+                let inner = inner.join("sessions");
+                let ctx = format!("depth={depth} omp_inside_pi={omp_inside_pi}");
+                write_lines(
+                    &outer.join("proj").join("s.jsonl"),
+                    &[entry_with_id("o1", "2026-12-01T10:00:00Z", 10)],
+                );
+                // In an inner project, with an OMP auxiliary record.
+                write_lines(
+                    &inner.join("p2").join("s.jsonl"),
+                    &[
+                        entry_with_id("i1", "2026-12-01T10:00:00Z", 20),
+                        r#"{"type":"model_usage","id":"u","timestamp":"2026-12-01T10:00:00Z","model":"gpt-4o","usage":{"input":100,"output":1}}"#.to_string(),
+                    ],
+                );
+                // Directly inside the inner root.
+                write_lines(
+                    &inner.join("stray.jsonl"),
+                    &[entry_with_id("r1", "2026-12-01T10:00:00Z", 40)],
+                );
+                // The same entry copied into the outer root and an inner project.
+                let copy = entry_with_id("c1", "2026-12-01T11:00:00Z", 1000);
+                write_lines(
+                    &outer.join("aa").join("s.jsonl"),
+                    std::slice::from_ref(&copy),
+                );
+                write_lines(&inner.join("zz").join("s.jsonl"), &[copy]);
+
+                let (pi, omp) = if omp_inside_pi {
+                    (pi_loader(outer.clone()), omp_loader(inner.clone()))
+                } else {
+                    (pi_loader(inner.clone()), omp_loader(outer.clone()))
+                };
+                let resolved = resolve_overlap(pi, omp);
+                assert!(resolved.note.is_some(), "{ctx}");
+                let all = load_resolved(&resolved).await;
+                // o1, i1, the model_usage record, r1 and one copy. Every file
+                // lies inside the outer root, so `all` counts what the OMP
+                // loader would count on its own when it reads the outer root,
+                // and Pi's view plus OMP's model_usage when OMP is inside.
+                assert_eq!(
+                    input_sum(&all),
+                    10 + 20 + 100 + 40 + 1000,
+                    "{ctx}: {:?}",
+                    models(&all)
+                );
+                if !omp_inside_pi {
+                    // Pi inside OMP: OMP reads everything, as it would alone.
+                    assert!(resolved.pi.is_none(), "{ctx}");
+                    let omp_alone = collect_ok(omp_loader(outer.clone()).load_entries()).await;
+                    assert_eq!(input_sum(&omp_alone), input_sum(&all), "{ctx}");
+                }
+            }
         }
     }
 
@@ -1401,7 +1676,7 @@ mod tests {
         let (pi, omp) = agent_dirs(dir.path());
         let resolved = resolve_overlap(pi_loader(pi), omp_loader(omp));
         assert!(resolved.pi.is_some() && resolved.note.is_none());
-        assert!(resolved.omp.exclude.is_none());
+        assert!(resolved.omp.shared_seen.is_none());
 
         let missing = dir.path().join("missing");
         let resolved = resolve_overlap(pi_loader(missing.clone()), omp_loader(missing));
