@@ -177,9 +177,24 @@ ccstat quota --alerts-only                # new alerts only (cooldown applies; p
 ccstat quota --alerts-only --no-cooldown --no-webhook   # all current alerts, no side effects
 ccstat quota --watch --interval 300       # keep checking and send webhooks for new alerts
 
+ccstat quota prompt                       # kickoff prompt naming the windows worth spending now
+ccstat quota prompt edit                  # edit its template in $VISUAL / $EDITOR
+ccstat quota prompt show | path | reset   # print the template, print where it lives, restore the default
+ccstat quota prompt set --text "..."      # save a template (or pass a file, or pipe it on stdin)
+
 ccstat serve --bind 127.0.0.1:8787 [--token-env VAR] [--alert-interval 300]
 ccstat mcp [--config path/to/config.toml]
 ```
+
+### The kickoff prompt
+
+The kickoff prompt is the message you paste into an agent when a quota window has spare capacity. Its template is one file, `tokenmaxx-prompt.md`, next to `config.toml`. Pi, Herdr Desktop and the Herdr TUI plugin all read and edit that same file, so a change made in one shows up in the others. In the template, `{{targets}}` becomes one line per window worth spending, for example:
+
+```text
+- claude (default/7d · fable): 96% left, resets in 10h 41m (+89% surplus) — Push flagship / fast mode
+```
+
+Without `{{targets}}` the template is used word for word. An empty template, or `ccstat quota prompt reset`, brings back the default.
 
 Upstream usage reports are unchanged: `ccstat daily`, `weekly`, `monthly`, `session`, `blocks`, `watch`, `statusline`, `ccstat <provider> <report>`, and `ccstat all <report>`. See `ccstat --help` or the [upstream README](https://github.com/hydai/ccstat#readme).
 

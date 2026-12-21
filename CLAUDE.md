@@ -193,7 +193,9 @@ ccstat hermes daily             # Hermes Agent provider (needs --features hermes
 ### oh-my-pi notes
 - OMP routes one model through several providers, so OMP model names keep the provider (`[omp] github-copilot/gpt-4o`). Calculated costs use the provider-specific price when the catalog has one and fall back to the bare model; positive recorded costs still win in `auto` mode.
 - Auxiliary OMP calls journaled as top-level `model_usage` entries (title generation, compaction, ...) are counted alongside assistant messages.
-- In `ccstat all`, if the Pi and OMP sessions directories resolve to the same directory (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`), OMP is skipped with a warning so usage is not counted twice.
+- In `ccstat all`, no session file is read twice when the Pi and OMP directories overlap. If both resolve to the same directory (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`), it is counted once, under OMP, because OMP parsing also counts `model_usage` records and keeps the provider for pricing. If one sessions directory sits inside the other, the outer provider skips the inner one. Either case logs a warning.
+- Table output shortens model names, so the same model from two providers (for example `[omp] anthropic/claude-sonnet-4-5` and `[omp] github-copilot/claude-sonnet-4-5`) can show the same label on separate rows; use `--full-model-names` or `--json` to tell them apart.
+- Only plain `*.jsonl` transcripts are read. Compressed archives such as `*.jsonl.gz` are skipped.
 
 ## Important Notes
 - Current version: 0.6.2

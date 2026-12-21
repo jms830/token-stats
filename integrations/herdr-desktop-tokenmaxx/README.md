@@ -8,6 +8,7 @@ Native JavaScript GPUI mod for **Herdr Desktop (`v0.1.21+`)** displaying live `c
 
 - **Compact Sidebar Card (`view: "sidebar"`)**: Theme-aware status dot, top surplus headline (`PUSH!`), compact provider remaining pills (`codex 5h 88% · agy 5h 85%`), proportional progress bar, and live reset countdowns.
 - **Interactive Overlay Dashboard (`mod.open {"name": "tokenmaxx"}`)**: Full scrollable provider/window table, live refresh (`Refresh Live`), alert test (`Test Alert`), one-click **Copy Kickoff Prompt** to paste into flagship/fast-mode sessions, and **New Tab** shortcut.
+- **Editable kickoff prompt**: **Edit Prompt** in the dashboard (or `Tokenmaxx: Edit Kickoff Prompt` in the command palette) opens the template in a text box with **Save Prompt** and **Reset to Default**. **Copy Kickoff Prompt** fills that template with live quota through `ccstat quota prompt`. The template is shared with Pi and the Herdr TUI plugin (see [the kickoff prompt](../../README.md#the-kickoff-prompt)). Herdr Desktop loads mod changes when it opens a new copy of the mod, so after updating, reopen the dashboard; the sidebar card picks them up when Herdr restarts.
 - **Clickable In-App Toasts + Sound**: Reads OS-specific cache files (`~/Library/Caches/ccstat/quota-snapshot.json` on macOS, `~/.cache/ccstat/quota-snapshot.json` on Linux, `%LOCALAPPDATA%\ccstat\quota-snapshot.json` on Windows) and falls back to `ccstat quota --json` with independent 30-minute cooldown deduplication in `localStorage`. Clicking a toast opens the full quota dialog; `playSound("done" | "blocked")` cues urgency. A sidebar card sends them by default; `"toastOwner": false` in its layout props stops its automatic toasts (an explicit **Test Alert** still toasts). The dock badge follows `dockBadge` on its own, whether or not the card owns toasts.
 - **Opt-in Dock Badge (macOS)**: Set `"dockBadge": true` in layout props to display `"MAX"` when `push_hard` capacity is ready or `"!"` when throttled/exhausted.
 - **Safe offline check (`checking()`)**: Passes `herdr-app check` with zero background spawns or file mutations.
@@ -55,6 +56,8 @@ herdr-app do layout.switch '{"name":"main-tokenmaxx"}'
 
 > Note: On macOS/Linux/Windows, if `ccstat` is installed outside the default GUI `PATH`, pass `"ccstatBin": "/abs/path/to/ccstat"` in `layout-snippet.json` `props`.
 
+> To show quota from a machine Herdr Desktop is connected to (for example, agents running on a Linux box while the window runs on a laptop), add `"machine": "<name from hc machine ls>"` to the block's `props`. ccstat then runs on that machine, which needs `ccstat` installed on its login-shell `PATH` (or set `ccstatBin` to its path there). `machine` must be a machine name (a non-empty string), or `null` (or absent) for this computer; any other value shows a config error instead of quietly reading local data. A card's details dialog always uses that card's target. A dialog opened from the command palette or a toast (Herdr can't pass props to those) uses the `machine` and `ccstatBin` of the most recently refreshed mounted sidebar card, fixed when the dialog opens; with no sidebar card refreshed in the last 90 seconds it runs locally. A remote sidebar card's headline starts with `[<machine>]`, the dialog header names the machine it is reading (`local` or `on <machine>`, also while loading or after an error), and toasts from a remote card start with `[<machine>]` (unprefixed toasts are local). Alert cooldowns are tracked per machine. An overlay block with its own `machine` or `ccstatBin` prop uses those instead.
+
 ### Provider credentials for a GUI-launched app (CLIProxyAPI and others)
 
 Herdr Desktop's `exec` gets `HOME` and the **login shell's `PATH`**. On macOS, a Finder or Dock launch does **not** inherit other variables exported in `~/.zshrc` or `~/.bashrc`. So a key that lives only in a shell export (for example a CLIProxyAPI management key referenced through `management_key_env`) is invisible to the mod, even though `ccstat quota` works in your terminal.
@@ -76,4 +79,5 @@ Claude rows (`claude 5h`, `claude 7d`, `claude/fable 7d`, ...) are your Claude C
 ```bash
 herdr-app do tokenmaxx.refresh
 herdr-app do tokenmaxx.alert
+herdr-app do tokenmaxx.prompt   # open the kickoff prompt editor (handled by the sidebar card)
 ```

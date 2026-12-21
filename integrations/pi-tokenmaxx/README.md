@@ -10,6 +10,9 @@ All quota collection, pacing math, caching, and alert state stay inside the `ccs
    - `/quota` — show full multi-provider buckets, progress bars, reset countdowns, and tier/fast-mode kickoff recommendations.
    - `/quota zai --fresh` — filter to a single provider (`codex`, `antigravity`, `zai`, `cliproxy`, `claude`, `all`) and bypass cache.
    - `/quota --alerts` — show newly triggered/active tokenmaxx alerts only.
+   - `/quota prompt` — put the kickoff prompt, filled with live quota, in Pi's input box.
+   - `/quota prompt edit` — edit the kickoff prompt template in Pi's editor. It's the same file Herdr Desktop and the Herdr TUI plugin use (see [the kickoff prompt](../../README.md#the-kickoff-prompt)).
+   - `/quota prompt reset` / `/quota prompt path` — restore the default template, or show where it's saved.
 2. **`get_quota_status` Agent Tool**
    - Lets Pi agents and orchestrator routers inspect remaining capacity, reset windows, and `recommended_action` (`push_flagship_fast`, `upgrade_tier`, `maintain`, `downgrade_tier`, `switch_provider`) cleanly before deciding whether to run a higher-tier model or fast mode.
 3. **Throttled Status Bar Readout (`tokenmaxx-quota`)**

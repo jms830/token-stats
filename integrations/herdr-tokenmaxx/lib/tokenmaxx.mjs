@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -182,6 +182,8 @@ export function stateShortTag(state) {
       return "THROTTLE";
     case "exhausted":
       return "EMPTY";
+    case "blocked":
+      return "BLOCKED";
     case "stale":
       return "STALE";
     default:
@@ -1384,4 +1386,125 @@ export async function runSyncSidebarFlow({
     targets,
     error: errors.length > 0 ? errors.join("; ") : null,
   };
+}
+
+/** Clipboard writers to try for this OS, in order. */
+export function clipboardCommands(platform = process.platform) {
+  if (platform === "darwin") return [["pbcopy", []]];
+  if (platform === "win32") return [["clip", []]];
+  return [
+    ["wl-copy", []],
+    ["xclip", ["-selection", "clipboard"]],
+    ["xsel", ["--clipboard", "--input"]],
+  ];
+}
+
+function writeToCommandStdin(bin, args, text, { env = process.env, timeoutMs = 5000 } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    let child;
+    try {
+      child = spawn(bin, args, { env, stdio: ["pipe", "ignore", "ignore"] });
+    } catch {
+      done(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      child.kill();
+      done(false);
+    }, timeoutMs);
+    child.on("error", () => {
+      clearTimeout(timer);
+      done(false);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      done(code === 0);
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(text);
+  });
+}
+
+/** Copy text with the first clipboard tool that works. Resolves the tool name or null. */
+export async function copyTextToClipboard(
+  text,
+  { platform = process.platform, env = process.env, write = writeToCommandStdin } = {},
+) {
+  for (const [bin, args] of clipboardCommands(platform)) {
+    if (await write(bin, args, text, { env })) return bin;
+  }
+  return null;
+}
+
+/** Render the kickoff prompt (`ccstat quota prompt`), copy it, and confirm with a Herdr toast. */
+export async function runCopyPromptFlow({
+  execCommand = runBoundedCommand,
+  copy = copyTextToClipboard,
+  ccstatBin = resolveCcstatBin(),
+  herdrBin = resolveHerdrBin(),
+  position = "top-right",
+  dryRun = false,
+  timeoutMs = 10000,
+  env = process.env,
+} = {}) {
+  const res = await execCommand(ccstatBin, ["quota", "prompt"], { timeoutMs, env });
+  const prompt = (res.stdout || "").trim();
+  if (!res.ok || !prompt) {
+    return {
+      ok: false,
+      prompt: null,
+      copiedWith: null,
+      error:
+        (res.stderr || "").trim() ||
+        "ccstat quota prompt failed; update ccstat to a build with `quota prompt`.",
+    };
+  }
+  if (dryRun) {
+    return { ok: true, prompt, copiedWith: null, error: null };
+  }
+  const copiedWith = await copy(prompt, { env });
+  const validPos = validatePosition(position);
+  const firstTarget = prompt.split("\n").find((line) => line.startsWith("- ")) ?? "";
+  const title = copiedWith ? "Tokenmaxx: kickoff prompt copied" : "Tokenmaxx: no clipboard tool found";
+  const body = truncateText(
+    sanitizeSingleLine(
+      copiedWith
+        ? firstTarget.replace(/^- /, "") || "Paste it into an agent to start."
+        : "Install pbcopy, wl-copy, xclip or xsel, or run `ccstat quota prompt`.",
+    ),
+    MAX_HERDR_BODY_LEN,
+  );
+  await execCommand(
+    herdrBin,
+    ["notification", "show", title, "--body", body, "--position", validPos, "--sound", "none"],
+    { timeoutMs: 5000, env },
+  );
+  return {
+    ok: Boolean(copiedWith),
+    prompt,
+    copiedWith,
+    error: copiedWith ? null : "no clipboard tool found",
+  };
+}
+
+/** Open the shared kickoff prompt template in $VISUAL/$EDITOR (interactive; for a popup pane). */
+export function runEditPromptFlow({
+  ccstatBin = resolveCcstatBin(),
+  env = process.env,
+  spawnImpl = spawnSync,
+} = {}) {
+  const res = spawnImpl(ccstatBin, ["quota", "prompt", "edit"], { stdio: "inherit", env });
+  if (res.error) {
+    return { ok: false, error: `could not run ${ccstatBin}: ${res.error.message}` };
+  }
+  return res.status === 0
+    ? { ok: true, error: null }
+    : { ok: false, error: `ccstat quota prompt edit exited with ${res.status}` };
 }
