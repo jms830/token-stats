@@ -237,6 +237,69 @@ fn hash_canonical<H: Hasher>(value: &serde_json::Value, h: &mut H) {
     }
 }
 
+/// Integer literals in raw JSON text that do not fit `i64`/`u64`. serde_json
+/// stores those as a lossy `f64`, so they are hashed verbatim (sorted, so key
+/// order still does not matter) alongside the canonical value; content that
+/// differs only in such digits stays distinct. Text inside strings is skipped.
+fn lossy_integer_tokens(raw: &str) -> Vec<&str> {
+    let b = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let token = &raw[start..i];
+                let digits = token.strip_prefix('-').unwrap_or(token);
+                if !digits.is_empty()
+                    && digits.bytes().all(|c| c.is_ascii_digit())
+                    && token.parse::<i64>().is_err()
+                    && token.parse::<u64>().is_err()
+                {
+                    out.push(token);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Content hash of an entry's raw `message` JSON, or `None` when the line has
+/// no message or it cannot be represented (the entry is then not deduped).
+fn message_hash(line: &str) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct RawMessage<'a> {
+        #[serde(borrow, default)]
+        message: Option<&'a serde_json::value::RawValue>,
+    }
+    let raw = serde_json::from_str::<RawMessage<'_>>(line).ok()?.message?;
+    let value: serde_json::Value = serde_json::from_str(raw.get()).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_canonical(&value, &mut h);
+    lossy_integer_tokens(raw.get()).hash(&mut h);
+    Some(h.finish())
+}
+
 /// Parse one session file. `seen` holds keys of entries already counted, so an
 /// entry copied into several files is counted once. Keys are committed to
 /// `seen` only after the whole file was read, so a file that fails midway
@@ -256,22 +319,16 @@ async fn parse_session_file(
     let reader = BufReader::new(file);
     let mut lines = reader.lines();
 
-    let mut parsed: Vec<(Option<DedupeKey>, UsageEntry)> = Vec::new();
+    let mut parsed: Vec<UsageEntry> = Vec::new();
+    // Keys of entries kept from this file; merged into `seen` after a clean read.
+    let mut pending: HashSet<DedupeKey> = HashSet::new();
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
 
-        let Ok(raw) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let message_hash = raw.get("message").map(|m| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            hash_canonical(m, &mut h);
-            h.finish()
-        });
-        let entry: PiEntry = match serde_json::from_value(raw) {
+        let entry: PiEntry = match serde_json::from_str(&line) {
             Ok(e) => e,
             Err(_) => continue,
         };
@@ -305,7 +362,7 @@ async fn parse_session_file(
 
         let total_cost = usage.cost.as_ref().and_then(|c| c.total);
 
-        let key = match (&entry.id, &entry.timestamp, message_hash) {
+        let key = match (&entry.id, &entry.timestamp, message_hash(&line)) {
             (Some(id), Some(ts), Some(message_hash)) => Some(DedupeKey {
                 id: id.clone(),
                 timestamp: ts.clone(),
@@ -313,9 +370,11 @@ async fn parse_session_file(
             }),
             _ => None,
         };
-        // Already counted from an earlier file: skip it now rather than
-        // buffering it until the end of this file.
-        if key.as_ref().is_some_and(|k| seen.contains(k)) {
+        // Already counted from an earlier file or earlier in this one: skip it
+        // now rather than buffering it until the end of this file.
+        if let Some(k) = key
+            && (seen.contains(&k) || !pending.insert(k))
+        {
             continue;
         }
 
@@ -326,30 +385,24 @@ async fn parse_session_file(
             .map(|m| format!("[pi] {}", m))
             .unwrap_or_else(|| "[pi] unknown".to_string());
 
-        parsed.push((
-            key,
-            UsageEntry {
-                session_id: SessionId::new(session_id.to_string()),
-                timestamp,
-                model: ModelName::new(model_name),
-                tokens: TokenCounts::new(
-                    usage.input,
-                    usage.output,
-                    usage.cache_write,
-                    usage.cache_read,
-                ),
-                total_cost,
-                project: project.map(|s| s.to_string()),
-                instance_id: None,
-            },
-        ));
+        parsed.push(UsageEntry {
+            session_id: SessionId::new(session_id.to_string()),
+            timestamp,
+            model: ModelName::new(model_name),
+            tokens: TokenCounts::new(
+                usage.input,
+                usage.output,
+                usage.cache_write,
+                usage.cache_read,
+            ),
+            total_cost,
+            project: project.map(|s| s.to_string()),
+            instance_id: None,
+        });
     }
 
-    Ok(parsed
-        .into_iter()
-        .filter(|(key, _)| key.as_ref().is_none_or(|k| seen.insert(k.clone())))
-        .map(|(_, entry)| entry)
-        .collect())
+    seen.extend(pending);
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -706,6 +759,58 @@ mod tests {
         let entries = load_all(sessions).await;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].project.as_deref(), Some("aa"));
+    }
+
+    #[tokio::test]
+    async fn test_content_differing_beyond_f64_precision_both_count() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let line = |n: &str| {
+            format!(
+                r#"{{"id":"a1","timestamp":"2025-01-01T10:00:00Z","message":{{"role":"assistant","model":"m","seq":{n},"usage":{{"input":10,"output":1}}}}}}"#
+            )
+        };
+        write_lines(
+            &sessions.join("p1").join("s1.jsonl"),
+            &[line("18446744073709551616")],
+        );
+        write_lines(
+            &sessions.join("p2").join("s2.jsonl"),
+            &[line("18446744073709551617")],
+        );
+        assert_eq!(load_all(sessions).await.len(), 2);
+
+        // Big integers inside strings are not number tokens.
+        assert!(lossy_integer_tokens(r#"{"a":"18446744073709551616\" 1"}"#).is_empty());
+        assert_eq!(
+            lossy_integer_tokens(
+                r#"{"b":-99999999999999999999,"a":[18446744073709551616,1,2.5e3]}"#
+            ),
+            ["-99999999999999999999", "18446744073709551616"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unrepresentable_unrelated_field_keeps_entry() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("p1").join("s1.jsonl"),
+            &[r#"{"id":"a1","timestamp":"2025-01-01T10:00:00Z","metadata":1e400,"message":{"role":"assistant","model":"m","usage":{"input":10,"output":1}}}"#.to_string()],
+        );
+        assert_eq!(load_all(sessions).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_within_one_file_counts_once() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let entry = entry_with_id("a1", "2025-01-01T10:00:00Z", 100);
+        write_lines(
+            &sessions.join("p1").join("s1.jsonl"),
+            &[entry.clone(), entry.clone(), entry],
+        );
+        assert_eq!(load_all(sessions).await.len(), 1);
     }
 
     #[tokio::test]
