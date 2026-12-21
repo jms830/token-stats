@@ -343,7 +343,7 @@ fn parse_quota_provider_filter(
         .map(Some)
         .map_err(|_| {
             RpcError::invalid_params(format!(
-                "Unknown quota provider `{s}` (expected all, codex, antigravity, zai, cliproxy, or claude)"
+                "Unknown quota provider `{s}` (expected all, codex, antigravity, zai, cliproxy, claude, or omp)"
             ))
         })
 }
@@ -422,7 +422,7 @@ fn handle_tools_list() -> Value {
         "tools": [
             {
                 "name": "ccstat_quota",
-                "description": "Report subscription quota across Codex, Antigravity, Z.ai, CLIProxyAPI, and Claude. Read weekly_limits for each account and model pool's weekly usage, remaining quota, and reset time. See buckets for session windows, other limits, credits, and pacing.",
+                "description": "Report subscription quota across Codex, Antigravity, Z.ai, CLIProxyAPI, Claude, and oh-my-pi (omp, opt-in). Read weekly_limits for each account and model pool's weekly usage, remaining quota, and reset time. See buckets for session windows, other limits, credits, and pacing.",
                 "_meta": mcp_ui_tool_meta(),
                 "inputSchema": {
                     "type": "object",
@@ -430,7 +430,7 @@ fn handle_tools_list() -> Value {
                     "properties": {
                         "provider": {
                             "type": "string",
-                            "enum": ["all", "codex", "antigravity", "zai", "cliproxy", "claude"],
+                            "enum": ["all", "codex", "antigravity", "zai", "cliproxy", "claude", "omp"],
                             "description": "Optional provider filter (defaults to 'all')."
                         },
                         "no_cache": {
@@ -450,7 +450,7 @@ fn handle_tools_list() -> Value {
                     "properties": {
                         "provider": {
                             "type": "string",
-                            "enum": ["all", "codex", "antigravity", "zai", "cliproxy", "claude"],
+                            "enum": ["all", "codex", "antigravity", "zai", "cliproxy", "claude", "omp"],
                             "description": "Optional provider filter (defaults to 'all')."
                         },
                         "no_cache": {

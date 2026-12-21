@@ -458,6 +458,7 @@ dependencies = [
  "chrono",
  "dirs",
  "futures",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

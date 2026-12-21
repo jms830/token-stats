@@ -31,6 +31,7 @@ For each provider and window, `ccstat quota` reads how much quota is left and wh
 | **Z.ai Coding Plan** | Z.ai monitor API | Requires `ZAI_API_KEY`; secrets are redacted in all output |
 | **CLIProxyAPI** | Management API (v0 and v8) | One or more hubs; can optionally read hubs from T3 Code settings (read-only) |
 | **Claude** | Your Claude Code login's real usage (OAuth usage API: session, week, model-scoped weeks) | Token found automatically: `CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`, or the macOS Keychain item `Claude Code-credentials`. ccstat never refreshes the token. If it has expired, the last good reading is shown until its window resets; run `claude` once to refresh. Without a login, it falls back to an offline estimate (`claude/est`) of the 5-hour block, which never raises alerts. |
+| **oh-my-pi** (opt-in) | `omp usage --json --redact` | Off by default: ccstat never runs `omp` until you set `[quota.omp] enabled = true`. Once enabled, it is silently skipped when the `omp` CLI is not installed. One set of rows per oh-my-pi login (see [oh-my-pi account labels](#oh-my-pi-account-labels)), which can repeat accounts Codex/Claude already show |
 
 A failing provider does not hide the others: its error is reported on its own row. Snapshots are cached (60 s by default) so status bars stay fast.
 
@@ -170,7 +171,7 @@ Then add an `http` usage-limit source pointing at `http://127.0.0.1:8787/v1/quot
 ```bash
 ccstat quota                              # table of every window: % left, reset countdown, pacing state
 ccstat quota --no-cache                   # skip the cache and fetch live data
-ccstat quota --provider zai               # one provider: codex | antigravity | zai | cliproxy | claude
+ccstat quota --provider zai               # one provider: codex | antigravity | zai | cliproxy | claude | omp
 ccstat quota --statusline                 # one line (≤ 78 chars) for status bars
 ccstat quota --json                       # full snapshot as JSON (schema_version 1)
 ccstat quota --alerts-only                # new alerts only (cooldown applies; posts the webhook if one is configured)
@@ -221,6 +222,11 @@ auto_oauth = true              # use the real usage API whenever a Claude Code l
 # use_oauth_api = true         # require the API (report an error if no token is found)
 fallback_local_blocks = true   # without a login, estimate the 5-hour block from local logs
 
+[quota.omp]
+# enabled = true               # opt-in (default false); skipped silently when omp is not installed
+# binary_path = "/path/to/omp" # or set CCSTAT_OMP_BIN; relative paths resolve against the cwd, not PATH
+# timeout_secs = 20
+
 [quota.alerts]
 cooldown_secs = 1800
 # webhook_url = "http://127.0.0.1:3773/api/hooks/<taskId>/<token>"
@@ -249,6 +255,7 @@ claude = "claudeAgent"
 |---|---|
 | `ZAI_API_KEY` | Z.ai Coding Plan quota |
 | `CCSTAT_SERVE_TOKEN` | Bearer token that protects the `/v1/*` routes of `ccstat serve` |
+| `CCSTAT_OMP_BIN` | Exact path to the `omp` binary for the opt-in oh-my-pi provider (relative paths resolve against the cwd) |
 | `CCSTAT_BIN` | Path to `ccstat` for the Pi, Herdr, and T3 plugins. Without it they look on `PATH`; the Pi plugin also checks `~/.cargo/bin` and `~/.local/bin` |
 | `T3_TOKENMAXX_WEBHOOK_URL` / `T3_TOKENMAXX_WEBHOOK_SECRET` | Target and signing secret for the T3 alert helper |
 | `CLAUDE_DATA_PATH`, `CODEX_HOME`, `OPENCODE_DATA_DIR`, `AMP_DATA_DIR`, `PI_AGENT_DIR`, `OMP_AGENT_DIR`, `HERMES_HOME` | Override where provider data is read from (same as upstream, plus `OMP_AGENT_DIR` for oh-my-pi; OMP's `PI_CODING_AGENT_DIR` is not read, so set `OMP_AGENT_DIR` if you relocated OMP; `HERMES_HOME` only matters with the `hermes` feature) |
@@ -284,6 +291,28 @@ claude = "claudeAgent"
 `import_t3_settings = true` picks up hubs from T3 Code only when their key is stored in plaintext. T3 keeps keys in its own secret store, so those hubs are skipped; add them here instead.
 
 Keep `config.toml` out of any git checkout.
+
+### oh-my-pi account labels
+
+The oh-my-pi provider is opt-in (`[quota.omp] enabled = true`). Each oh-my-pi login becomes rows with `account = "<upstream>-<suffix>"`, for example `anthropic-98` or `github-copilot-48`. Upstream names can contain dashes, but the suffix never does, so split at the **last** dash to recover the upstream. The suffix comes from oh-my-pi's `credentialId`:
+
+| `credentialId` | Suffix |
+|---|---|
+| Number written as digits only, up to 18446744073709551615 (`u64::MAX`) | The number in decimal (`98`) |
+| String of at most 64 ASCII letters, digits, and `_`, not shaped like another row's suffix | The string unchanged (`work_1`) |
+| Any other string (empty, longer than 64 characters, containing `-`, spaces, non-ASCII, ..., or shaped like another row's suffix: a number, `o` + digits, or `h`/`n` + 16 hex digits) | `h` + the 16 lowercase hex digits of the 64-bit FNV-1a hash of the string, so `a-b` and `ab` stay distinct |
+| Any other number (negative, fractional, exponent form such as `1e2`, or past `u64::MAX`) | `n` + the same 16-digit hash of the number exactly as written in the JSON, so the number `-5` never matches the string `"-5"` and `18446744073709551616` never matches `18446744073709551617` |
+| Missing, `null`, `true`/`false`, an object or an array | `o` + the position of the login among that upstream's logins with limits (`o1`, `o2`, ...), so it never collides with a numeric id. Positions shift if an earlier login of the same upstream gains or loses limits |
+
+The rows never overlap: a string id that looks like a number, an ordinal, or a hash is itself hashed.
+
+When PATH and home-directory discovery look for `omp`, they accept only regular files the current user can execute (Unix, checked with effective ids where supported). Errors from `omp` report its exit status and byte counts, never its stderr, payload text, or the configured binary path. One run yields at most 512 quota rows. Text copied from its output is capped at 128 characters; identifying fields (upstream, limit id, tier) that run longer become a prefix plus `_h` and a 16-digit hash of the full value, so they stay distinct; a 128-character value that already ends in that shape is hashed too, so it cannot pose as another value's shortened form. A window whose reported duration is implausible (over 366 days) gets no length and a ` (?)` label, so it never counts as weekly.
+
+Row ids, which key alert cooldowns, come from oh-my-pi's limit ids. A limit without one is named after its window or limit label, else its duration. Two unlabelled windows with one duration are told apart by an ordinal (`~2`), which can move between them when one of them disappears. A tier cap is grouped under its tier (so it does not block the whole account) when its id, or without an id one of its labels, ends in `:<tier>`.
+
+On Unix, `omp` runs in its own process group, and a timeout or oversized output kills that whole group. A process that moves itself into another group or session (for example with `setsid`) escapes the cleanup. The group is also killed when a fetch is cancelled, for example when `ccstat serve` shuts down during a background refresh. This cleanup requires ccstat to be the only process that reaps its children for the whole run; embedding ccstat in a host that reaps child processes itself (for example by ignoring `SIGCHLD`) is unsupported. On Windows only the direct child is killed, so a `.cmd` wrapper can leave processes running.
+
+Turning `[quota.omp] enabled` off hides OMP rows from the next `ccstat quota` run, including rows served from the snapshot cache. The snapshot file on disk keeps the old OMP rows until the next unfiltered fresh fetch overwrites it (after the cache TTL), so tools that read that file directly may show them until then. Run `ccstat quota --no-cache` to rewrite it immediately. That works only while `cache_ttl_secs` is above 0; with caching disabled, nothing rewrites the file, so delete the old snapshot by hand.
 
 ---
 

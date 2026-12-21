@@ -202,6 +202,7 @@ pub enum QuotaProviderFilter {
     Zai,
     Cliproxy,
     Claude,
+    Omp,
 }
 
 impl QuotaProviderFilter {
@@ -214,6 +215,7 @@ impl QuotaProviderFilter {
             Self::Zai => Some(ccstat_quota::QuotaProviderKind::Zai),
             Self::Cliproxy => Some(ccstat_quota::QuotaProviderKind::Cliproxy),
             Self::Claude => Some(ccstat_quota::QuotaProviderKind::Claude),
+            Self::Omp => Some(ccstat_quota::QuotaProviderKind::Omp),
         }
     }
 }
