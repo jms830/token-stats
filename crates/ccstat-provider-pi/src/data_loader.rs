@@ -6,6 +6,9 @@
 //! `{project}/{session_id}/.../*.jsonl`. Nested usage is attributed to the
 //! top-level session.
 //!
+//! Only regular files are read: symlinks (to files or directories), FIFOs and
+//! devices below the sessions root are skipped, so discovery stays inside it.
+//!
 //! oh-my-pi (a Pi fork) writes the same format under `~/.omp/agent/sessions`;
 //! [`OmpDataLoader`] reuses the same parsing with an `[omp]` model prefix.
 
@@ -91,12 +94,18 @@ fn load_sessions<'a>(
             }
 
             let mut jsonl_files = Vec::new();
+            // `follow_links(false)`: `file_type()` describes the entry itself, so a
+            // symlink is never a regular file and symlinked directories are not entered.
             for entry in walkdir::WalkDir::new(sessions_dir)
                 .min_depth(2)
+                .follow_links(false)
                 .sort_by_file_name()
                 .into_iter()
                 .filter_map(|e| e.ok())
             {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
                 let path = entry.path().to_path_buf();
                 if path.extension().is_some_and(|ext| ext == "jsonl") {
                     jsonl_files.push(path);
@@ -106,6 +115,8 @@ fn load_sessions<'a>(
             debug!("Found {} {} session files", jsonl_files.len(), tool);
 
             // A forked or relocated session copies earlier entries into another file.
+            // Files are visited in sorted path order, so the first copy by path wins
+            // the session/project attribution; later identical copies are skipped.
             let mut seen = HashSet::new();
             for path in jsonl_files {
                 let (project, session_id) = session_location(sessions_dir, &path);
@@ -134,11 +145,12 @@ fn session_location(sessions_dir: &Path, path: &Path) -> (Option<String>, String
         .strip_prefix(sessions_dir)
         .unwrap_or(path)
         .components()
-        .filter_map(|c| c.as_os_str().to_str());
-    let project = parts.next().map(str::to_string);
+        // Lossy, not filtered: a non-UTF-8 component must keep its position.
+        .map(|c| c.as_os_str().to_string_lossy().into_owned());
+    let project = parts.next();
     let session_id = parts
         .next()
-        .map(|s| s.strip_suffix(".jsonl").unwrap_or(s).to_string())
+        .map(|s| s.strip_suffix(".jsonl").map(str::to_string).unwrap_or(s))
         .unwrap_or_else(|| "unknown".to_string());
     (project, session_id)
 }
@@ -150,12 +162,25 @@ fn session_location(sessions_dir: &Path, path: &Path) -> (Option<String>, String
 #[derive(Deserialize)]
 struct PiEntry {
     /// Entry id, unique within a session; copies keep it along with the timestamp.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_id")]
     id: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
     #[serde(default)]
     message: Option<PiMessage>,
+}
+
+/// Accept a string or numeric id; anything else is treated as no id rather
+/// than failing the whole entry.
+fn lenient_id<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -193,14 +218,28 @@ struct PiCost {
 // Parsing
 // ---------------------------------------------------------------------------
 
-/// Parse one session file. `seen` holds `(entry id, timestamp)` pairs already
-/// counted, so an entry copied into several files is counted once.
+/// Identity of a copied entry: a fork or relocation copies the whole line, so
+/// id and timestamp plus the model and usage payload must all match. Distinct
+/// entries that merely share an id and timestamp are both counted.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DedupeKey {
+    id: String,
+    timestamp: String,
+    model: Option<String>,
+    tokens: [u64; 4],
+    cost_bits: Option<u64>,
+}
+
+/// Parse one session file. `seen` holds keys of entries already counted, so an
+/// entry copied into several files is counted once. Keys are committed to
+/// `seen` only after the whole file was read, so a file that fails midway
+/// leaves no keys behind to suppress healthy copies elsewhere.
 async fn parse_session_file(
     path: &PathBuf,
     session_id: &str,
     project: Option<&str>,
     tool: &str,
-    seen: &mut HashSet<(String, String)>,
+    seen: &mut HashSet<DedupeKey>,
 ) -> Result<Vec<UsageEntry>> {
     let file = tokio::fs::File::open(path).await.map_err(|e| {
         CcstatError::Io(std::io::Error::new(
@@ -211,7 +250,7 @@ async fn parse_session_file(
     let reader = BufReader::new(file);
     let mut lines = reader.lines();
 
-    let mut entries = Vec::new();
+    let mut parsed: Vec<(Option<DedupeKey>, UsageEntry)> = Vec::new();
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -250,11 +289,23 @@ async fn parse_session_file(
             continue;
         };
 
-        if let (Some(id), Some(ts)) = (&entry.id, &entry.timestamp)
-            && !seen.insert((id.clone(), ts.clone()))
-        {
-            continue;
-        }
+        let total_cost = usage.cost.as_ref().and_then(|c| c.total);
+
+        let key = match (&entry.id, &entry.timestamp) {
+            (Some(id), Some(ts)) => Some(DedupeKey {
+                id: id.clone(),
+                timestamp: ts.clone(),
+                model: message.model.clone(),
+                tokens: [
+                    usage.input,
+                    usage.output,
+                    usage.cache_read,
+                    usage.cache_write,
+                ],
+                cost_bits: total_cost.map(f64::to_bits),
+            }),
+            _ => None,
+        };
 
         // Add [tool] prefix to model name
         let model_name = message
@@ -263,25 +314,30 @@ async fn parse_session_file(
             .map(|m| format!("[{tool}] {m}"))
             .unwrap_or_else(|| format!("[{tool}] unknown"));
 
-        let total_cost = usage.cost.as_ref().and_then(|c| c.total);
-
-        entries.push(UsageEntry {
-            session_id: SessionId::new(session_id.to_string()),
-            timestamp,
-            model: ModelName::new(model_name),
-            tokens: TokenCounts::new(
-                usage.input,
-                usage.output,
-                usage.cache_write,
-                usage.cache_read,
-            ),
-            total_cost,
-            project: project.map(|s| s.to_string()),
-            instance_id: None,
-        });
+        parsed.push((
+            key,
+            UsageEntry {
+                session_id: SessionId::new(session_id.to_string()),
+                timestamp,
+                model: ModelName::new(model_name),
+                tokens: TokenCounts::new(
+                    usage.input,
+                    usage.output,
+                    usage.cache_write,
+                    usage.cache_read,
+                ),
+                total_cost,
+                project: project.map(|s| s.to_string()),
+                instance_id: None,
+            },
+        ));
     }
 
-    Ok(entries)
+    Ok(parsed
+        .into_iter()
+        .filter(|(key, _)| key.as_ref().is_none_or(|k| seen.insert(k.clone())))
+        .map(|(_, entry)| entry)
+        .collect())
 }
 
 #[cfg(test)]
@@ -565,5 +621,131 @@ mod tests {
         let input: u64 = entries.iter().map(|e| e.tokens.input_tokens).sum();
         assert_eq!(entries.len(), 2);
         assert_eq!(input, 107);
+    }
+
+    #[tokio::test]
+    async fn test_failed_file_does_not_suppress_healthy_copy() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let entry = entry_with_id("a1", "2025-01-01T10:00:00Z", 100);
+        // Sorted first: the entry, then bytes that are not UTF-8, which fail the read.
+        let broken = sessions.join("proj").join("a.jsonl");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        let mut bytes = format!("{entry}\n").into_bytes();
+        bytes.extend_from_slice(b"\xff\xfe\n");
+        std::fs::write(&broken, bytes).unwrap();
+        write_lines(&sessions.join("proj").join("b.jsonl"), &[entry]);
+
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id.as_str(), "b");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_only_regular_files_inside_root_are_read() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("proj").join("s1.jsonl"),
+            &[entry_with_id("a1", "2025-01-01T10:00:00Z", 1)],
+        );
+        // Usage outside the sessions root, reachable only through symlinks.
+        let outside = dir.path().join("outside");
+        write_lines(
+            &outside.join("x.jsonl"),
+            &[entry_with_id("o1", "2025-01-01T11:00:00Z", 1000)],
+        );
+        std::os::unix::fs::symlink(
+            outside.join("x.jsonl"),
+            sessions.join("proj").join("l.jsonl"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, sessions.join("proj").join("s1")).unwrap();
+        // A FIFO would block forever on open.
+        let fifo = sessions.join("proj").join("f.jsonl");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let entries = tokio::time::timeout(std::time::Duration::from_secs(5), load_all(sessions))
+            .await
+            .expect("loader must not block on a FIFO");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tokens.input_tokens, 1);
+    }
+
+    #[tokio::test]
+    async fn test_distinct_entries_sharing_id_and_timestamp_both_count() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("proj").join("s1.jsonl"),
+            &[entry_with_id("a1", "2025-01-01T10:00:00Z", 100)],
+        );
+        write_lines(
+            &sessions.join("other").join("s9.jsonl"),
+            &[entry_with_id("a1", "2025-01-01T10:00:00Z", 5)],
+        );
+
+        let entries = load_all(sessions).await;
+        let input: u64 = entries.iter().map(|e| e.tokens.input_tokens).sum();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(input, 105);
+    }
+
+    #[tokio::test]
+    async fn test_copied_entry_attributed_to_first_path() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let entry = entry_with_id("a1", "2025-01-01T10:00:00Z", 100);
+        write_lines(
+            &sessions.join("zz-relocated").join("s1.jsonl"),
+            std::slice::from_ref(&entry),
+        );
+        write_lines(&sessions.join("aa-original").join("s1.jsonl"), &[entry]);
+
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].project.as_deref(), Some("aa-original"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_location_keeps_positions_for_non_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new("/sessions");
+        let path = root
+            .join(std::ffi::OsStr::from_bytes(b"pro\xffj"))
+            .join("s1.jsonl");
+        let (project, session) = session_location(root, &path);
+        assert_eq!(project.as_deref(), Some("pro\u{fffd}j"));
+        assert_eq!(session, "s1");
+    }
+
+    #[tokio::test]
+    async fn test_numeric_or_odd_id_does_not_drop_entry() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let usage = r#""message":{"role":"assistant","model":"m","usage":{"input":10,"output":1}}"#;
+        write_lines(
+            &sessions.join("proj").join("s1.jsonl"),
+            &[
+                format!(r#"{{"id":42,"timestamp":"2025-01-01T10:00:00Z",{usage}}}"#),
+                format!(r#"{{"id":{{"x":1}},"timestamp":"2025-01-01T10:01:00Z",{usage}}}"#),
+            ],
+        );
+        // A copy of the numeric-id entry is still recognised as a duplicate.
+        write_lines(
+            &sessions.join("proj").join("s2.jsonl"),
+            &[format!(
+                r#"{{"id":42,"timestamp":"2025-01-01T10:00:00Z",{usage}}}"#
+            )],
+        );
+
+        let entries = load_all(sessions).await;
+        assert_eq!(entries.len(), 2);
     }
 }
