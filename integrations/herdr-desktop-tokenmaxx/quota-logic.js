@@ -320,6 +320,32 @@ function normalizeStateMap(prevState) {
   return { schema_version: 1, buckets: { ...prevState.buckets } };
 }
 
+/**
+ * Resolve where ccstat runs from a `{ machine, ccstatBin }` source (layout
+ * props, or the target a sidebar shares for palette dialogs).
+ *
+ * `machine` must be a non-empty string (a Herdr machine name) or null/absent
+ * (local). Anything else is a config error: Herdr would ignore an invalid `on`
+ * and run locally, so the data would be mislabelled as the remote machine's.
+ */
+export function resolveQuotaTarget(source) {
+  const src = source && typeof source === "object" ? source : {};
+  const ccstatBin =
+    typeof src.ccstatBin === "string" && src.ccstatBin.trim() !== "" ? src.ccstatBin : "ccstat";
+  const raw = src.machine;
+  if (raw === undefined || raw === null) {
+    return { machine: null, ccstatBin, error: null };
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    return { machine: raw, ccstatBin, error: null };
+  }
+  return {
+    machine: null,
+    ccstatBin,
+    error: `Invalid "machine" prop (${JSON.stringify(raw) ?? String(raw)}): use a machine name from \`herdr-app machines\`, or remove it to run locally.`,
+  };
+}
+
 /** Evaluate independent Herdr Desktop toast/sound/badge alert delivery with 30m cooldown. */
 export function evaluateDesktopAlerts(
   snapshot,

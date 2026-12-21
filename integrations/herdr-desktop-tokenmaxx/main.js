@@ -33,12 +33,13 @@ import {
   formatSidebarPills,
   isEstimateBucket,
   parseQuotaSnapshot,
+  resolveQuotaTarget,
   stateColorKey,
   stateShortTag,
 } from "./quota-logic.js";
 
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
-const MACHINE_KEY = "tokenmaxx:machine";
+const TARGET_KEY = "tokenmaxx:target";
 
 function loadPersistedAlertState() {
   try {
@@ -64,14 +65,19 @@ export default class TokenmaxxMod extends View {
     this.fetchSeq = 0;
     this.lastAlertState = null;
     this.lastDockBadge = null;
+    this.dialogTarget = null;
 
     if (checking()) {
       return;
     }
 
-    // The palette opens the dialog without layout props; it reads the sidebar's machine from here.
+    // The palette opens the dialog without layout props; it reads the sidebar's
+    // target ({ machine, ccstatBin }) from here, once, when it opens.
     if (this.isSidebarMode()) {
-      setShared(MACHINE_KEY, this.machine());
+      const p = props() ?? {};
+      setShared(TARGET_KEY, { machine: p.machine ?? null, ccstatBin: p.ccstatBin ?? null });
+    } else {
+      this.target();
     }
 
     this.lastAlertState = loadPersistedAlertState();
@@ -114,23 +120,31 @@ export default class TokenmaxxMod extends View {
     return Boolean(p.toastOwner === true || p.view === "sidebar");
   }
 
-  ccstatBin() {
-    return props()?.ccstatBin || "ccstat";
-  }
-
-  // A Herdr machine name: run ccstat there instead of on the computer showing the window.
-  // A dialog opened by a card carries the card's machine, even when it is null (local);
-  // only a dialog opened without it (from the palette) falls back to the sidebar's.
-  machine() {
+  // Where ccstat runs: `{ machine, ccstatBin, error }` (see resolveQuotaTarget).
+  // A sidebar card follows its own props. A dialog resolves its target once, when
+  // it opens, and keeps it: one opened by a card carries that card's machine (even
+  // null, i.e. local); one opened from the palette takes the shared sidebar target.
+  target() {
     const p = props() ?? {};
-    if ("machine" in p || this.isSidebarMode()) {
-      return p.machine || null;
+    if (this.isSidebarMode()) {
+      return resolveQuotaTarget(p);
     }
-    return shared(MACHINE_KEY) || null;
+    if (!this.dialogTarget) {
+      this.dialogTarget = resolveQuotaTarget("machine" in p ? p : shared(TARGET_KEY));
+    }
+    return this.dialogTarget;
   }
 
   refresh(cx, { live = false, checkAlerts = true, forceAlert = false } = {}) {
     const seq = ++this.fetchSeq;
+    const target = this.target();
+    if (target.error) {
+      // Never exec with an invalid machine: Herdr would run it locally instead.
+      this.loading = false;
+      this.error = target.error;
+      cx.notify();
+      return;
+    }
     this.loading = true;
     cx.notify();
 
@@ -141,7 +155,7 @@ export default class TokenmaxxMod extends View {
 
       try {
         // ccstat keeps its own short cache, so a remote machine skips this local file and asks ccstat directly.
-        if (!live && !this.machine()) {
+        if (!live && !target.machine) {
           const userHome = home().replace(/\\/g, "/").replace(/\/$/, "");
           const platform = window()?.platform;
           const candidates =
@@ -170,7 +184,7 @@ export default class TokenmaxxMod extends View {
 
         if (!parsed) {
           const args = live ? ["quota", "--json", "--no-cache"] : ["quota", "--json"];
-          const res = await exec(this.ccstatBin(), args, { timeout: 15_000, on: this.machine() });
+          const res = await exec(target.ccstatBin, args, { timeout: 15_000, on: target.machine });
           if (res.code === 0 && res.stdout) {
             parsed = parseQuotaSnapshot(res.stdout, Date.now());
           } else {
@@ -226,9 +240,11 @@ export default class TokenmaxxMod extends View {
   }
 
   openDetails() {
+    const own = props() ?? {};
     openOverlay({
       mod: "tokenmaxx",
-      props: { view: "overlay", ccstatBin: this.ccstatBin(), machine: this.machine() },
+      // Raw props: the dialog re-validates them, so a bad `machine` errors there too.
+      props: { view: "overlay", ccstatBin: own.ccstatBin ?? null, machine: own.machine ?? null },
       kind: "dialog",
       width: 740,
       height: 540,
@@ -285,7 +301,9 @@ export default class TokenmaxxMod extends View {
                   .text_color(t.foreground)
                   .child(
                     this.error
-                      ? "Quota: check ccstat"
+                      ? this.target().error
+                        ? "Quota: fix machine prop"
+                        : "Quota: check ccstat"
                       : this.snapshot
                         ? summary.headline
                         : "Loading quota…",

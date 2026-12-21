@@ -9,6 +9,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { resolveQuotaTarget } from "../quota-logic.js";
+
 const MOD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const SNAPSHOT = JSON.stringify({
@@ -63,13 +65,25 @@ async function loadMod() {
 }
 
 // Run one non-live refresh to completion, as the sidebar's timer does.
-async function refresh(Mod) {
-  const mod = new Mod();
-  mod.fetchSeq = 0;
+async function refreshOnce(mod) {
   let done;
   const cx = { notify() {}, spawn(fn) { done = fn(cx); } };
   mod.refresh(cx, { live: false, checkAlerts: false });
   await done;
+  return mod;
+}
+
+async function refresh(Mod) {
+  const mod = new Mod();
+  mod.fetchSeq = 0;
+  return refreshOnce(mod);
+}
+
+// Mount a view with the given layout props, as Herdr does (timers and spawns are inert).
+function mount(Mod, host, layoutProps) {
+  host.props = layoutProps;
+  const mod = new Mod();
+  mod.init(layoutProps, { notify() {}, spawn() {}, timer: { every() {} } });
   return mod;
 }
 
@@ -78,6 +92,7 @@ test("without machine, the cache file is read and ccstat runs locally", async ()
   try {
     await refresh(Mod);
     assert.ok(host.reads.length > 0);
+    assert.equal(host.execs[0].command, "ccstat");
     assert.equal(host.execs[0].options?.on ?? null, null);
   } finally {
     cleanup();
@@ -87,30 +102,54 @@ test("without machine, the cache file is read and ccstat runs locally", async ()
 test("with machine, ccstat runs there, the local cache is skipped and details keep the machine", async () => {
   const { Mod, host, cleanup } = await loadMod();
   try {
-    host.props = { view: "sidebar", machine: "linux-box" };
+    host.props = { view: "sidebar", machine: "linux-box", ccstatBin: "/opt/bin/ccstat" };
     const mod = await refresh(Mod);
     assert.equal(host.reads.length, 0);
     assert.deepEqual(host.execs[0].args, ["quota", "--json"]);
+    assert.equal(host.execs[0].command, "/opt/bin/ccstat");
     assert.equal(host.execs[0].options.on, "linux-box");
     assert.ok(mod.snapshot);
 
     mod.openDetails();
     assert.equal(host.overlay.props.machine, "linux-box");
+    assert.equal(host.overlay.props.ccstatBin, "/opt/bin/ccstat");
   } finally {
     cleanup();
   }
 });
 
-test("a dialog opened without props (from the palette) uses the sidebar's machine", async () => {
+test("a palette dialog takes the sidebar's machine and ccstatBin", async () => {
   const { Mod, host, cleanup } = await loadMod();
   try {
-    host.props = { view: "sidebar", machine: "linux-box" };
-    const cx = { notify() {}, spawn() {}, timer: { every() {} } };
-    new Mod().init({}, cx);
+    mount(Mod, host, { view: "sidebar", machine: "linux-box", ccstatBin: "/opt/bin/ccstat" });
+    assert.deepEqual(host.shared["tokenmaxx:target"], { machine: "linux-box", ccstatBin: "/opt/bin/ccstat" });
 
-    host.props = {};
-    await refresh(Mod);
+    const dialog = mount(Mod, host, {});
+    await refreshOnce(dialog);
     assert.equal(host.execs[0].options.on, "linux-box");
+    assert.equal(host.execs[0].command, "/opt/bin/ccstat");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a palette dialog keeps the target it opened with when another sidebar later writes one", async () => {
+  const { Mod, host, cleanup } = await loadMod();
+  try {
+    mount(Mod, host, { view: "sidebar", machine: "linux-box" });
+    const dialog = mount(Mod, host, {});
+    await refreshOnce(dialog);
+
+    // A second sidebar (another window/layout) mounts and overwrites the shared target.
+    mount(Mod, host, { view: "sidebar", machine: "other-box", ccstatBin: "/elsewhere/ccstat" });
+    host.props = {};
+    await refreshOnce(dialog);
+
+    assert.equal(host.execs.length, 2);
+    for (const run of host.execs) {
+      assert.equal(run.options.on, "linux-box");
+      assert.equal(run.command, "ccstat");
+    }
   } finally {
     cleanup();
   }
@@ -119,11 +158,61 @@ test("a dialog opened without props (from the palette) uses the sidebar's machin
 test("a dialog opened from a local card stays local even if another sidebar set a machine", async () => {
   const { Mod, host, cleanup } = await loadMod();
   try {
-    host.shared["tokenmaxx:machine"] = "linux-box";
-    host.props = { view: "overlay", machine: null };
-    await refresh(Mod);
+    mount(Mod, host, { view: "sidebar", machine: "linux-box" });
+    // The local card's own props carry no machine at all; openDetails supplies the overlay props.
+    const card = mount(Mod, host, { view: "sidebar" });
+    card.openDetails();
+    assert.equal(host.shared["tokenmaxx:target"].machine, null);
+    host.shared["tokenmaxx:target"] = { machine: "linux-box", ccstatBin: null };
+
+    const dialog = mount(Mod, host, host.overlay.props);
+    await refreshOnce(dialog);
+    assert.equal(host.execs.length, 1);
     assert.equal(host.execs[0].options?.on ?? null, null);
+    assert.ok(host.reads.length > 0, "a local dialog still reads the local cache");
   } finally {
     cleanup();
   }
+});
+
+for (const bad of [42, true, { name: "linux-box" }, "", "   ", ["linux-box"]]) {
+  test(`machine ${JSON.stringify(bad)} is a config error and never execs`, async () => {
+    const { Mod, host, cleanup } = await loadMod();
+    try {
+      const card = mount(Mod, host, { view: "sidebar", machine: bad });
+      await refreshOnce(card);
+      assert.equal(host.execs.length, 0);
+      assert.equal(host.reads.length, 0);
+      assert.equal(card.snapshot, null);
+      assert.match(card.error, /Invalid "machine" prop/);
+
+      // The card's dialog and a palette dialog surface the same error.
+      card.openDetails();
+      const fromCard = mount(Mod, host, host.overlay.props);
+      await refreshOnce(fromCard);
+      const fromPalette = mount(Mod, host, {});
+      await refreshOnce(fromPalette);
+      assert.equal(host.execs.length, 0);
+      assert.match(fromCard.error, /Invalid "machine" prop/);
+      assert.match(fromPalette.error, /Invalid "machine" prop/);
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+test("resolveQuotaTarget accepts names and null, defaults ccstatBin", () => {
+  assert.deepEqual(resolveQuotaTarget({ machine: "linux-box" }), {
+    machine: "linux-box",
+    ccstatBin: "ccstat",
+    error: null,
+  });
+  assert.deepEqual(resolveQuotaTarget(undefined), { machine: null, ccstatBin: "ccstat", error: null });
+  assert.deepEqual(resolveQuotaTarget({ machine: null, ccstatBin: "/x/ccstat" }), {
+    machine: null,
+    ccstatBin: "/x/ccstat",
+    error: null,
+  });
+  assert.equal(resolveQuotaTarget({ machine: 7 }).machine, null);
+  assert.match(resolveQuotaTarget({ machine: 7 }).error, /Invalid "machine" prop \(7\)/);
 });

@@ -55,7 +55,7 @@ herdr-app do layout.switch '{"name":"main-tokenmaxx"}'
 
 > Note: On macOS/Linux/Windows, if `ccstat` is installed outside the default GUI `PATH`, pass `"ccstatBin": "/abs/path/to/ccstat"` in `layout-snippet.json` `props`.
 
-> To show quota from a machine Herdr Desktop is connected to (for example, agents running on a Linux box while the window runs on a laptop), add `"machine": "<name from herdr-app machines>"` to the block's `props`. ccstat then runs on that machine, which needs `ccstat` installed on its login-shell `PATH` (or set `ccstatBin` to its path there).
+> To show quota from a machine Herdr Desktop is connected to (for example, agents running on a Linux box while the window runs on a laptop), add `"machine": "<name from herdr-app machines>"` to the block's `props`. ccstat then runs on that machine, which needs `ccstat` installed on its login-shell `PATH` (or set `ccstatBin` to its path there). `machine` must be a machine name (a non-empty string); any other value shows a config error instead of quietly reading local data. A dialog opened from the command palette uses the sidebar card's `machine` and `ccstatBin`, fixed when the dialog opens.
 
 ### Provider credentials for a GUI-launched app (CLIProxyAPI and others)
 
