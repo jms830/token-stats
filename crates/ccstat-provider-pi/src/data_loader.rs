@@ -12,7 +12,7 @@
 //! oh-my-pi (a Pi fork) writes the same format under `~/.omp/agent/sessions`;
 //! [`OmpDataLoader`] reuses the same parsing with an `[omp]` model prefix.
 //! OMP also journals auxiliary model calls (title generation, compaction, ...)
-//! as top-level `model_usage` entries, which are counted too. OMP routes one
+//! as top-level `model_usage` entries, which the OMP loader counts too. OMP routes one
 //! model through several providers, so its model names keep the provider
 //! (`[omp] github-copilot/gpt-4o`) for provider-specific pricing.
 //!
@@ -122,9 +122,13 @@ pub struct ResolvedLoaders {
 ///
 /// - Same root (e.g. `~/.omp/agent` symlinked to `~/.pi/agent`): only OMP loads
 ///   it. OMP parsing is a superset of Pi's (it also counts `model_usage`
-///   records and keeps the provider for pricing), so nothing is lost.
-/// - One root inside the other: the outer loader skips the inner root, which
-///   its own loader reads.
+///   records), so no usage is lost, but Pi-written messages are then labelled
+///   and priced as OMP ones (`[omp] github-copilot/gpt-4o` rather than
+///   `[pi] gpt-4o`), which can change their calculated cost.
+/// - One root inside the other: the outer loader skips the inner root's
+///   subdirectories, which its own loader reads. Files directly inside the
+///   inner root sit above that loader's project level, so the outer loader
+///   counts them.
 ///
 /// Missing roots never overlap.
 pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLoaders {
@@ -191,7 +195,14 @@ fn load_sessions<'a>(
             .follow_links(false)
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|e| skip.as_deref() != Some(e.path()))
+            // Skip the inner root's subdirectories, which its own loader reads.
+            // Files directly inside it are not read by that loader (they sit
+            // above its project level), so this loader keeps them.
+            .filter_entry(|e| {
+                !(e.file_type().is_dir()
+                    && skip.is_some()
+                    && e.path().parent() == skip.as_deref())
+            })
             .filter_map(|e| e.ok())
         {
             // Files directly in the root have no project; only depth >= 2 counts.
@@ -259,7 +270,7 @@ fn session_location(sessions_dir: &Path, path: &Path) -> (Option<String>, String
 
 #[derive(Deserialize)]
 struct PiEntry {
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "lenient_string")]
     entry_type: Option<String>,
     /// Entry id, unique within a session; copies keep it along with the timestamp.
     #[serde(default, deserialize_with = "lenient_id")]
@@ -268,13 +279,30 @@ struct PiEntry {
     timestamp: Option<String>,
     #[serde(default)]
     message: Option<PiMessage>,
-    /// OMP `model_usage` entries keep provider, model and usage at the top level.
-    #[serde(default)]
+}
+
+/// An OMP `model_usage` entry: an auxiliary model call (title generation,
+/// compaction, ...) outside the transcript, with provider, model and usage at
+/// the top level. Parsed only by the OMP loader.
+#[derive(Deserialize)]
+struct ModelUsageRecord {
+    #[serde(default, deserialize_with = "lenient_string")]
     provider: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     model: Option<String>,
     #[serde(default)]
     usage: Option<PiUsage>,
+}
+
+/// A string, or `None` for any other JSON value, so an odd-shaped optional
+/// field never fails the whole entry. The value is captured raw first, so even
+/// a number serde_json cannot represent (`1e400`) is tolerated.
+fn lenient_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    Ok(serde_json::from_str(raw.get()).ok())
 }
 
 /// Accept a string or numeric id; anything else is treated as no id rather
@@ -295,7 +323,7 @@ where
 struct PiMessage {
     #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
@@ -303,26 +331,38 @@ struct PiMessage {
     usage: Option<PiUsage>,
 }
 
-/// Provider, model and usage of an entry that records a model call: an
-/// assistant `message`, or an OMP `model_usage` record (an auxiliary call such
-/// as title generation or compaction, outside the transcript).
-fn model_call(entry: &PiEntry) -> Option<(Option<&str>, Option<&str>, &PiUsage)> {
-    if entry.entry_type.as_deref() == Some("model_usage") {
-        return Some((
-            entry.provider.as_deref(),
-            entry.model.as_deref(),
-            entry.usage.as_ref()?,
-        ));
+/// A model call recorded by one session line.
+struct ModelCall<'a> {
+    kind: RecordKind,
+    provider: Option<&'a str>,
+    model: Option<&'a str>,
+    usage: &'a PiUsage,
+}
+
+/// The model call an entry records: its OMP `model_usage` record when one was
+/// parsed, else its assistant `message`.
+fn model_call<'a>(
+    entry: &'a PiEntry,
+    record: Option<&'a ModelUsageRecord>,
+) -> Option<ModelCall<'a>> {
+    if let Some(record) = record {
+        return Some(ModelCall {
+            kind: RecordKind::ModelUsage,
+            provider: record.provider.as_deref(),
+            model: record.model.as_deref(),
+            usage: record.usage.as_ref()?,
+        });
     }
     let message = entry.message.as_ref()?;
     if message.role.as_deref() != Some("assistant") {
         return None;
     }
-    Some((
-        message.provider.as_deref(),
-        message.model.as_deref(),
-        message.usage.as_ref()?,
-    ))
+    Some(ModelCall {
+        kind: RecordKind::Message,
+        provider: message.provider.as_deref(),
+        model: message.model.as_deref(),
+        usage: message.usage.as_ref()?,
+    })
 }
 
 /// Display/pricing model name. OMP keeps the provider (`[omp] github-copilot/gpt-4o`)
@@ -384,88 +424,65 @@ enum RecordKind {
     ModelUsage,
 }
 
-/// Hash a JSON value independently of object key order.
-fn hash_canonical<H: Hasher>(value: &serde_json::Value, h: &mut H) {
-    use serde_json::Value;
-    match value {
-        Value::Null => 0u8.hash(h),
-        Value::Bool(b) => {
-            1u8.hash(h);
-            b.hash(h);
-        }
-        Value::Number(n) => {
-            2u8.hash(h);
-            n.to_string().hash(h);
-        }
-        Value::String(s) => {
-            3u8.hash(h);
-            s.hash(h);
-        }
-        Value::Array(items) => {
-            4u8.hash(h);
-            items.len().hash(h);
-            for item in items {
-                hash_canonical(item, h);
-            }
-        }
-        Value::Object(map) => {
+/// Deepest nesting hashed for dedupe; deeper content is simply not deduped.
+const MAX_HASH_DEPTH: usize = 128;
+
+/// Hash raw JSON text independently of object key order and whitespace.
+/// Numbers hash as serde_json formats them, so a re-serialized copy matches,
+/// except integer literals that do not fit `i64`/`u64`: serde_json would round
+/// those to `f64`, so they hash verbatim, in place. `None` when the text holds
+/// a number serde_json cannot represent (e.g. `1e400`) or nests too deep.
+fn hash_raw_json<H: Hasher>(raw: &str, h: &mut H, depth: usize) -> Option<()> {
+    use serde_json::value::RawValue;
+    if depth > MAX_HASH_DEPTH {
+        return None;
+    }
+    let raw = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+    match raw.as_bytes().first()? {
+        b'{' => {
+            // Sorted keys; a repeated key keeps its last value, as serde_json does.
+            let map: std::collections::BTreeMap<String, &RawValue> =
+                serde_json::from_str(raw).ok()?;
             5u8.hash(h);
             map.len().hash(h);
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            for key in keys {
+            for (key, value) in &map {
                 key.hash(h);
-                hash_canonical(&map[key], h);
+                hash_raw_json(value.get(), h, depth + 1)?;
+            }
+        }
+        b'[' => {
+            let items: Vec<&RawValue> = serde_json::from_str(raw).ok()?;
+            4u8.hash(h);
+            items.len().hash(h);
+            for item in &items {
+                hash_raw_json(item.get(), h, depth + 1)?;
+            }
+        }
+        b'"' => {
+            3u8.hash(h);
+            serde_json::from_str::<String>(raw).ok()?.hash(h);
+        }
+        b't' | b'f' => {
+            1u8.hash(h);
+            serde_json::from_str::<bool>(raw).ok()?.hash(h);
+        }
+        b'n' => {
+            serde_json::from_str::<()>(raw).ok()?;
+            0u8.hash(h);
+        }
+        _ => {
+            let n: serde_json::Number = serde_json::from_str(raw).ok()?;
+            let digits = raw.strip_prefix('-').unwrap_or(raw);
+            if digits.bytes().all(|c| c.is_ascii_digit()) && !n.is_i64() && !n.is_u64() {
+                6u8.hash(h);
+                raw.hash(h);
+            } else {
+                2u8.hash(h);
+                n.to_string().hash(h);
             }
         }
     }
-}
-
-/// Integer literals in raw JSON text that do not fit `i64`/`u64`. serde_json
-/// stores those as a lossy `f64`, so they are hashed verbatim (sorted, so key
-/// order still does not matter) alongside the canonical value; content that
-/// differs only in such digits stays distinct. Text inside strings is skipped.
-fn lossy_integer_tokens(raw: &str) -> Vec<&str> {
-    let b = raw.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'"' => {
-                i += 1;
-                while i < b.len() {
-                    match b[i] {
-                        b'\\' => i += 2,
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                i += 1;
-                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-                {
-                    i += 1;
-                }
-                let token = &raw[start..i];
-                let digits = token.strip_prefix('-').unwrap_or(token);
-                if !digits.is_empty()
-                    && digits.bytes().all(|c| c.is_ascii_digit())
-                    && token.parse::<i64>().is_err()
-                    && token.parse::<u64>().is_err()
-                {
-                    out.push(token);
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    out.sort_unstable();
-    out
+    Some(())
 }
 
 /// Content hash of an entry: its raw `message` JSON for a transcript message,
@@ -484,10 +501,8 @@ fn content_hash(line: &str, kind: RecordKind) -> Option<u64> {
             .get(),
         RecordKind::ModelUsage => line,
     };
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    hash_canonical(&value, &mut h);
-    lossy_integer_tokens(raw).hash(&mut h);
+    hash_raw_json(raw, &mut h, 0)?;
     Some(h.finish())
 }
 
@@ -525,7 +540,22 @@ async fn parse_session_file(
             Err(_) => continue,
         };
 
-        let Some((provider, model, usage)) = model_call(&entry) else {
+        // Only OMP journals `model_usage` records; the Pi loader ignores them.
+        let record = if tool == "omp" && entry.entry_type.as_deref() == Some("model_usage") {
+            match serde_json::from_str::<ModelUsageRecord>(&line) {
+                Ok(r) => Some(r),
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
+        let Some(ModelCall {
+            kind,
+            provider,
+            model,
+            usage,
+        }) = model_call(&entry, record.as_ref())
+        else {
             continue;
         };
 
@@ -546,11 +576,6 @@ async fn parse_session_file(
 
         let total_cost = usage.cost.as_ref().and_then(|c| c.total);
 
-        let kind = if entry.entry_type.as_deref() == Some("model_usage") {
-            RecordKind::ModelUsage
-        } else {
-            RecordKind::Message
-        };
         let key = match (&entry.id, &entry.timestamp, content_hash(&line, kind)) {
             (Some(id), Some(ts), Some(content_hash)) => Some(DedupeKey {
                 kind,
@@ -1001,15 +1026,72 @@ mod tests {
             &[line("18446744073709551617")],
         );
         assert_eq!(load_all(sessions).await.len(), 2);
+    }
 
-        // Big integers inside strings are not number tokens.
-        assert!(lossy_integer_tokens(r#"{"a":"18446744073709551616\" 1"}"#).is_empty());
+    fn raw_hash(raw: &str) -> Option<u64> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_raw_json(raw, &mut h, 0)?;
+        Some(h.finish())
+    }
+
+    #[test]
+    fn test_raw_hash_keeps_big_integer_positions() {
+        let big = |a: &str, b: &str| format!(r#"{{"a":{a},"b":[1,{b}]}}"#);
+        let (x, y) = ("18446744073709551616", "18446744073709551617");
+        // Swapping two big integers between fields is different content.
+        assert_ne!(raw_hash(&big(x, y)), raw_hash(&big(y, x)));
+        // Key order and whitespace do not matter, big integers included.
         assert_eq!(
-            lossy_integer_tokens(
-                r#"{"b":-99999999999999999999,"a":[18446744073709551616,1,2.5e3]}"#
-            ),
-            ["-99999999999999999999", "18446744073709551616"]
+            raw_hash(&big(x, y)),
+            raw_hash(&format!(r#"{{ "b" : [ 1 , {y} ] , "a" : {x} }}"#))
         );
+        // A big integer is not the string holding the same digits.
+        assert_ne!(
+            raw_hash(&format!(r#"{{"a":{x}}}"#)),
+            raw_hash(&format!(r#"{{"a":"{x}"}}"#))
+        );
+        // Re-serialized ordinary numbers still match.
+        assert_eq!(raw_hash(r#"[2.5e3,10]"#), raw_hash(r#"[2500.0,10]"#));
+        assert_eq!(raw_hash(r#"{"a":1e400}"#), None);
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert_eq!(raw_hash(&deep), None);
+    }
+
+    #[tokio::test]
+    async fn test_big_integers_swapped_between_fields_both_count() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let line = |a: &str, b: &str| {
+            format!(
+                r#"{{"id":"a1","timestamp":"2025-01-01T10:00:00Z","message":{{"role":"assistant","model":"m","x":{a},"y":{b},"usage":{{"input":10,"output":1}}}}}}"#
+            )
+        };
+        let (x, y) = ("18446744073709551616", "18446744073709551617");
+        write_lines(&sessions.join("p1").join("s1.jsonl"), &[line(x, y)]);
+        write_lines(&sessions.join("p2").join("s2.jsonl"), &[line(y, x)]);
+        assert_eq!(load_all(sessions).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_odd_shaped_optional_fields_keep_entry() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("p").join("s.jsonl"),
+            &[
+                // Non-string provider and type, plus top-level fields only OMP
+                // model_usage records use, in odd shapes.
+                r#"{"type":7,"id":"a","timestamp":"2026-12-01T10:00:00Z","provider":{"x":1},"usage":"n/a","model":[1],"message":{"role":"assistant","provider":{"name":"anthropic"},"model":"m","usage":{"input":10,"output":1}}}"#.to_string(),
+                r#"{"id":"b","timestamp":"2026-12-01T10:01:00Z","message":{"role":"assistant","provider":1e400,"model":"m","usage":{"input":5,"output":1}}}"#.to_string(),
+            ],
+        );
+        for entries in [
+            load_all(sessions.clone()).await,
+            collect_ok(omp_loader(sessions.clone()).load_entries()).await,
+        ] {
+            assert_eq!(entries.len(), 2, "{:?}", models(&entries));
+            assert!(entries.iter().all(|e| e.model.as_str().ends_with("] m")));
+        }
     }
 
     #[tokio::test]
@@ -1159,6 +1241,12 @@ mod tests {
             "[omp] anthropic/claude-haiku-4-5"
         );
         assert_eq!(entries[1].total_cost, Some(0.0000346));
+
+        // The same file through the Pi loader: Pi does not write model_usage
+        // records, so only the transcript message counts.
+        let pi_entries = load_all(file.parent().unwrap().parent().unwrap().to_path_buf()).await;
+        assert_eq!(models(&pi_entries), ["[pi] claude-sonnet-4-5"]);
+        assert_eq!(pi_entries[0].tokens.input_tokens, 100);
     }
 
     #[tokio::test]
@@ -1244,6 +1332,7 @@ mod tests {
             &[
                 r#"{"type":"model_usage","id":"u","timestamp":"2026-12-01T10:00:00Z","provider":"anthropic","model":"m","usage":{"input":7,"output":1}}"#.to_string(),
                 entry_with_id("a1", "2026-12-01T10:01:00Z", 100),
+                r#"{"type":"message","id":"c","timestamp":"2026-12-01T10:02:00Z","message":{"role":"assistant","provider":"github-copilot","model":"gpt-4o","usage":{"input":3,"output":1}}}"#.to_string(),
             ],
         );
         std::fs::create_dir_all(dir.path().join("omp")).unwrap();
@@ -1258,7 +1347,13 @@ mod tests {
         assert!(resolved.note.is_some());
         // OMP keeps model_usage records, which Pi parsing would have dropped.
         let entries = collect_ok(resolved.omp.load_entries()).await;
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
+        // Pi-written messages are labelled (and so priced) as OMP ones.
+        assert!(
+            models(&entries).contains(&"[omp] github-copilot/gpt-4o".to_string()),
+            "{:?}",
+            models(&entries)
+        );
     }
 
     #[tokio::test]
@@ -1275,6 +1370,12 @@ mod tests {
                 &inner.join("p2").join("s.jsonl"),
                 &[entry_with_id("i1", "2026-12-01T10:00:00Z", 20)],
             );
+            // Directly inside the inner root: above the inner loader's project
+            // level, so only the outer loader can count it.
+            write_lines(
+                &inner.join("stray.jsonl"),
+                &[entry_with_id("r1", "2026-12-01T10:00:00Z", 40)],
+            );
             let (pi, omp) = if omp_inside_pi {
                 (pi_loader(outer.clone()), omp_loader(inner.clone()))
             } else {
@@ -1287,7 +1388,7 @@ mod tests {
             let input: u64 = all.iter().map(|e| e.tokens.input_tokens).sum();
             assert_eq!(
                 input,
-                30,
+                70,
                 "omp_inside_pi={omp_inside_pi}: {:?}",
                 models(&all)
             );
