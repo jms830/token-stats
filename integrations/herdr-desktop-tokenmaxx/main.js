@@ -36,6 +36,7 @@ import {
   isEstimateBucket,
   parseQuotaSnapshot,
   sortByAccountOrder,
+  snapshotOutlivedReset,
   resolveQuotaTarget,
   dialogTargetSource,
   targetLabel,
@@ -235,7 +236,7 @@ export default class TokenmaxxMod extends View {
             const cachedRaw = await readTextFile(cachePath);
             if (cachedRaw) {
               const candidate = parseQuotaSnapshot(cachedRaw, nowMs);
-              if (candidate.is_fresh) {
+              if (candidate.is_fresh && !snapshotOutlivedReset(candidate, nowMs)) {
                 parsed = candidate;
                 break;
               }

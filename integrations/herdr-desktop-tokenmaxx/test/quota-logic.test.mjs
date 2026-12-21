@@ -12,6 +12,7 @@ import {
   formatCountdown,
   formatPctText,
   formatSidebarPills,
+  snapshotOutlivedReset,
   isEstimateBucket,
   naturalCompare,
   ompService,
@@ -458,4 +459,13 @@ test("one account seen through native Claude and OMP gets one pill", () => {
   );
   assert.equal(pills.length, 1);
   assert.equal(pills[0].id, "claude:default:7d");
+});
+
+test("a cached snapshot whose window already reset is re-read", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const snap = (resets_at) => ({ buckets: [{ id: "omp:anthropic-98:5h", resets_at }] });
+  assert.equal(snapshotOutlivedReset(snap("2026-12-11T07:59:00Z"), nowMs), true);
+  assert.equal(snapshotOutlivedReset(snap("2026-12-11T09:00:00Z"), nowMs), false);
+  assert.equal(snapshotOutlivedReset(snap(null), nowMs), false);
+  assert.equal(snapshotOutlivedReset(null, nowMs), false);
 });

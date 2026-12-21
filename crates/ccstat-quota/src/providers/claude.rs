@@ -132,18 +132,15 @@ impl ClaudeQuotaProvider {
         }
     }
 
-    /// The last good reading, unless it belongs to an account other than the current login.
+    /// The last good reading, only when it was read under the same identity as now.
     ///
-    /// Each entry carries the key it was read under. One with a different key than the
-    /// login's is another account's quota and is dropped; one written before keys existed
-    /// is served unkeyed, as it always was, so it never claims an owner it can't prove.
+    /// Each entry carries the key it was read under. A different key, or a key on one side
+    /// only (a login whose owner can't be verified now, or a reading saved before keys
+    /// existed), means it may be another account's quota, so it is not reused.
     fn last_good_for(&self, now: DateTime<Utc>, current: Option<&str>) -> Vec<RawQuotaBucket> {
         self.read_last_good(now)
             .into_iter()
-            .filter(|b| match (b.account_key.as_deref(), current) {
-                (Some(owner), Some(current)) => owner == current,
-                _ => true,
-            })
+            .filter(|b| b.account_key.as_deref() == current)
             .collect()
     }
 
@@ -398,6 +395,9 @@ impl QuotaProvider for ClaudeQuotaProvider {
 
         let explicit = self.should_attempt_oauth();
         if explicit || self.config.auto_oauth {
+            // The login's identity, read before the token is picked and checked again after
+            // the fetch; a login switch in between leaves the reading unkeyed.
+            let key_before = self.claude_code_account_key();
             // Token discovery may shell out to `security` on macOS; keep it off the runtime.
             let this = self.clone();
             let resolved = tokio::task::spawn_blocking(move || this.resolve_oauth_token(now))
@@ -410,11 +410,12 @@ impl QuotaProvider for ClaudeQuotaProvider {
                     })
                 });
 
-            // Read once per fetch, so the live and last-good paths agree on the owner.
-            let account_key = self.claude_code_account_key();
             match resolved {
                 Ok(Some(token)) => match self.fetch_oauth_direct(now, &token).await {
                     Ok(mut buckets) if !buckets.is_empty() => {
+                        let account_key = key_before
+                            .clone()
+                            .filter(|key| self.claude_code_account_key().as_ref() == Some(key));
                         Self::apply_account_key(&mut buckets, account_key.as_deref());
                         self.write_last_good(&buckets);
                         outcome.buckets = buckets;
@@ -438,7 +439,7 @@ impl QuotaProvider for ClaudeQuotaProvider {
             }
 
             if !outcome.errors.is_empty() {
-                let last_good = self.last_good_for(now, account_key.as_deref());
+                let last_good = self.last_good_for(now, key_before.as_deref());
                 if !last_good.is_empty() {
                     outcome.buckets = last_good;
                     return outcome;
@@ -1220,15 +1221,18 @@ mod tests {
                 .last_good_for(now, Some("org:bbbbbbbbbbbb"))
                 .is_empty()
         );
-        // No current key to compare: the reading keeps its own owner.
-        let kept = provider.last_good_for(now, None);
-        assert_eq!(kept[0].account_key.as_deref(), Some("org:aaaaaaaaaaaa"));
+        // A login whose owner can't be verified now (an explicit token) gets nothing.
+        assert!(provider.last_good_for(now, None).is_empty());
 
-        // A reading saved before keys existed is served, but never claims the login's key.
+        // A reading saved before keys existed can't prove its owner either.
         provider.write_last_good(&[reading(None)]);
-        let legacy = provider.last_good_for(now, Some("org:bbbbbbbbbbbb"));
-        assert_eq!(legacy.len(), 1);
-        assert_eq!(legacy[0].account_key, None);
+        assert!(
+            provider
+                .last_good_for(now, Some("org:bbbbbbbbbbbb"))
+                .is_empty()
+        );
+        // Unkeyed reading, unkeyed login (an explicit token both times): reused as before.
+        assert_eq!(provider.last_good_for(now, None).len(), 1);
     }
 
     async fn spawn_mock_http_server(
