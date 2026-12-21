@@ -784,7 +784,9 @@ export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
   const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
   const byAccount = new Map();
   for (const b of buckets) {
-    const key = `${b?.provider}|${b?.account ?? ""}`;
+    // One account seen through two providers (native Claude and an OMP login) shares
+    // ccstat's `account_key`, so it gets one pill.
+    const key = b?.account_key ? `key|${b.account_key}` : `${b?.provider}|${b?.account ?? ""}`;
     const current = byAccount.get(key);
     if (!current || isBetterPillBucket(b, current)) byAccount.set(key, b);
   }

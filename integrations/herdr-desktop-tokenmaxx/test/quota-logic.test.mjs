@@ -434,3 +434,28 @@ test("alertDeliveryPlan keeps the dock badge independent of toast ownership", ()
   assert.match(mainSrc, /alertDeliveryPlan\(/, "main.js must route alert delivery through alertDeliveryPlan");
   assert.match(mainSrc, /this\.lastDockBadge = undefined;/, "a new card must write (and so clear) the shared dock badge on its first evaluation");
 });
+
+test("one account seen through native Claude and OMP gets one pill", () => {
+  const nowMs = Date.parse("2026-12-11T08:00:00Z");
+  const bucket = (provider, account, window_label, remaining_pct, state) => ({
+    id: `${provider}:${account}:${window_label}`,
+    provider,
+    account,
+    account_key: "org:aaaaaaaaaaaa",
+    window_label,
+    remaining_pct,
+    pacing: { state },
+  });
+  const pills = formatSidebarPills(
+    {
+      buckets: [
+        bucket("omp", "anthropic-98", "5h", 60, "on_pace"),
+        bucket("claude", "default", "7d", 0, "exhausted"),
+      ],
+    },
+    8,
+    nowMs,
+  );
+  assert.equal(pills.length, 1);
+  assert.equal(pills[0].id, "claude:default:7d");
+});

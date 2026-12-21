@@ -20,6 +20,8 @@ const CLAUDE_LOCAL_BLOCK_SOURCE: &str = "claude_local_5h_block_estimate";
 const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
 const CLAUDE_USER_AGENT: &str = "claude-code/2.1.0";
 const CLAUDE_OAUTH_LAST_GOOD_SOURCE: &str = "claude_oauth_api_last_good";
+/// Upstream service name in account keys; matches OMP's `anthropic` reports.
+const CLAUDE_SERVICE: &str = "anthropic";
 /// macOS Keychain service name Claude Code stores its login under.
 pub const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
@@ -98,8 +100,9 @@ impl ClaudeQuotaProvider {
             .filter(|v| !v.is_empty())
     }
 
-    /// `account_key` of the Claude Code login, from `oauthAccount.organizationUuid` in
-    /// `~/.claude.json` (the same org id `omp usage` reports as `orgId`).
+    /// `account_key` of the Claude Code login, from `oauthAccount.organizationUuid` and
+    /// `emailAddress` in `~/.claude.json` (what `omp usage` reports as `orgId` and `email`
+    /// for its `anthropic` logins).
     ///
     /// Only trusted when the token came from Claude Code's own login store; an
     /// env/config-supplied token may belong to a different org, so those get no key.
@@ -116,20 +119,32 @@ impl ClaudeQuotaProvider {
         let path = self.home_dir.as_ref()?.join(".claude.json");
         let contents = std::fs::read_to_string(path).ok()?;
         let value: serde_json::Value = serde_json::from_str(&contents).ok()?;
-        let org = value
-            .get("oauthAccount")?
-            .get("organizationUuid")?
-            .as_str()?;
-        crate::account::account_key_from_org(org)
+        let account = value.get("oauthAccount")?;
+        let org = account.get("organizationUuid")?.as_str()?;
+        let email = account.get("emailAddress").and_then(|v| v.as_str());
+        crate::account::account_key_from_org(CLAUDE_SERVICE, org, email)
     }
 
-    /// Stamp the Claude Code login's `account_key` on OAuth buckets (live or last good).
-    fn apply_account_key(&self, buckets: &mut [RawQuotaBucket]) {
-        if let Some(key) = self.claude_code_account_key() {
-            for b in buckets {
-                b.account_key = Some(key.clone());
-            }
+    /// Stamp `key` on live OAuth buckets.
+    fn apply_account_key(buckets: &mut [RawQuotaBucket], key: Option<&str>) {
+        for b in buckets {
+            b.account_key = key.map(str::to_string);
         }
+    }
+
+    /// The last good reading, unless it belongs to an account other than the current login.
+    ///
+    /// Each entry carries the key it was read under. One with a different key than the
+    /// login's is another account's quota and is dropped; one written before keys existed
+    /// is served unkeyed, as it always was, so it never claims an owner it can't prove.
+    fn last_good_for(&self, now: DateTime<Utc>, current: Option<&str>) -> Vec<RawQuotaBucket> {
+        self.read_last_good(now)
+            .into_iter()
+            .filter(|b| match (b.account_key.as_deref(), current) {
+                (Some(owner), Some(current)) => owner == current,
+                _ => true,
+            })
+            .collect()
     }
 
     fn should_attempt_oauth(&self) -> bool {
@@ -395,10 +410,12 @@ impl QuotaProvider for ClaudeQuotaProvider {
                     })
                 });
 
+            // Read once per fetch, so the live and last-good paths agree on the owner.
+            let account_key = self.claude_code_account_key();
             match resolved {
                 Ok(Some(token)) => match self.fetch_oauth_direct(now, &token).await {
                     Ok(mut buckets) if !buckets.is_empty() => {
-                        self.apply_account_key(&mut buckets);
+                        Self::apply_account_key(&mut buckets, account_key.as_deref());
                         self.write_last_good(&buckets);
                         outcome.buckets = buckets;
                         return outcome;
@@ -421,11 +438,8 @@ impl QuotaProvider for ClaudeQuotaProvider {
             }
 
             if !outcome.errors.is_empty() {
-                // The last good snapshot may predate account keys; key it now so dedupe against
-                // the same org's OMP buckets still holds while the live read is failing.
-                let mut last_good = self.read_last_good(now);
+                let last_good = self.last_good_for(now, account_key.as_deref());
                 if !last_good.is_empty() {
-                    self.apply_account_key(&mut last_good);
                     outcome.buckets = last_good;
                     return outcome;
                 }
@@ -927,7 +941,6 @@ pub fn parse_claude_oauth_usage_json(
             plan_type: plan.clone(),
             source: source.to_string(),
             observed_at: now,
-            account_name: None,
             account_key: None,
         });
     }
@@ -1122,7 +1135,6 @@ pub fn scan_local_claude_5h_block(
         plan_type: Some("est".to_string()),
         source: CLAUDE_LOCAL_BLOCK_SOURCE.to_string(),
         observed_at: now,
-        account_name: None,
         account_key: None,
     }]
 }
@@ -1139,7 +1151,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         std::fs::write(
             home.path().join(".claude.json"),
-            r#"{"oauthAccount":{"organizationUuid":"org-fake-uuid-1"}}"#,
+            r#"{"oauthAccount":{"organizationUuid":"org-fake-uuid-1","emailAddress":"Fake@Example.com"}}"#,
         )
         .unwrap();
         let provider = ClaudeQuotaProvider::with_env_and_clock(
@@ -1150,7 +1162,11 @@ mod tests {
         .with_home_dir(Some(home.path().to_path_buf()));
         assert_eq!(
             provider.claude_code_account_key(),
-            crate::account::account_key_from_org("org-fake-uuid-1")
+            crate::account::account_key_from_org(
+                "anthropic",
+                "org-fake-uuid-1",
+                Some("fake@example.com")
+            )
         );
 
         let with_env_token = ClaudeQuotaProvider::with_env_and_clock(
@@ -1165,6 +1181,54 @@ mod tests {
             .clone()
             .with_home_dir(Some(home.path().join("none")));
         assert_eq!(no_file.claude_code_account_key(), None);
+    }
+
+    #[test]
+    fn last_good_reading_of_another_account_is_not_reused() {
+        let dir = TempDir::new().unwrap();
+        let now = Utc::now();
+        let provider = ClaudeQuotaProvider::with_env_and_clock(
+            ClaudeQuotaConfig::default(),
+            |_| None,
+            Utc::now,
+        )
+        .with_last_good_path(Some(dir.path().join("last-good.json")));
+        let reading = |key: Option<&str>| RawQuotaBucket {
+            id: "claude:default:5h".to_string(),
+            provider: "claude".to_string(),
+            account: "default".to_string(),
+            group: None,
+            window_label: "5h".to_string(),
+            window_minutes: Some(300),
+            used_pct: 40.0,
+            resets_at: Some(now + chrono::Duration::hours(2)),
+            credits_balance: None,
+            plan_type: None,
+            account_key: key.map(str::to_string),
+            source: CLAUDE_OAUTH_SOURCE.to_string(),
+            observed_at: now,
+        };
+
+        provider.write_last_good(&[reading(Some("org:aaaaaaaaaaaa"))]);
+        assert_eq!(
+            provider.last_good_for(now, Some("org:aaaaaaaaaaaa")).len(),
+            1
+        );
+        // Account B is logged in now: A's reading must not stand in for B's.
+        assert!(
+            provider
+                .last_good_for(now, Some("org:bbbbbbbbbbbb"))
+                .is_empty()
+        );
+        // No current key to compare: the reading keeps its own owner.
+        let kept = provider.last_good_for(now, None);
+        assert_eq!(kept[0].account_key.as_deref(), Some("org:aaaaaaaaaaaa"));
+
+        // A reading saved before keys existed is served, but never claims the login's key.
+        provider.write_last_good(&[reading(None)]);
+        let legacy = provider.last_good_for(now, Some("org:bbbbbbbbbbbb"));
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].account_key, None);
     }
 
     async fn spawn_mock_http_server(

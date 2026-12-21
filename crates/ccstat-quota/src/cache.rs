@@ -1,10 +1,30 @@
 //! Atomic JSON snapshot cache with TTL validation.
 
-use crate::types::{QUOTA_SCHEMA_VERSION, QuotaSnapshot};
+use crate::types::{QUOTA_SCHEMA_VERSION, QuotaBucket, QuotaSnapshot};
 use ccstat_core::error::Result;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::debug;
+
+/// On-disk cache layout: the snapshot plus, when present, the cross-provider duplicates it
+/// dropped (see `account::resolve_accounts`). Readers of the snapshot fields alone (such as
+/// the Herdr extension) see the same document as before.
+#[derive(Serialize)]
+struct CacheFileRef<'a> {
+    #[serde(flatten)]
+    snapshot: &'a QuotaSnapshot,
+    #[serde(skip_serializing_if = "<[QuotaBucket]>::is_empty")]
+    duplicate_buckets: &'a [QuotaBucket],
+}
+
+#[derive(Deserialize)]
+struct CacheFile {
+    #[serde(flatten)]
+    snapshot: QuotaSnapshot,
+    #[serde(default)]
+    duplicate_buckets: Vec<QuotaBucket>,
+}
 
 /// File-backed cache for [`QuotaSnapshot`].
 #[derive(Debug, Clone)]
@@ -25,11 +45,24 @@ impl QuotaCache {
 
     /// Read a cached snapshot if it exists, matches schema version, and is within `ttl_secs`.
     pub fn read_fresh(&self, now: DateTime<Utc>, ttl_secs: u64) -> Option<QuotaSnapshot> {
+        self.read_fresh_with_duplicates(now, ttl_secs)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`Self::read_fresh`], plus the duplicate readings cached with the snapshot.
+    pub fn read_fresh_with_duplicates(
+        &self,
+        now: DateTime<Utc>,
+        ttl_secs: u64,
+    ) -> Option<(QuotaSnapshot, Vec<QuotaBucket>)> {
         if ttl_secs == 0 || !self.path.exists() {
             return None;
         }
         let raw = std::fs::read_to_string(&self.path).ok()?;
-        let mut snapshot: QuotaSnapshot = match serde_json::from_str(&raw) {
+        let CacheFile {
+            mut snapshot,
+            duplicate_buckets: mut duplicates,
+        } = match serde_json::from_str(&raw) {
             Ok(s) => s,
             Err(e) => {
                 debug!(
@@ -50,19 +83,31 @@ impl QuotaCache {
         }
 
         snapshot.from_cache = true;
-        for bucket in &mut snapshot.buckets {
+        for bucket in snapshot.buckets.iter_mut().chain(duplicates.iter_mut()) {
             bucket.resets_in_secs = bucket.resets_at.map(|reset| (reset - now).num_seconds());
         }
 
-        Some(snapshot)
+        Some((snapshot, duplicates))
     }
 
     /// Write `snapshot` atomically to disk.
     pub fn write(&self, snapshot: &QuotaSnapshot) -> Result<()> {
+        self.write_with_duplicates(snapshot, &[])
+    }
+
+    /// Write `snapshot` and the duplicate readings it dropped atomically to disk.
+    pub fn write_with_duplicates(
+        &self,
+        snapshot: &QuotaSnapshot,
+        duplicates: &[QuotaBucket],
+    ) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let payload = serde_json::to_string_pretty(snapshot)?;
+        let payload = serde_json::to_string_pretty(&CacheFileRef {
+            snapshot,
+            duplicate_buckets: duplicates,
+        })?;
         let file_name = self
             .path
             .file_name()
@@ -122,6 +167,43 @@ mod tests {
             alerts: vec![],
             provider_errors: vec![],
         }
+    }
+
+    #[test]
+    fn test_cache_keeps_duplicates_beside_the_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("quota-snapshot.json");
+        let cache = QuotaCache::new(path.clone());
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let snap = sample_snapshot(t0, t0 + Duration::days(6));
+        let mut dup = snap.buckets[0].clone();
+        dup.id = "dup".to_string();
+        cache.write_with_duplicates(&snap, &[dup]).unwrap();
+
+        // The document still parses as a plain snapshot.
+        let plain: QuotaSnapshot =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(plain.buckets.len(), 1);
+
+        let (hit, dups) = cache
+            .read_fresh_with_duplicates(t0 + Duration::seconds(30), 60)
+            .unwrap();
+        assert_eq!(hit.buckets.len(), 1);
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].id, "dup");
+        assert_eq!(dups[0].resets_in_secs, Some(6 * 86_400 - 30));
+
+        // A cache written without duplicates has none.
+        cache.write(&snap).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("duplicate_buckets")
+        );
+        let (_, dups) = cache
+            .read_fresh_with_duplicates(t0 + Duration::seconds(30), 60)
+            .unwrap();
+        assert!(dups.is_empty());
     }
 
     #[test]

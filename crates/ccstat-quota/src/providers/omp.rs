@@ -443,14 +443,23 @@ struct OmpMetadata {
     subscription_plan: Option<String>,
     #[serde(default)]
     plan_type: Option<String>,
-    #[serde(default)]
+    // Identity fields are only hashed into `account_key` (see `crate::account`). The org name
+    // is not read: it can carry an email, and display names come from config.
+    #[serde(default, deserialize_with = "lenient_string")]
     account_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     email: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     org_id: Option<String>,
-    #[serde(default)]
-    org_name: Option<String>,
+}
+
+/// An optional identity string: any other JSON type reads as absent rather than rejecting
+/// the whole response (other logins' quota rows included).
+fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -562,17 +571,14 @@ pub fn parse_omp_usage_json(
         let metadata = report.metadata.unwrap_or_default();
         let suffix = credential_suffix(metadata.credential_id.as_deref(), ordinal);
         let account = format!("{upstream}-{suffix}");
+        let email = metadata.email.as_deref();
         let account_key = metadata
             .org_id
             .as_deref()
-            .and_then(account_key_from_org)
+            .and_then(|org| account_key_from_org(&upstream, org, email))
             .or_else(|| {
-                account_key_from_account(
-                    metadata.account_id.as_deref()?,
-                    metadata.email.as_deref()?,
-                )
+                account_key_from_account(&upstream, metadata.account_id.as_deref()?, email?)
             });
-        let account_name = non_empty(metadata.org_name.as_deref());
         let plan_type = [
             metadata.subscription_plan,
             metadata.plan,
@@ -722,7 +728,6 @@ pub fn parse_omp_usage_json(
                 resets_at,
                 credits_balance,
                 plan_type: plan_type.clone(),
-                account_name: account_name.clone(),
                 account_key: account_key.clone(),
                 source: OMP_SOURCE.to_string(),
                 observed_at: now,
@@ -1139,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn org_name_and_hashed_account_key_from_metadata() {
+    fn hashed_account_key_from_metadata() {
         let buckets = parse_omp_usage_json(SAMPLE_OMP_JSON, now()).unwrap();
         let first = buckets
             .iter()
@@ -1149,26 +1154,43 @@ mod tests {
             .iter()
             .find(|b| b.account == "anthropic-99")
             .unwrap();
-        assert_eq!(first.account_name.as_deref(), Some("Fake Org_1"));
-        assert_eq!(second.account_name.as_deref(), Some("Fake Org 2"));
         assert_eq!(
             first.account_key,
-            crate::account::account_key_from_org("org-fake-uuid-1")
+            crate::account::account_key_from_org(
+                "anthropic",
+                "org-fake-uuid-1",
+                Some("fake@example.com")
+            )
         );
         assert_ne!(first.account_key, second.account_key);
         for b in &buckets {
             let key = b.account_key.as_deref().unwrap_or_default();
             assert!(!key.contains("fake"), "{key}");
         }
-        // No orgId/orgName: fall back to accountId+email, or null when either is missing.
+        // No orgId: fall back to accountId+email, or null when either is missing.
         let json = r#"{"reports":[
           {"provider":"anthropic","metadata":{"accountId":"a1","email":"E@x.io"},"limits":[{"id":"anthropic:5h","window":{"id":"5h"},"amount":{"usedFraction":0.5,"unit":"percent"}}]},
           {"provider":"anthropic","metadata":{"accountId":"a1"},"limits":[{"id":"anthropic:5h","window":{"id":"5h"},"amount":{"usedFraction":0.5,"unit":"percent"}}]}
         ]}"#;
         let b = parse_omp_usage_json(json, now()).unwrap();
         assert!(b[0].account_key.as_deref().unwrap().starts_with("acct:"));
-        assert!(b[0].account_name.is_none());
         assert!(b[1].account_key.is_none());
+    }
+
+    #[test]
+    fn malformed_identity_metadata_reads_as_absent() {
+        let json = r#"{"reports":[
+          {"provider":"anthropic","metadata":{"accountId":42,"email":null,"orgId":{"x":1},"credentialId":7},"limits":[{"id":"anthropic:5h","window":{"id":"5h"},"amount":{"usedFraction":0.5,"unit":"percent"}}]},
+          {"provider":"openai-codex","metadata":{"orgId":"org-1"},"limits":[{"id":"codex:5h","window":{"id":"5h"},"amount":{"usedFraction":0.25,"unit":"percent"}}]}
+        ]}"#;
+        let b = parse_omp_usage_json(json, now()).unwrap();
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].account, "anthropic-7");
+        assert!(b[0].account_key.is_none());
+        assert_eq!(
+            b[1].account_key,
+            crate::account::account_key_from_org("openai-codex", "org-1", None)
+        );
     }
 
     #[test]
