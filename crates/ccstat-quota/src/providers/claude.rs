@@ -98,6 +98,40 @@ impl ClaudeQuotaProvider {
             .filter(|v| !v.is_empty())
     }
 
+    /// `account_key` of the Claude Code login, from `oauthAccount.organizationUuid` in
+    /// `~/.claude.json` (the same org id `omp usage` reports as `orgId`).
+    ///
+    /// Only trusted when the token came from Claude Code's own login store; an
+    /// env/config-supplied token may belong to a different org, so those get no key.
+    fn claude_code_account_key(&self) -> Option<String> {
+        let overridden = self.config.credentials_path.is_some()
+            || self.config.oauth_token.is_some()
+            || self.config.oauth_token_env.is_some()
+            || self
+                .lookup_non_empty_env("CLAUDE_CODE_OAUTH_TOKEN")
+                .is_some();
+        if overridden {
+            return None;
+        }
+        let path = self.home_dir.as_ref()?.join(".claude.json");
+        let contents = std::fs::read_to_string(path).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&contents).ok()?;
+        let org = value
+            .get("oauthAccount")?
+            .get("organizationUuid")?
+            .as_str()?;
+        crate::account::account_key_from_org(org)
+    }
+
+    /// Stamp the Claude Code login's `account_key` on OAuth buckets (live or last good).
+    fn apply_account_key(&self, buckets: &mut [RawQuotaBucket]) {
+        if let Some(key) = self.claude_code_account_key() {
+            for b in buckets {
+                b.account_key = Some(key.clone());
+            }
+        }
+    }
+
     fn should_attempt_oauth(&self) -> bool {
         self.config.use_oauth_api
             || self
@@ -363,7 +397,8 @@ impl QuotaProvider for ClaudeQuotaProvider {
 
             match resolved {
                 Ok(Some(token)) => match self.fetch_oauth_direct(now, &token).await {
-                    Ok(buckets) if !buckets.is_empty() => {
+                    Ok(mut buckets) if !buckets.is_empty() => {
+                        self.apply_account_key(&mut buckets);
                         self.write_last_good(&buckets);
                         outcome.buckets = buckets;
                         return outcome;
@@ -386,8 +421,11 @@ impl QuotaProvider for ClaudeQuotaProvider {
             }
 
             if !outcome.errors.is_empty() {
-                let last_good = self.read_last_good(now);
+                // The last good snapshot may predate account keys; key it now so dedupe against
+                // the same org's OMP buckets still holds while the live read is failing.
+                let mut last_good = self.read_last_good(now);
                 if !last_good.is_empty() {
+                    self.apply_account_key(&mut last_good);
                     outcome.buckets = last_good;
                     return outcome;
                 }
@@ -889,6 +927,8 @@ pub fn parse_claude_oauth_usage_json(
             plan_type: plan.clone(),
             source: source.to_string(),
             observed_at: now,
+            account_name: None,
+            account_key: None,
         });
     }
 
@@ -1082,6 +1122,8 @@ pub fn scan_local_claude_5h_block(
         plan_type: Some("est".to_string()),
         source: CLAUDE_LOCAL_BLOCK_SOURCE.to_string(),
         observed_at: now,
+        account_name: None,
+        account_key: None,
     }]
 }
 
@@ -1091,6 +1133,39 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn claude_code_account_key_hashes_org_uuid_and_skips_overridden_tokens() {
+        let home = TempDir::new().unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            r#"{"oauthAccount":{"organizationUuid":"org-fake-uuid-1"}}"#,
+        )
+        .unwrap();
+        let provider = ClaudeQuotaProvider::with_env_and_clock(
+            ClaudeQuotaConfig::default(),
+            |_| None,
+            Utc::now,
+        )
+        .with_home_dir(Some(home.path().to_path_buf()));
+        assert_eq!(
+            provider.claude_code_account_key(),
+            crate::account::account_key_from_org("org-fake-uuid-1")
+        );
+
+        let with_env_token = ClaudeQuotaProvider::with_env_and_clock(
+            ClaudeQuotaConfig::default(),
+            |k| (k == "CLAUDE_CODE_OAUTH_TOKEN").then(|| "tok".to_string()),
+            Utc::now,
+        )
+        .with_home_dir(Some(home.path().to_path_buf()));
+        assert_eq!(with_env_token.claude_code_account_key(), None);
+
+        let no_file = provider
+            .clone()
+            .with_home_dir(Some(home.path().join("none")));
+        assert_eq!(no_file.claude_code_account_key(), None);
+    }
 
     async fn spawn_mock_http_server(
         status_line: &'static str,

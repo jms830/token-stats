@@ -33,6 +33,7 @@ import {
   formatSidebarPills,
   isEstimateBucket,
   parseQuotaSnapshot,
+  sortByAccountOrder,
   stateColorKey,
   stateShortTag,
   shortProviderLabel,
@@ -448,7 +449,7 @@ export default class TokenmaxxMod extends View {
     const p = props() ?? {};
     const nowMs = Date.now();
     const summary = classifySummary(this.snapshot, nowMs);
-    const buckets = this.snapshot?.buckets ?? [];
+    const buckets = sortByAccountOrder(this.snapshot?.buckets ?? []);
     const errors = this.snapshot?.provider_errors ?? [];
     const hasPush = summary.pushBuckets.length > 0 || summary.upgradeBuckets.length > 0;
     const promptText = this.snapshot ? buildKickoffPrompt(this.snapshot, nowMs) : "";

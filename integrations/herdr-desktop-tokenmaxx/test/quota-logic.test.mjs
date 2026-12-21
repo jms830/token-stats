@@ -265,3 +265,37 @@ test("sidebar pills show every account once, naming OMP logins claude A/B and co
   // A lone login of a service gets no letter.
   assert.equal(shortProviderLabel(b("anthropic-98", "5h", 1, "on_pace"), [b("anthropic-98", "5h", 1, "on_pace")]), "claude");
 });
+
+test("account_name/account_short beat the A/B letters; null keeps old labels", () => {
+  const omp = (account) => ({ provider: "omp", account, window_label: "5h" });
+  const peers = [omp("anthropic-98"), omp("anthropic-99")];
+  assert.equal(shortProviderLabel(omp("anthropic-98"), peers), "claude A");
+  assert.equal(shortProviderLabel({ ...omp("anthropic-98"), account_name: null, account_short: null }, peers), "claude A");
+  const named = { ...omp("anthropic-98"), account_name: "Seer 1", account_short: "1" };
+  assert.equal(shortProviderLabel(named, peers), "claude Seer 1");
+  assert.equal(shortProviderLabel(named, peers, { compact: true }), "claude 1");
+  assert.equal(shortProviderLabel({ ...named, account_short: null }, peers, { compact: true }), "claude Seer 1");
+  assert.equal(shortProviderLabel({ ...named, group: "fable" }, peers), "claude Seer 1/fable");
+  // Non-OMP providers keep `provider:account`, or use the name when one is set.
+  assert.equal(shortProviderLabel({ provider: "cliproxy", account: "x" }), "cpa:x");
+  assert.equal(shortProviderLabel({ provider: "cliproxy", account: "x", account_name: "Hub" }), "cpa:Hub");
+});
+
+test("account_order sorts pills ahead of unordered accounts, ties keep current order", () => {
+  const mk = (id, order) => ({
+    id,
+    provider: "omp",
+    account: id,
+    window_label: "5h",
+    remaining_pct: 50,
+    account_order: order,
+    pacing: { state: "on_pace" },
+  });
+  const snap = { buckets: [mk("a", null), mk("b", 2), mk("c", 1), mk("d", null), mk("e", 2)] };
+  assert.deepEqual(
+    formatSidebarPills(snap, 5).map((p) => p.id),
+    ["c", "b", "e", "a", "d"],
+  );
+  const unordered = { buckets: [mk("x", null), mk("y", null)] };
+  assert.deepEqual(formatSidebarPills(unordered, 5).map((p) => p.id), ["x", "y"]);
+});

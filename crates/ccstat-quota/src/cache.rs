@@ -105,6 +105,10 @@ mod tests {
                 plan_type: Some("pro".to_string()),
                 source: "local_codex_jsonl".to_string(),
                 fetched_at: generated_at,
+                account_name: None,
+                account_short: None,
+                account_order: None,
+                account_key: None,
                 pacing: PacingMetrics {
                     time_elapsed_pct: Some(20.0),
                     time_remaining_pct: Some(80.0),

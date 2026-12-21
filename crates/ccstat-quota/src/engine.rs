@@ -1,5 +1,6 @@
 //! Quota collection orchestrator combining providers, pacing math, and caching.
 
+use crate::account::resolve_accounts;
 use crate::alerts::{AlertStore, dispatch_alert_webhook};
 use crate::cache::QuotaCache;
 use crate::config::QuotaConfig;
@@ -137,12 +138,18 @@ impl QuotaEngine {
                     resets_in_secs,
                     credits_balance: raw.credits_balance,
                     plan_type: raw.plan_type,
+                    account_name: raw.account_name,
+                    account_short: None,
+                    account_order: None,
+                    account_key: raw.account_key,
                     source: raw.source,
                     fetched_at: raw.observed_at,
                     pacing,
                 });
             }
         }
+
+        let mut buckets = resolve_accounts(buckets, &self.config.accounts);
 
         buckets.sort_by(|a, b| {
             a.provider
@@ -278,6 +285,8 @@ mod tests {
                 plan_type: None,
                 source: "mock".to_string(),
                 observed_at: self.resets_at - Duration::hours(1),
+                account_name: None,
+                account_key: None,
             }])
         }
     }
@@ -297,6 +306,99 @@ mod tests {
                 retryable: true,
             })
         }
+    }
+
+    struct KeyedProvider {
+        kind: QuotaProviderKind,
+        account: &'static str,
+        key: &'static str,
+        name: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl QuotaProvider for KeyedProvider {
+        fn kind(&self) -> QuotaProviderKind {
+            self.kind
+        }
+
+        async fn fetch(&self) -> std::result::Result<Vec<RawQuotaBucket>, ProviderQuotaError> {
+            Ok(vec![RawQuotaBucket {
+                id: format!("{}:{}:5h", self.kind.as_str(), self.account),
+                provider: self.kind.as_str().to_string(),
+                account: self.account.to_string(),
+                group: None,
+                window_label: "5h".to_string(),
+                window_minutes: Some(300),
+                used_pct: 10.0,
+                resets_at: None,
+                credits_balance: None,
+                plan_type: None,
+                source: "mock".to_string(),
+                observed_at: Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap(),
+                account_name: self.name.map(str::to_string),
+                account_key: crate::account::account_key_from_org(self.key),
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn test_engine_dedupes_hides_and_names_accounts() {
+        let dir = TempDir::new().unwrap();
+        let shared = crate::account::account_key_from_org("org-shared").unwrap();
+        let mut accounts = std::collections::BTreeMap::new();
+        accounts.insert(
+            shared.clone(),
+            crate::account::AccountConfig {
+                short: Some("S".to_string()),
+                order: Some(3),
+                ..Default::default()
+            },
+        );
+        accounts.insert(
+            "omp:anthropic-99".to_string(),
+            crate::account::AccountConfig {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let cfg = QuotaConfig {
+            cache_path: Some(dir.path().join("cache.json")),
+            accounts,
+            ..QuotaConfig::default()
+        };
+        let engine = QuotaEngine::with_providers(
+            cfg,
+            vec![
+                Box::new(KeyedProvider {
+                    kind: QuotaProviderKind::Claude,
+                    account: "default",
+                    key: "org-shared",
+                    name: None,
+                }),
+                Box::new(KeyedProvider {
+                    kind: QuotaProviderKind::Omp,
+                    account: "anthropic-98",
+                    key: "org-shared",
+                    name: Some("Shared Org"),
+                }),
+                Box::new(KeyedProvider {
+                    kind: QuotaProviderKind::Omp,
+                    account: "anthropic-99",
+                    key: "org-other",
+                    name: Some("Other Org"),
+                }),
+            ],
+        );
+        let now = Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let snap = engine.collect_at(None, true, now).await.unwrap();
+        assert_eq!(snap.buckets.len(), 1, "{:?}", snap.buckets);
+        let b = &snap.buckets[0];
+        assert_eq!(b.provider, "omp");
+        assert_eq!(b.account, "anthropic-98");
+        assert_eq!(b.account_name.as_deref(), Some("Shared Org"));
+        assert_eq!(b.account_short.as_deref(), Some("S"));
+        assert_eq!(b.account_order, Some(3));
+        assert_eq!(b.account_key.as_deref(), Some(shared.as_str()));
     }
 
     #[tokio::test]

@@ -146,29 +146,59 @@ function ompService(account) {
 }
 
 /**
- * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
- * so two OMP logins of one service read `claude A` / `claude B` (ordered by account).
+ * Configured/upstream account name (`account_name`), or the compact badge (`account_short`)
+ * when `compact` and one is set. `null` when ccstat reported neither.
  */
-export function shortProviderLabel(bucket, peers = null) {
+export function accountLabel(bucket, { compact = false } = {}) {
+  const clean = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  const name = clean(bucket?.account_name);
+  return compact ? (clean(bucket?.account_short) ?? name) : name;
+}
+
+/** Stable sort by `account_order` (lower first, unset last); ties keep the current order. */
+export function sortByAccountOrder(buckets) {
+  const order = (b) => (Number.isFinite(b?.account_order) ? b.account_order : Number.POSITIVE_INFINITY);
+  return buckets
+    .map((b, i) => [b, i])
+    .sort(([a, ai], [b, bi]) => {
+      const oa = order(a);
+      const ob = order(b);
+      return oa === ob ? ai - bi : oa < ob ? -1 : 1;
+    })
+    .map(([b]) => b);
+}
+
+/**
+ * Short display label for a provider bucket. Pass the snapshot's buckets as `peers`
+ * so two unnamed OMP logins of one service read `claude A` / `claude B` (ordered by
+ * account). A ccstat `account_name` (or `account_short` when `compact`) wins over the letter.
+ */
+export function shortProviderLabel(bucket, peers = null, { compact = false } = {}) {
   const prov = String(bucket?.provider || "quota");
   const service = prov === "omp" ? ompService(bucket?.account) : null;
+  const named = accountLabel(bucket, { compact });
   let base;
   let acct = "";
   if (service) {
     base = OMP_SERVICE_NAMES[service] ?? service;
-    const accounts = [
-      ...new Set(
-        (Array.isArray(peers) ? peers : [])
-          .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
-          .map((p) => String(p.account)),
-      ),
-    ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    const idx = accounts.indexOf(String(bucket.account));
-    if (accounts.length > 1 && idx >= 0 && idx < 26) acct = ` ${String.fromCharCode(65 + idx)}`;
+    if (named) {
+      acct = ` ${named}`;
+    } else {
+      const accounts = [
+        ...new Set(
+          (Array.isArray(peers) ? peers : [])
+            .filter((p) => p?.provider === "omp" && ompService(p.account) === service)
+            .map((p) => String(p.account)),
+        ),
+      ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const idx = accounts.indexOf(String(bucket.account));
+      if (accounts.length > 1 && idx >= 0 && idx < 26) acct = ` ${String.fromCharCode(65 + idx)}`;
+    }
   } else {
     base = prov === "antigravity" ? "agy" : prov === "cliproxy" ? "cpa" : prov;
-    acct =
-      bucket?.account && bucket.account !== "default" && bucket.account !== bucket.provider
+    acct = named
+      ? `:${named}`
+      : bucket?.account && bucket.account !== "default" && bucket.account !== bucket.provider
         ? `:${bucket.account}`
         : "";
   }
@@ -304,13 +334,13 @@ export function formatSidebarPills(snapshot, maxItems = 3, nowMs = Date.now()) {
     seen.add(key);
     return true;
   });
-  return perAccount.slice(0, Math.max(1, maxItems)).map((b) => {
+  return sortByAccountOrder(perAccount).slice(0, Math.max(1, maxItems)).map((b) => {
     const state = b?.pacing?.state || "unknown";
     const known = clampPctOrNull(b?.remaining_pct);
     const pct = known === null ? null : Math.round(known);
     return {
       id: b?.id || `${b?.provider}-${b?.window_label}`,
-      label: `${shortProviderLabel(b, buckets)} ${b?.window_label || ""}`.trim(),
+      label: `${shortProviderLabel(b, buckets, { compact: true })} ${b?.window_label || ""}`.trim(),
       pct,
       pctText: formatPctText(known),
       resetText: formatCountdown(b?.resets_in_secs, b?.resets_at ?? null, nowMs),

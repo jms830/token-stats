@@ -260,6 +260,10 @@ mod tests {
             plan_type: None,
             source: "test".to_string(),
             fetched_at: now,
+            account_name: None,
+            account_short: None,
+            account_order: None,
+            account_key: None,
             pacing,
         }
     }

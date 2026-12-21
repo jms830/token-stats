@@ -1,5 +1,6 @@
 //! Quota configuration loading with safe defaults and zero secret exposure.
 
+use crate::account::AccountConfig;
 use crate::pacing::PacingThresholds;
 use ccstat_core::error::{CcstatError, Result};
 use serde::{Deserialize, Serialize};
@@ -318,6 +319,8 @@ pub struct QuotaConfig {
     pub omp: OmpQuotaConfig,
     pub alerts: AlertConfig,
     pub t3code: T3CodeConfig,
+    /// Per-account name/short/order/hidden overrides keyed by `account_key` or `provider:account`.
+    pub accounts: BTreeMap<String, AccountConfig>,
 }
 
 impl Default for QuotaConfig {
@@ -334,6 +337,7 @@ impl Default for QuotaConfig {
             omp: OmpQuotaConfig::default(),
             alerts: AlertConfig::default(),
             t3code: T3CodeConfig::default(),
+            accounts: BTreeMap::new(),
         }
     }
 }
@@ -419,15 +423,25 @@ impl QuotaConfig {
         })?;
 
         if let Some(quota) = wrapper.quota {
-            return Ok(quota);
+            return Self::validated(quota, path);
         }
 
-        toml::from_str::<QuotaConfig>(contents).map_err(|e| {
+        let cfg = toml::from_str::<QuotaConfig>(contents).map_err(|e| {
             CcstatError::Config(format!(
                 "Failed to decode quota config {}: {e}",
                 path.display()
             ))
-        })
+        })?;
+        Self::validated(cfg, path)
+    }
+
+    fn validated(cfg: Self, path: &Path) -> Result<Self> {
+        for (key, account) in &cfg.accounts {
+            account.validate(key).map_err(|e| {
+                CcstatError::Config(format!("Invalid quota config {}: {e}", path.display()))
+            })?;
+        }
+        Ok(cfg)
     }
 }
 
@@ -721,6 +735,46 @@ webhook_timeout_secs = 4
             Some("ALERT_HOOK_SECRET")
         );
         assert_eq!(cfg.alerts.webhook_timeout_secs, 4);
+    }
+
+    #[test]
+    fn test_parse_accounts_by_key_and_provider_account() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[quota.accounts."org:0123456789ab"]
+name = "Seer 1"
+short = "1"
+order = 1
+hidden = false
+
+[quota.accounts."omp:anthropic-99"]
+hidden = true
+"#,
+        )
+        .unwrap();
+        let cfg = QuotaConfig::load(Some(&path)).unwrap();
+        let by_key = &cfg.accounts["org:0123456789ab"];
+        assert_eq!(by_key.name.as_deref(), Some("Seer 1"));
+        assert_eq!(by_key.short.as_deref(), Some("1"));
+        assert_eq!(by_key.order, Some(1));
+        assert!(!by_key.hidden);
+        assert!(cfg.accounts["omp:anthropic-99"].hidden);
+    }
+
+    #[test]
+    fn test_accounts_unknown_field_and_bad_short_are_errors() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[quota.accounts.\"org:x\"]\nnmae = \"typo\"\n").unwrap();
+        let err = QuotaConfig::load(Some(&path)).unwrap_err().to_string();
+        assert!(err.contains("nmae"), "{err}");
+
+        std::fs::write(&path, "[quota.accounts.\"org:x\"]\nshort = \"toolong\"\n").unwrap();
+        let err = QuotaConfig::load(Some(&path)).unwrap_err().to_string();
+        assert!(err.contains("short"), "{err}");
     }
 
     #[test]
