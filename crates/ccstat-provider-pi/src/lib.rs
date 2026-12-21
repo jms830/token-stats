@@ -5,4 +5,4 @@
 
 pub mod data_loader;
 
-pub use data_loader::{DataLoader, OmpDataLoader, ResolvedLoaders, resolve_overlap};
+pub use data_loader::{CopyLedger, DataLoader, OmpDataLoader, ResolvedLoaders, resolve_overlap};

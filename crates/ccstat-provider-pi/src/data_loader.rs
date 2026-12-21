@@ -21,12 +21,13 @@
 
 use async_trait::async_trait;
 use ccstat_core::error::{CcstatError, Result};
+use ccstat_core::filters::UsageFilter;
 use ccstat_core::provider::ProviderDataLoader;
 use ccstat_core::types::{ISOTimestamp, ModelName, SessionId, TokenCounts, UsageEntry};
 use chrono::DateTime;
 use futures::stream::Stream;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -56,10 +57,52 @@ fn sessions_dir_for(env_var: &str, home_subdir: &str, label: &str) -> Result<Pat
     Ok(sessions_dir)
 }
 
-/// Dedupe keys shared by the Pi and OMP loaders when one root is inside the
-/// other, so an entry copied across the two walks is counted once. The `all`
-/// report consumes the Pi stream before the OMP one, so Pi's copy wins.
-type SharedSeen = Arc<Mutex<HashSet<DedupeKey>>>;
+/// Report-scoped copy detection between the Pi and OMP loaders of one `all`
+/// report, so an entry copied from one tree into the other is counted once.
+///
+/// The Pi loader runs first and *stages* the keys of the entries it reports
+/// (those the report filter keeps, see [`DataLoader::stage_copies_matching`]).
+/// Only once Pi's report has succeeded does the caller [`commit`](Self::commit)
+/// them; the OMP loader then skips copies of committed entries. A Pi report
+/// that fails, or a Pi copy the filter drops, therefore never hides OMP's copy.
+#[derive(Clone, Default)]
+pub struct CopyLedger(Arc<Mutex<LedgerState>>);
+
+#[derive(Default)]
+struct LedgerState {
+    staged: HashSet<DedupeKey>,
+    committed: HashSet<DedupeKey>,
+}
+
+impl CopyLedger {
+    /// Publish what Pi staged; call after Pi's report succeeded, before OMP loads.
+    pub fn commit(&self) {
+        let mut state = self.lock();
+        let staged = std::mem::take(&mut state.staged);
+        state.committed.extend(staged);
+    }
+
+    fn stage(&self, key: DedupeKey) {
+        self.lock().staged.insert(key);
+    }
+
+    fn committed(&self) -> HashSet<DedupeKey> {
+        self.lock().committed.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A loader's part in copy detection across the Pi and OMP walks.
+enum Copies<'a> {
+    None,
+    /// Pi: stage keys of reported entries (all of them without a filter).
+    Stage(&'a CopyLedger, Option<&'a UsageFilter>),
+    /// OMP: skip entries whose keys Pi committed.
+    Skip(&'a CopyLedger),
+}
 
 /// Data loader for Pi usage data.
 pub struct DataLoader {
@@ -67,7 +110,8 @@ pub struct DataLoader {
     /// OMP's sessions root when it sits inside this one: its project
     /// directories are left to the OMP loader.
     exclude: Option<PathBuf>,
-    shared_seen: Option<SharedSeen>,
+    copy_ledger: Option<CopyLedger>,
+    copy_filter: Option<UsageFilter>,
 }
 
 #[async_trait]
@@ -76,17 +120,17 @@ impl ProviderDataLoader for DataLoader {
         Ok(DataLoader {
             sessions_dir: sessions_dir_for("PI_AGENT_DIR", ".pi", "Pi")?,
             exclude: None,
-            shared_seen: None,
+            copy_ledger: None,
+            copy_filter: None,
         })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
-        load_sessions(
-            &self.sessions_dir,
-            self.exclude.as_deref(),
-            "pi",
-            self.shared_seen.clone(),
-        )
+        let copies = match &self.copy_ledger {
+            Some(ledger) => Copies::Stage(ledger, self.copy_filter.as_ref()),
+            None => Copies::None,
+        };
+        load_sessions(&self.sessions_dir, self.exclude.as_deref(), "pi", copies)
     }
 }
 
@@ -95,12 +139,18 @@ impl DataLoader {
     pub fn sessions_dir(&self) -> &Path {
         &self.sessions_dir
     }
+
+    /// Stage for the [`CopyLedger`] only entries `filter` keeps, i.e. the ones
+    /// the report actually counts. No effect without a ledger.
+    pub fn stage_copies_matching(&mut self, filter: UsageFilter) {
+        self.copy_filter = Some(filter);
+    }
 }
 
 /// Data loader for oh-my-pi usage data (`~/.omp/agent`, override `OMP_AGENT_DIR`).
 pub struct OmpDataLoader {
     sessions_dir: PathBuf,
-    shared_seen: Option<SharedSeen>,
+    copy_ledger: Option<CopyLedger>,
 }
 
 #[async_trait]
@@ -108,12 +158,16 @@ impl ProviderDataLoader for OmpDataLoader {
     async fn new() -> Result<Self> {
         Ok(OmpDataLoader {
             sessions_dir: sessions_dir_for("OMP_AGENT_DIR", ".omp", "oh-my-pi")?,
-            shared_seen: None,
+            copy_ledger: None,
         })
     }
 
     fn load_entries(&self) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + '_>> {
-        load_sessions(&self.sessions_dir, None, "omp", self.shared_seen.clone())
+        let copies = match &self.copy_ledger {
+            Some(ledger) => Copies::Skip(ledger),
+            None => Copies::None,
+        };
+        load_sessions(&self.sessions_dir, None, "omp", copies)
     }
 }
 
@@ -130,6 +184,9 @@ pub struct ResolvedLoaders {
     /// `None` when OMP reads Pi's root (same directory, or Pi's inside OMP's).
     pub pi: Option<DataLoader>,
     pub omp: OmpDataLoader,
+    /// Copy detection shared by both loaders when both load; commit it once
+    /// Pi's report succeeded.
+    pub copies: Option<CopyLedger>,
     /// Human-readable note about an overlap that was resolved, for a warning.
     pub note: Option<&'static str>,
 }
@@ -146,25 +203,25 @@ pub struct ResolvedLoaders {
 ///   rather than `[pi] gpt-4o`), which can change their calculated cost.
 /// - OMP's root inside Pi's: Pi skips OMP's project directories, which the OMP
 ///   loader reads; files directly inside OMP's root sit above OMP's project
-///   level, so Pi keeps them. The two loaders share dedupe state, so an entry
-///   copied between the walks is counted once (Pi's copy, as Pi loads first).
+///   level, so Pi keeps them.
+///
+/// Whenever both loaders load (nested or separate roots), they share a
+/// [`CopyLedger`], so an entry copied between the walks is counted once:
+/// Pi's copy when Pi's report counted it, otherwise OMP's.
 ///
 /// Missing roots never overlap.
-pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLoaders {
+pub fn resolve_overlap(mut pi: DataLoader, omp: OmpDataLoader) -> ResolvedLoaders {
     let (Ok(pi_root), Ok(omp_root)) = (
         std::fs::canonicalize(&pi.sessions_dir),
         std::fs::canonicalize(&omp.sessions_dir),
     ) else {
-        return ResolvedLoaders {
-            pi: Some(pi),
-            omp,
-            note: None,
-        };
+        return both(pi, omp, None);
     };
     if pi_root == omp_root {
         return ResolvedLoaders {
             pi: None,
             omp,
+            copies: None,
             note: Some("pi and omp share one sessions directory; counting it once, under omp"),
         };
     }
@@ -172,20 +229,27 @@ pub fn resolve_overlap(mut pi: DataLoader, mut omp: OmpDataLoader) -> ResolvedLo
         return ResolvedLoaders {
             pi: None,
             omp,
+            copies: None,
             note: Some("pi sessions directory is inside omp's; counting it under omp"),
         };
     }
     let mut note = None;
     if omp_root.starts_with(&pi_root) {
-        let shared = SharedSeen::default();
         pi.exclude = Some(omp_root);
-        pi.shared_seen = Some(Arc::clone(&shared));
-        omp.shared_seen = Some(shared);
         note = Some("omp sessions directory is inside pi's; pi skips omp's projects");
     }
+    both(pi, omp, note)
+}
+
+/// Both loaders load, sharing one [`CopyLedger`].
+fn both(mut pi: DataLoader, mut omp: OmpDataLoader, note: Option<&'static str>) -> ResolvedLoaders {
+    let ledger = CopyLedger::default();
+    pi.copy_ledger = Some(ledger.clone());
+    omp.copy_ledger = Some(ledger.clone());
     ResolvedLoaders {
         pi: Some(pi),
         omp,
+        copies: Some(ledger),
         note,
     }
 }
@@ -201,13 +265,13 @@ fn excluded_walk_path(sessions_dir: &Path, exclude: Option<&Path>) -> Option<Pat
 }
 
 /// Stream every usage entry under `sessions_dir` (skipping the subdirectories
-/// of `exclude`), tagging models `[tool] name`. With `shared_seen`, entries
-/// already counted by the other loader are skipped and new keys are shared.
+/// of `exclude`), tagging models `[tool] name`, taking part in cross-loader
+/// copy detection as `copies` says.
 fn load_sessions<'a>(
     sessions_dir: &'a Path,
     exclude: Option<&'a Path>,
     tool: &'a str,
-    shared_seen: Option<SharedSeen>,
+    copies: Copies<'a>,
 ) -> Pin<Box<dyn Stream<Item = Result<UsageEntry>> + Send + 'a>> {
     Box::pin(async_stream::try_stream! {
         if !sessions_dir.exists() {
@@ -248,10 +312,11 @@ fn load_sessions<'a>(
         // A forked or relocated session copies earlier entries into another file.
         // Files are visited in sorted path order, so the first copy by path wins
         // the session/project attribution; later identical copies are skipped.
-        let mut seen: HashSet<DedupeKey> = shared_seen
-            .as_ref()
-            .map(|s| lock_seen(s).clone())
-            .unwrap_or_default();
+        // OMP starts from what Pi's successful report committed.
+        let mut seen: HashSet<DedupeKey> = match &copies {
+            Copies::Skip(ledger) => ledger.committed(),
+            _ => HashSet::new(),
+        };
         for path in jsonl_files {
             let (project, session_id) = session_location(sessions_dir, &path);
 
@@ -259,11 +324,13 @@ fn load_sessions<'a>(
                 parse_session_file(&path, &session_id, project.as_deref(), tool, &seen).await;
             match entries {
                 Ok((parsed, keys)) => {
-                    if let Some(shared) = &shared_seen {
-                        lock_seen(shared).extend(keys.iter().cloned());
-                    }
                     seen.extend(keys);
-                    for entry in parsed {
+                    for (entry, key) in parsed {
+                        if let (Copies::Stage(ledger, filter), Some(key)) = (&copies, key)
+                            && filter.is_none_or(|f| f.matches(&entry))
+                        {
+                            ledger.stage(key);
+                        }
                         yield entry;
                     }
                 }
@@ -273,10 +340,6 @@ fn load_sessions<'a>(
             }
         }
     })
-}
-
-fn lock_seen(shared: &SharedSeen) -> std::sync::MutexGuard<'_, HashSet<DedupeKey>> {
-    shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Project and session for a file under `sessions_dir`: the first two path
@@ -317,48 +380,42 @@ struct PiEntry {
     message: Option<PiMessage>,
 }
 
-/// OMP-only fields, read in a separate lenient pass so Pi's own schema (and
-/// what `ccstat pi` counts) stays exactly as before. A line this pass cannot
-/// read just has no OMP metadata.
-#[derive(Default, Deserialize)]
+/// OMP-only fields, read in a separate pass so Pi's own schema (and what
+/// `ccstat pi` counts) stays exactly as before. Each field is read on its own,
+/// so an odd-shaped one (say `"usage":"n/a"`) never erases the others, and a
+/// repeated key keeps its last value, as serde_json's `Value` does.
+#[derive(Default)]
 struct OmpMeta {
-    #[serde(default, rename = "type", deserialize_with = "lenient_string")]
     entry_type: Option<String>,
     /// Top-level fields of a `model_usage` record (an auxiliary model call
     /// such as title generation or compaction, outside the transcript).
-    #[serde(default, deserialize_with = "lenient_string")]
     provider: Option<String>,
-    #[serde(default, deserialize_with = "lenient_string")]
     model: Option<String>,
-    #[serde(default)]
     usage: Option<PiUsage>,
-    #[serde(default)]
-    message: Option<Box<serde_json::value::RawValue>>,
+    /// `message.provider`, when `message` is an object holding a string there.
+    message_provider: Option<String>,
 }
+
+type RawFields<'a> = HashMap<String, &'a serde_json::value::RawValue>;
 
 impl OmpMeta {
     fn parse(line: &str) -> Self {
-        serde_json::from_str(line).unwrap_or_default()
+        let Ok(fields) = serde_json::from_str::<RawFields<'_>>(line) else {
+            return Self::default();
+        };
+        let field = |name: &str| fields.get(name).map(|raw| raw.get());
+        let string = |name: &str| field(name).and_then(|raw| serde_json::from_str(raw).ok());
+        OmpMeta {
+            entry_type: string("type"),
+            provider: string("provider"),
+            model: string("model"),
+            usage: field("usage").and_then(|raw| serde_json::from_str(raw).ok()),
+            message_provider: field("message").and_then(|raw| {
+                let message = serde_json::from_str::<RawFields<'_>>(raw).ok()?;
+                serde_json::from_str(message.get("provider")?.get()).ok()
+            }),
+        }
     }
-
-    /// `message.provider` when `message` is an object holding a string there.
-    fn message_provider(&self) -> Option<String> {
-        let message = self.message.as_ref()?;
-        let fields: std::collections::HashMap<String, &serde_json::value::RawValue> =
-            serde_json::from_str(message.get()).ok()?;
-        serde_json::from_str(fields.get("provider")?.get()).ok()
-    }
-}
-
-/// A string, or `None` for any other JSON value, so an odd-shaped optional
-/// field never fails the whole entry. The value is captured raw first, so even
-/// a number serde_json cannot represent (`1e400`) is tolerated.
-fn lenient_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-    Ok(serde_json::from_str(raw.get()).ok())
 }
 
 /// Accept a string or numeric id; anything else is treated as no id rather
@@ -393,29 +450,34 @@ struct ModelCall<'a> {
     usage: &'a PiUsage,
 }
 
-/// The model call a line records: an OMP `model_usage` record (only when `meta`
-/// was read, i.e. for OMP), else an assistant `message`.
-fn model_call<'a>(entry: &'a PiEntry, meta: &'a OmpMeta) -> Option<ModelCall<'a>> {
+/// The model calls a line records, each judged on its own: an OMP
+/// `model_usage` record's top-level usage (only when `meta` was read, i.e. for
+/// OMP), and an assistant `message`, exactly as Pi reads it. A line carrying
+/// both yields both, so OMP always counts what Pi would.
+fn model_calls<'a>(entry: &'a PiEntry, meta: &'a OmpMeta) -> Vec<ModelCall<'a>> {
+    let mut calls = Vec::with_capacity(1);
     if meta.entry_type.as_deref() == Some("model_usage")
         && let Some(usage) = meta.usage.as_ref()
     {
-        return Some(ModelCall {
+        calls.push(ModelCall {
             kind: RecordKind::ModelUsage,
             provider: meta.provider.clone(),
             model: meta.model.as_deref(),
             usage,
         });
     }
-    let message = entry.message.as_ref()?;
-    if message.role.as_deref() != Some("assistant") {
-        return None;
+    if let Some(message) = entry.message.as_ref()
+        && message.role.as_deref() == Some("assistant")
+        && let Some(usage) = message.usage.as_ref()
+    {
+        calls.push(ModelCall {
+            kind: RecordKind::Message,
+            provider: meta.message_provider.clone(),
+            model: message.model.as_deref(),
+            usage,
+        });
     }
-    Some(ModelCall {
-        kind: RecordKind::Message,
-        provider: meta.message_provider(),
-        model: message.model.as_deref(),
-        usage: message.usage.as_ref()?,
-    })
+    calls
 }
 
 /// Display/pricing model name. OMP keeps the provider (`[omp] github-copilot/gpt-4o`)
@@ -488,11 +550,32 @@ enum Canon {
     BigInt(String),
     Str(String),
     Array(Vec<Canon>),
-    /// In document order; repeated keys are all kept.
-    Object(Vec<(String, Canon)>),
+    /// A repeated key keeps its last value, as serde_json's `Value` does, so a
+    /// copy re-serialized through it still matches. Overwritten values holding
+    /// a [`Canon::BigInt`] are kept as evidence (with their key, in document
+    /// order): they are information serde_json-based tools never saw anyway.
+    Object {
+        fields: Vec<(String, Canon)>,
+        overwritten: Vec<(String, Canon)>,
+    },
 }
 
 impl Canon {
+    fn has_big_int(&self) -> bool {
+        match self {
+            Canon::BigInt(_) => true,
+            Canon::Array(items) => items.iter().any(Canon::has_big_int),
+            Canon::Object {
+                fields,
+                overwritten,
+            } => fields
+                .iter()
+                .chain(overwritten)
+                .any(|(_, value)| value.has_big_int()),
+            _ => false,
+        }
+    }
+
     fn hash<H: Hasher>(&self, h: &mut H) {
         match self {
             Canon::Null => 0u8.hash(h),
@@ -503,12 +586,20 @@ impl Canon {
                 (4u8, items.len()).hash(h);
                 items.iter().for_each(|item| item.hash(h));
             }
-            Canon::Object(fields) => {
+            Canon::Object {
+                fields,
+                overwritten,
+            } => {
                 (5u8, fields.len()).hash(h);
-                // Stable sort: repeated keys keep their document order.
+                // Keys are unique here.
                 let mut sorted: Vec<&(String, Canon)> = fields.iter().collect();
-                sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 for (key, value) in sorted {
+                    key.hash(h);
+                    value.hash(h);
+                }
+                overwritten.len().hash(h);
+                for (key, value) in overwritten {
                     key.hash(h);
                     value.hash(h);
                 }
@@ -648,14 +739,30 @@ impl<'de> serde::de::Visitor<'de> for CanonSeed<'_, '_> {
         self,
         mut map: A,
     ) -> std::result::Result<Canon, A::Error> {
-        let mut fields = Vec::new();
+        let mut fields: Vec<(String, Canon)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut overwritten = Vec::new();
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value_seed(CanonSeed {
                 literals: &mut *self.literals,
             })?;
-            fields.push((key, value));
+            match index.get(&key) {
+                Some(&i) => {
+                    let old = std::mem::replace(&mut fields[i].1, value);
+                    if old.has_big_int() {
+                        overwritten.push((key, old));
+                    }
+                }
+                None => {
+                    index.insert(key.clone(), fields.len());
+                    fields.push((key, value));
+                }
+            }
         }
-        Ok(Canon::Object(fields))
+        Ok(Canon::Object {
+            fields,
+            overwritten,
+        })
     }
 }
 
@@ -700,8 +807,9 @@ fn content_hash(line: &str, kind: RecordKind) -> Option<u64> {
     hash_json(raw)
 }
 
-/// Parse one session file. `seen` holds keys of entries already counted, so an
-/// entry copied into several files is counted once. The file's own new keys
+/// Parse one session file into entries, each with its copy key (if it has
+/// one). `seen` holds keys of entries already counted, so an entry copied into
+/// several files is counted once. The file's own new keys
 /// are returned for the caller to commit only after the whole file was read,
 /// so a file that fails midway leaves no keys behind to suppress healthy
 /// copies elsewhere.
@@ -711,7 +819,7 @@ async fn parse_session_file(
     project: Option<&str>,
     tool: &str,
     seen: &HashSet<DedupeKey>,
-) -> Result<(Vec<UsageEntry>, HashSet<DedupeKey>)> {
+) -> Result<(Vec<(UsageEntry, Option<DedupeKey>)>, HashSet<DedupeKey>)> {
     let file = tokio::fs::File::open(path).await.map_err(|e| {
         CcstatError::Io(std::io::Error::new(
             e.kind(),
@@ -721,7 +829,7 @@ async fn parse_session_file(
     let reader = BufReader::new(file);
     let mut lines = reader.lines();
 
-    let mut parsed: Vec<UsageEntry> = Vec::new();
+    let mut parsed: Vec<(UsageEntry, Option<DedupeKey>)> = Vec::new();
     // Keys of entries kept from this file; merged into `seen` after a clean read.
     let mut pending: HashSet<DedupeKey> = HashSet::new();
 
@@ -742,21 +850,6 @@ async fn parse_session_file(
         } else {
             OmpMeta::default()
         };
-        let Some(ModelCall {
-            kind,
-            provider,
-            model,
-            usage,
-        }) = model_call(&entry, &meta)
-        else {
-            continue;
-        };
-
-        // Skip zero-token entries
-        if usage.input == 0 && usage.output == 0 {
-            continue;
-        }
-
         let timestamp = entry
             .timestamp
             .as_deref()
@@ -767,41 +860,57 @@ async fn parse_session_file(
             continue;
         };
 
-        let total_cost = usage.cost.as_ref().and_then(|c| c.total);
-
-        let key = match (&entry.id, &entry.timestamp, content_hash(&line, kind)) {
-            (Some(id), Some(ts), Some(content_hash)) => Some(DedupeKey {
-                kind,
-                id: id.clone(),
-                timestamp: ts.clone(),
-                content_hash,
-            }),
-            _ => None,
-        };
-        // Already counted from an earlier file or earlier in this one: skip it
-        // now rather than buffering it until the end of this file.
-        if let Some(k) = key
-            && (seen.contains(&k) || !pending.insert(k))
+        for ModelCall {
+            kind,
+            provider,
+            model,
+            usage,
+        } in model_calls(&entry, &meta)
         {
-            continue;
+            // Skip zero-token entries
+            if usage.input == 0 && usage.output == 0 {
+                continue;
+            }
+
+            let total_cost = usage.cost.as_ref().and_then(|c| c.total);
+
+            let key = match (&entry.id, &entry.timestamp, content_hash(&line, kind)) {
+                (Some(id), Some(ts), Some(content_hash)) => Some(DedupeKey {
+                    kind,
+                    id: id.clone(),
+                    timestamp: ts.clone(),
+                    content_hash,
+                }),
+                _ => None,
+            };
+            // Already counted from an earlier file or earlier in this one: skip it
+            // now rather than buffering it until the end of this file.
+            if let Some(k) = &key
+                && (seen.contains(k) || !pending.insert(k.clone()))
+            {
+                continue;
+            }
+
+            let model_name = model_name(tool, provider.as_deref(), model);
+
+            parsed.push((
+                UsageEntry {
+                    session_id: SessionId::new(session_id.to_string()),
+                    timestamp,
+                    model: ModelName::new(model_name),
+                    tokens: TokenCounts::new(
+                        usage.input,
+                        usage.output,
+                        usage.cache_write,
+                        usage.cache_read,
+                    ),
+                    total_cost,
+                    project: project.map(|s| s.to_string()),
+                    instance_id: None,
+                },
+                key,
+            ));
         }
-
-        let model_name = model_name(tool, provider.as_deref(), model);
-
-        parsed.push(UsageEntry {
-            session_id: SessionId::new(session_id.to_string()),
-            timestamp,
-            model: ModelName::new(model_name),
-            tokens: TokenCounts::new(
-                usage.input,
-                usage.output,
-                usage.cache_write,
-                usage.cache_read,
-            ),
-            total_cost,
-            project: project.map(|s| s.to_string()),
-            instance_id: None,
-        });
     }
 
     Ok((parsed, pending))
@@ -867,7 +976,10 @@ mod tests {
         )
         .await
         .unwrap()
-        .0;
+        .0
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect::<Vec<_>>();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].model.as_str(), "[pi] claude-opus-4");
         assert_eq!(entries[0].tokens.input_tokens, 500);
@@ -924,7 +1036,10 @@ mod tests {
             parse_session_file(&session_file, "sess2", Some("proj"), "pi", &HashSet::new())
                 .await
                 .unwrap()
-                .0;
+                .0
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .collect::<Vec<_>>();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].tokens.input_tokens, 200);
     }
@@ -958,7 +1073,10 @@ mod tests {
             parse_session_file(&session_file, "sess3", Some("proj"), "pi", &HashSet::new())
                 .await
                 .unwrap()
-                .0;
+                .0
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .collect::<Vec<_>>();
         assert_eq!(entries[0].model.as_str(), "[pi] claude-sonnet-4");
     }
 
@@ -985,14 +1103,15 @@ mod tests {
         DataLoader {
             sessions_dir,
             exclude: None,
-            shared_seen: None,
+            copy_ledger: None,
+            copy_filter: None,
         }
     }
 
     fn omp_loader(sessions_dir: PathBuf) -> OmpDataLoader {
         OmpDataLoader {
             sessions_dir,
-            shared_seen: None,
+            copy_ledger: None,
         }
     }
 
@@ -1240,7 +1359,14 @@ mod tests {
         // Negative zero, however spelled, is one value.
         assert!(raw_hash(r#"{"x":-0}"#).is_some());
         assert_eq!(raw_hash(r#"{"x":-0}"#), raw_hash(r#"{"x":-0.0}"#));
-        // Repeated keys keep every value, so a big integer they hide still counts.
+        // A repeated key keeps its last value, as serde_json's `Value` does, so a
+        // copy written back through it matches the original.
+        assert_eq!(raw_hash(r#"{"x":1,"x":2}"#), raw_hash(r#"{"x":2}"#));
+        assert_eq!(
+            raw_hash(r#"{"m":{"x":1,"x":2},"y":3}"#),
+            raw_hash(r#"{"y":3,"m":{"x":2}}"#)
+        );
+        // An overwritten big integer is kept as evidence, so it still counts.
         assert_ne!(
             raw_hash(&format!(r#"{{"x":{x},"x":0}}"#)),
             raw_hash(&format!(r#"{{"x":{y},"x":0}}"#))
@@ -1282,13 +1408,11 @@ mod tests {
                 r#"{"id":"b","timestamp":"2026-12-01T10:01:00Z","message":["assistant","m",{"input":5,"output":1}]}"#.to_string(),
             ],
         );
-        for entries in [
-            load_all(sessions.clone()).await,
-            collect_ok(omp_loader(sessions.clone()).load_entries()).await,
-        ] {
-            assert_eq!(entries.len(), 2, "{:?}", models(&entries));
-            assert!(entries.iter().all(|e| e.model.as_str().ends_with("] m")));
-        }
+        let pi = load_all(sessions.clone()).await;
+        assert_eq!(models(&pi), ["[pi] m", "[pi] m"]);
+        // OMP reads the provider too; a repeated key keeps its last value.
+        let omp = collect_ok(omp_loader(sessions.clone()).load_entries()).await;
+        assert_eq!(models(&omp), ["[omp] y/m", "[omp] m"]);
     }
 
     #[tokio::test]
@@ -1590,12 +1714,16 @@ mod tests {
         );
     }
 
-    /// `all` for the resolved loaders: Pi to completion, then OMP.
+    /// `all` for the resolved loaders, as `main` runs it: Pi to completion,
+    /// commit Pi's copies (its report succeeded), then OMP.
     async fn load_resolved(resolved: &ResolvedLoaders) -> Vec<UsageEntry> {
         let mut all = match &resolved.pi {
             Some(pi) => collect_ok(pi.load_entries()).await,
             None => Vec::new(),
         };
+        if let Some(ledger) = &resolved.copies {
+            ledger.commit();
+        }
         all.extend(collect_ok(resolved.omp.load_entries()).await);
         all
     }
@@ -1676,10 +1804,142 @@ mod tests {
         let (pi, omp) = agent_dirs(dir.path());
         let resolved = resolve_overlap(pi_loader(pi), omp_loader(omp));
         assert!(resolved.pi.is_some() && resolved.note.is_none());
-        assert!(resolved.omp.shared_seen.is_none());
+        // Copy detection is report-wide, so separate roots share it too.
+        assert!(resolved.copies.is_some() && resolved.omp.copy_ledger.is_some());
 
         let missing = dir.path().join("missing");
         let resolved = resolve_overlap(pi_loader(missing.clone()), omp_loader(missing));
         assert!(resolved.pi.is_some() && resolved.note.is_none());
+    }
+
+    fn copy_line(input: u64) -> String {
+        format!(
+            r#"{{"id":"a","timestamp":"2026-12-01T10:00:00Z","message":{{"role":"assistant","model":"m","usage":{{"input":{input},"cost":{{"total":0.01}}}}}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn test_copy_across_separate_roots_counts_once() {
+        let dir = TempDir::new().unwrap();
+        let (pi, omp) = agent_dirs(dir.path());
+        write_lines(&pi.join("p").join("s.jsonl"), &[copy_line(10)]);
+        write_lines(&omp.join("q").join("s.jsonl"), &[copy_line(10)]);
+        let resolved = resolve_overlap(pi_loader(pi), omp_loader(omp));
+        let all = load_resolved(&resolved).await;
+        assert_eq!(input_sum(&all), 10, "{:?}", models(&all));
+        assert!(models(&all)[0].starts_with("[pi]"));
+    }
+
+    /// `all` with a report filter, as `main` runs it: Pi stages only what the
+    /// filter keeps, and its copies are committed only if `pi_report_ok`.
+    async fn filtered_all(
+        resolved: ResolvedLoaders,
+        filter: &UsageFilter,
+        pi_report_ok: bool,
+    ) -> Vec<UsageEntry> {
+        let mut all = Vec::new();
+        if let Some(mut pi) = resolved.pi {
+            pi.stage_copies_matching(filter.clone());
+            let pi_entries = collect_ok(pi.load_entries()).await;
+            if pi_report_ok {
+                all.extend(pi_entries.into_iter().filter(|e| filter.matches(e)));
+                resolved.copies.as_ref().unwrap().commit();
+            }
+        }
+        all.extend(
+            collect_ok(resolved.omp.load_entries())
+                .await
+                .into_iter()
+                .filter(|e| filter.matches(e)),
+        );
+        all
+    }
+
+    #[tokio::test]
+    async fn test_failed_pi_report_does_not_hide_omp_copy() {
+        let dir = TempDir::new().unwrap();
+        let (pi, _) = agent_dirs(dir.path());
+        let omp = pi.join("nested").join("sessions");
+        write_lines(&pi.join("p").join("s.jsonl"), &[copy_line(10)]);
+        write_lines(&omp.join("q").join("s.jsonl"), &[copy_line(10)]);
+        let all_filter = UsageFilter::new();
+
+        let resolved = resolve_overlap(pi_loader(pi.clone()), omp_loader(omp.clone()));
+        let all = filtered_all(resolved, &all_filter, false).await;
+        assert_eq!(
+            input_sum(&all),
+            10,
+            "OMP's copy counts when Pi's report failed"
+        );
+        assert!(models(&all)[0].starts_with("[omp]"));
+
+        let resolved = resolve_overlap(pi_loader(pi), omp_loader(omp));
+        let all = filtered_all(resolved, &all_filter, true).await;
+        assert_eq!(input_sum(&all), 10, "counted once, under Pi");
+        assert!(models(&all)[0].starts_with("[pi]"));
+    }
+
+    #[tokio::test]
+    async fn test_filtered_out_pi_copy_does_not_hide_omp_copy() {
+        for nested in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let (pi, separate_omp) = agent_dirs(dir.path());
+            let omp = if nested {
+                pi.join("nested").join("sessions")
+            } else {
+                separate_omp
+            };
+            write_lines(&pi.join("alpha").join("s.jsonl"), &[copy_line(10)]);
+            write_lines(&omp.join("beta").join("s.jsonl"), &[copy_line(10)]);
+            let beta = UsageFilter::new().with_project("beta".to_string());
+
+            let omp_alone: u64 = collect_ok(omp_loader(omp.clone()).load_entries())
+                .await
+                .iter()
+                .filter(|e| beta.matches(e))
+                .map(|e| e.tokens.input_tokens)
+                .sum();
+            assert_eq!(omp_alone, 10);
+            let all =
+                filtered_all(resolve_overlap(pi_loader(pi), omp_loader(omp)), &beta, true).await;
+            assert_eq!(input_sum(&all), omp_alone, "nested={nested}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_model_usage_line_with_message_counts_both() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        let line = |aux: &str| {
+            format!(
+                r#"{{"type":"model_usage","timestamp":"2026-12-01T10:00:00Z","usage":{aux},"message":{{"role":"assistant","usage":{{"input":10}}}}}}"#
+            )
+        };
+        write_lines(&sessions.join("p").join("s.jsonl"), &[line("{}")]);
+        assert_eq!(input_sum(&load_all(sessions.clone()).await), 10);
+        // An empty auxiliary usage does not hide the assistant call.
+        let omp = collect_ok(omp_loader(sessions.clone()).load_entries()).await;
+        assert_eq!(input_sum(&omp), 10);
+
+        write_lines(
+            &sessions.join("p").join("s.jsonl"),
+            &[line(r#"{"input":2}"#)],
+        );
+        assert_eq!(input_sum(&load_all(sessions.clone()).await), 10);
+        // Each call is counted on its own.
+        let omp = collect_ok(omp_loader(sessions).load_entries()).await;
+        assert_eq!(input_sum(&omp), 12, "{:?}", models(&omp));
+    }
+
+    #[tokio::test]
+    async fn test_odd_omp_field_keeps_other_omp_metadata() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("p").join("s.jsonl"),
+            &[r#"{"type":"message","usage":"n/a","timestamp":"2026-12-01T10:00:00Z","message":{"role":"assistant","provider":"github-copilot","model":"gpt-4o","usage":{"input":3}}}"#.to_string()],
+        );
+        let omp = collect_ok(omp_loader(sessions).load_entries()).await;
+        assert_eq!(models(&omp), ["[omp] github-copilot/gpt-4o"]);
     }
 }

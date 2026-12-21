@@ -703,10 +703,15 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
         ($loader_ty:ty, $name:expr) => {
             load_generic!(@loaded <$loader_ty>::new().await, $name)
         };
-        (@loaded $loader:expr, $name:expr) => {{
+        (@loaded $loader:expr, $name:expr) => {
+            load_generic!(@hooked $loader, $name, |_loader, _filter| {}, {})
+        };
+        // `$prepare` runs with the loader and the report filter before loading;
+        // `$on_ok` runs only when the provider's report succeeded.
+        (@hooked $loader:expr, $name:expr, |$l:ident, $f:ident| $prepare:block, $on_ok:block) => {{
             let sp = false;
             match $loader {
-                Ok(loader) => {
+                Ok(mut loader) => {
                     let pricing_fetcher = Arc::new(PricingFetcher::new(false).await);
                     let cost_calculator = Arc::new(CostCalculator::new(pricing_fetcher));
                     let aggregator = create_aggregator_with_timezone(
@@ -716,16 +721,26 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
                         cli.utc,
                     )?;
                     let filter = build_usage_filter(cli, &aggregator)?;
+                    {
+                        let $l = &mut loader;
+                        let $f = &filter;
+                        $prepare
+                    }
                     let entries = loader.load_entries();
                     let filtered = filter.filter_stream(entries).await;
 
-                    if matches!(report, Report::Session(_)) {
+                    let ok = if matches!(report, Report::Session(_)) {
                         let sessions = aggregator.aggregate_sessions(filtered, cli.mode).await;
+                        let ok = sessions.is_ok();
                         collect_provider!(sessions, $name, &mut all_sessions);
+                        ok
                     } else {
                         let daily = aggregator.aggregate_daily(filtered, cli.mode).await;
+                        let ok = daily.is_ok();
                         collect_provider!(daily, $name, &mut all_daily);
-                    }
+                        ok
+                    };
+                    if ok $on_ok
                 }
                 Err(e) => {
                     warn!("Skipping {} provider: {}", $name, e);
@@ -748,8 +763,19 @@ async fn dispatch_all_report(cli: &Cli, report: &Report) -> Result<()> {
             if let Some(note) = resolved.note {
                 warn!("{note}");
             }
+            // Pi stages the copies its report counts (after the report filter);
+            // they are committed, and so skipped by OMP, only if Pi's report
+            // succeeded.
             if let Some(pi) = resolved.pi {
-                load_generic!(@loaded Ok::<_, CcstatError>(pi), "pi");
+                load_generic!(@hooked Ok::<_, CcstatError>(pi), "pi",
+                |pi_loader, report_filter| {
+                    pi_loader.stage_copies_matching(report_filter.clone());
+                },
+                {
+                    if let Some(copies) = &resolved.copies {
+                        copies.commit();
+                    }
+                });
             }
             load_generic!(@loaded Ok::<_, CcstatError>(resolved.omp), "omp");
         }
