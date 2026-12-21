@@ -360,9 +360,9 @@ function capModelOf(bucket, parent) {
   }
   // OMP only sets `group` for a tier-scoped (per-model) window, even without its login window.
   if (bucket.provider === "omp") return capitalize(String(group));
-  // Native Claude names a model-scoped window's id `<window>-<model>` and ends its group with
+  // Native Claude (and CLIProxy's Claude accounts, through the same parser) names a model-scoped window's id `<window>-<model>` and ends its group with
   // that model (`opus`, `<login group> · opus`); its login window's group is the bare login group.
-  if (bucket.provider === "claude") {
+  if (bucket.provider === "claude" || bucket.provider === "cliproxy") {
     const tag = String(group).split(" · ").pop().trim();
     return tag && String(bucket.id ?? "").toLowerCase().endsWith(`-${tag.toLowerCase()}`) ? capitalize(tag) : null;
   }
@@ -448,7 +448,18 @@ export function groupQuotaByLogin(snapshot) {
     if (!byKey.has(key)) byKey.set(key, { key, family, members: [] });
     byKey.get(key).members.push(bucket);
   }
-  for (const entry of byKey.values()) entry.rep = loginRepresentative(entry.members);
+  for (const entry of byKey.values()) {
+    // Each configured field may come from a different source of the same login (a native row
+    // configured by `provider:account`, its OMP twin by key): take each from the first that has it.
+    const base = loginRepresentative(entry.members);
+    const pick = (has) => [base, ...entry.members].find(has);
+    entry.rep = {
+      ...base,
+      account_name: pick((b) => accountLabel(b) !== null)?.account_name ?? null,
+      account_short: pick((b) => Boolean(String(b?.account_short ?? "").trim()))?.account_short ?? null,
+      account_order: pick((b) => Number.isFinite(b?.account_order))?.account_order ?? null,
+    };
+  }
 
   const numeric = (a, b) => a.localeCompare(b, undefined, { numeric: true });
   const familyAccounts = new Map();
@@ -631,6 +642,11 @@ function windowElapsed(bucket, nowMs) {
   return target !== null && target <= nowMs;
 }
 
+/** A saved reading ccstat serves while the provider's live read fails (e.g. `claude_oauth_api_last_good`). */
+function isFallbackReading(bucket) {
+  return /_last_good$/.test(String(bucket?.source ?? ""));
+}
+
 const CURRENT_STATES = new Set(["on_pace", "push_hard", "upgrade_tier", "throttle"]);
 
 /**
@@ -640,7 +656,7 @@ const CURRENT_STATES = new Set(["on_pace", "push_hard", "upgrade_tier", "throttl
  * window is known to be on pace).
  */
 export function buildVerdicts(snapshot, nowMs = Date.now()) {
-  const { logins } = groupQuotaByLogin(snapshot);
+  const { logins, noData } = groupQuotaByLogin(snapshot);
   const useNow = [];
   const easeOff = [];
   const modelCap = [];
@@ -653,8 +669,9 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
 
   const place = (bucket, title, cap) => {
     windows += 1;
-    // A window that already reset has no advice until ccstat reads the new one.
-    if (windowElapsed(bucket, nowMs)) return;
+    // A window that already reset has no advice until ccstat reads the new one, and neither
+    // does a saved reading ccstat serves while the live read fails.
+    if (windowElapsed(bucket, nowMs) || isFallbackReading(bucket)) return;
     const state = bucket?.pacing?.state;
     if (state === "on_pace") onPace += 1;
     const item = { id: bucket.id, state, title };
@@ -663,15 +680,16 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
     } else if (state === "throttle") {
       easeOff.push({ ...item, detail: `burning fast · ${left(bucket)}` });
     } else if (state === "exhausted" && cap) {
-      // Only vouch for the other models on a current, usable shared window with no other cap out.
-      const parent = cap.parent;
-      const othersFine =
-        Boolean(parent) &&
-        CURRENT_STATES.has(parent.pacing?.state) &&
-        typeof parent.remaining_pct === "number" &&
-        parent.remaining_pct > 0 &&
-        !windowElapsed(parent, nowMs) &&
-        !(cap.siblings ?? []).some((c) => c.bucket !== bucket && c.bucket?.pacing?.state === "exhausted");
+      // Only vouch for the other models when every other limit on the login (each shared
+      // window and each other model cap) is a current reading with quota left.
+      const usable = (b) =>
+        CURRENT_STATES.has(b?.pacing?.state) &&
+        typeof b?.remaining_pct === "number" &&
+        b.remaining_pct > 0 &&
+        !windowElapsed(b, nowMs) &&
+        !isFallbackReading(b);
+      const others = cap.loginBuckets.filter((b) => b !== bucket);
+      const othersFine = Boolean(cap.parent) && others.length > 0 && others.every(usable);
       modelCap.push({
         ...item,
         title: `${cap.model} on ${cap.owner}`,
@@ -684,19 +702,20 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
 
   for (const login of logins) {
     const owner = login.name ?? login.title;
+    const loginBuckets = login.rows.flatMap((row) => [row.bucket, ...row.caps.map((c) => c.bucket)]);
     for (const row of login.rows) {
       const where = `${login.title}${row.pool ? ` ${row.pool}` : ""}`;
       place(
         row.bucket,
         row.model ? `${where} · ${row.model} ${row.label.toLowerCase()}` : `${where} · ${row.label}`,
-        row.model ? { model: row.model, owner, parent: null } : null,
+        row.model ? { model: row.model, owner, parent: null, loginBuckets } : null,
       );
       for (const cap of row.caps) {
         place(cap.bucket, `${where} · ${cap.model} cap`, {
           model: cap.model,
           owner,
           parent: row.bucket,
-          siblings: row.caps,
+          loginBuckets,
         });
       }
     }
@@ -704,7 +723,9 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
   const byUrgency = (a, b) => stateUrgencyRank(b.state) - stateUrgencyRank(a.state);
   useNow.sort(byUrgency);
   easeOff.sort(byUrgency);
-  const status = windows === 0 ? "empty" : onPace === windows ? "on_pace" : "quiet";
+  const known = windows === 0 ? "empty" : onPace === windows ? "on_pace" : "quiet";
+  // Windows without reset data are windows too: "every window is on pace" cannot hold over them.
+  const status = known !== "quiet" && noData.length > 0 ? "quiet" : known;
   return { useNow, easeOff, modelCap, status };
 }
 
@@ -996,6 +1017,17 @@ export function toastForSender(toast, { opensSharedTarget = false } = {}) {
   if (!toast || opensSharedTarget || !("action" in toast)) return toast;
   const { action: _action, ...rest } = toast;
   return rest;
+}
+
+/**
+ * Whether the shared sidebar target belongs to another live sidebar reading a different
+ * machine or ccstat: that sidebar may re-stamp it before a toast is clicked.
+ */
+export function sharedTargetConflicts(sharedTarget, target, nowMs, maxAgeMs = SHARED_TARGET_MAX_AGE_MS) {
+  const seenAt = sharedTarget?.seenAt;
+  if (!Number.isFinite(seenAt) || nowMs - seenAt > maxAgeMs) return false;
+  const theirs = resolveQuotaTarget(sharedTarget);
+  return theirs.machine !== (target?.machine ?? null) || theirs.ccstatBin !== (target?.ccstatBin ?? "ccstat");
 }
 
 /** Prefix a toast with its machine when the reporting card reads a remote one. */

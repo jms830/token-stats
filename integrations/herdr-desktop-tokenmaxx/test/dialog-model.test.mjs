@@ -14,6 +14,7 @@ import {
   groupQuotaByLogin,
   paceTickPct,
   parseQuotaSnapshot,
+  sharedTargetConflicts,
   snapshotIsStale,
   toastForSender,
   verdictStatusText,
@@ -348,4 +349,86 @@ test("a toast whose sender cannot vouch for the dialog target loses its click ac
   assert.equal("action" in dialogToast, false);
   assert.equal(dialogToast.title, "[box-a] Quota");
   assert.equal(toastForSender(null), null);
+});
+
+test("only another live sidebar's different target makes a sidebar toast unclickable", () => {
+  const mine = { machine: "box-a", ccstatBin: "ccstat" };
+  const now = NOW_MS;
+  assert.equal(sharedTargetConflicts(null, mine, now), false);
+  assert.equal(sharedTargetConflicts({ machine: "box-a", ccstatBin: null, seenAt: now - 1_000 }, mine, now), false);
+  assert.equal(sharedTargetConflicts({ machine: "box-b", ccstatBin: null, seenAt: now - 1_000 }, mine, now), true);
+  assert.equal(sharedTargetConflicts({ machine: null, ccstatBin: null, seenAt: now - 1_000 }, mine, now), true);
+  // A stamp nobody refreshed is from a removed sidebar or an earlier session.
+  assert.equal(sharedTargetConflicts({ machine: "box-b", ccstatBin: null, seenAt: now - 600_000 }, mine, now), false);
+});
+
+test("saved fallback readings, other exhausted limits and missing data all withhold assurance", () => {
+  const w = (id, extra) => ({
+    id: `claude:home:${id}`,
+    provider: "claude",
+    account: "home",
+    window_label: "7d",
+    window_minutes: 10_080,
+    remaining_pct: 40,
+    resets_at: "2026-12-22T08:00:00Z",
+    pacing: { state: "on_pace" },
+    ...extra,
+  });
+  // A last-good reading in a fresh snapshot gives no advice.
+  const lastGood = buildVerdicts(
+    snapshotOf([w("7d", { pacing: { state: "push_hard" }, source: "claude_oauth_api_last_good" })]),
+    NOW_MS,
+  );
+  assert.deepEqual(lastGood.useNow, []);
+  // An exhausted shared 5h window means the other models are not fine.
+  const capped = buildVerdicts(
+    snapshotOf([
+      w("5h", { window_label: "5h", window_minutes: 300, remaining_pct: 0, resets_at: "2026-12-20T22:00:00Z", pacing: { state: "exhausted" } }),
+      w("7d"),
+      w("7d-opus", { group: "opus", remaining_pct: 0, pacing: { state: "exhausted" } }),
+    ]),
+    NOW_MS,
+  );
+  assert.equal(capped.modelCap.length, 1);
+  assert.doesNotMatch(capped.modelCap[0].detail, /other models fine/);
+  // A CLIProxy Claude cap without its shared week stays a cap.
+  const hub = buildVerdicts(
+    snapshotOf([
+      { ...w("7d-opus", { group: "Hub · opus", remaining_pct: 0, pacing: { state: "exhausted" } }), id: "cliproxy:hub:7d-opus", provider: "cliproxy", account: "hub" },
+    ]),
+    NOW_MS,
+  );
+  assert.deepEqual([hub.easeOff.length, hub.modelCap.length], [0, 1]);
+  // One on-pace window plus one without reset data is not "every window on pace".
+  const mixed = buildVerdicts(
+    snapshotOf([w("7d"), { id: "copilot:a:m", provider: "copilot", account: "a", window_label: "Monthly", pacing: { state: "unknown" } }]),
+    NOW_MS,
+  );
+  assert.equal(verdictStatusText(mixed), "Nothing to act on right now.");
+});
+
+test("a merged login keeps a name and an order configured on different sources", () => {
+  const row = (provider, account, label, extra) => ({
+    id: `${provider}:${account}:${label}`,
+    provider,
+    account,
+    account_key: "org:000000000aaa",
+    window_label: label,
+    remaining_pct: 50,
+    resets_at: "2026-12-21T08:00:00Z",
+    pacing: { state: "on_pace" },
+    ...extra,
+  });
+  const other = (order) => ({ ...row("omp", "anthropic-2", "7d", { account_name: "Home", account_order: order }), account_key: "org:000000000bbb" });
+  const titles = (otherOrder) =>
+    groupQuotaByLogin(
+      snapshotOf([
+        row("claude", "default", "5h", { account_order: 2 }),
+        row("omp", "anthropic-1", "7d", { account_name: "Work" }),
+        other(otherOrder),
+      ]),
+    ).logins.map((l) => l.title);
+  // The native row's order and the OMP twin's name both apply to the merged login.
+  assert.deepEqual(titles(3), ["Claude Work", "Claude Home"]);
+  assert.deepEqual(titles(1), ["Claude Home", "Claude Work"]);
 });

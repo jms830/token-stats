@@ -42,6 +42,7 @@ import {
   snapshotIsStale,
   verdictStatusText,
   toastForSender,
+  sharedTargetConflicts,
   resolveQuotaTarget,
   dialogTargetSource,
   targetLabel,
@@ -360,6 +361,8 @@ export default class TokenmaxxMod extends View {
   }
 
   closePromptEditor(cx) {
+    // A reopened editor would reload the old template and allow a second, overwriting save.
+    if (this.promptSaving) return;
     const overlay = props()?.overlay;
     if (this.isPromptDialog() && overlay) {
       closeOverlay(overlay);
@@ -383,6 +386,7 @@ export default class TokenmaxxMod extends View {
     const text = reset ? "" : (this.promptState?.value() ?? "");
     const resetting = reset || text.trim() === "";
     this.promptBusy = true;
+    this.promptSaving = true;
     this.promptNote = null;
     cx.notify();
     cx.spawn(async (asyncCx) => {
@@ -391,6 +395,7 @@ export default class TokenmaxxMod extends View {
         resetting ? ["quota", "prompt", "reset"] : ["quota", "prompt", "set", `--text=${text}`],
       );
       this.promptBusy = false;
+      this.promptSaving = false;
       if (!res.ok) {
         this.promptNote = { error: true, text: res.error };
         asyncCx.notify();
@@ -537,15 +542,15 @@ export default class TokenmaxxMod extends View {
 
     if (evaluation.toast) {
       // Herdr's toast action (mod.open) can't carry props, so the dialog it opens
-      // takes the shared target: re-stamp ours first, and name a remote machine.
+      // takes the shared target: re-stamp ours first, and name a remote machine. When
+      // another live sidebar shares a different target it can re-stamp before the
+      // click, so the toast then has no click action rather than a wrong one.
+      let opensSharedTarget = false;
       if (this.isSidebarMode()) {
+        opensSharedTarget = !sharedTargetConflicts(shared(TARGET_KEY), this.target(), Date.now());
         this.publishTarget();
       }
-      notify(
-        toastForSender(labelToastForTarget(evaluation.toast, this.target()), {
-          opensSharedTarget: this.isSidebarMode(),
-        }),
-      );
+      notify(toastForSender(labelToastForTarget(evaluation.toast, this.target()), { opensSharedTarget }));
       if (evaluation.sound) {
         playSound(evaluation.sound);
       }
@@ -674,6 +679,8 @@ export default class TokenmaxxMod extends View {
   copyPrompt(cx) {
     // Until ccstat renders this snapshot's prompt, Copy would hand over an older or built-in text.
     if (!this.snapshot || this.promptTextLoading) return;
+    // Same gate as the USE NOW card: no copy of advice that went out of date or reset.
+    if (buildVerdicts(this.snapshot, Date.now()).useNow.length === 0) return;
     // ccstat's render of the user's template; the built-in text when this ccstat has none.
     cx.write_to_clipboard(this.promptText ?? buildKickoffPrompt(this.snapshot, Date.now()));
     this.copied = true;
