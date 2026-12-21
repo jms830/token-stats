@@ -67,5 +67,5 @@ if (!insertBeforeFooter(layout)) {
 layout.name = "Tokenmaxx";
 fs.writeFileSync(dstPath, JSON.stringify(layout, null, 2) + "\n", "utf8");
 NODE
-  echo "Created personal layout $DST_LAYOUT (select via `herdr-app do layout.switch '{\"name\":\"main-tokenmaxx\"}'`)"
+  echo "Created personal layout $DST_LAYOUT (select via: herdr-app do layout.switch '{\"name\":\"main-tokenmaxx\"}')"
 fi
