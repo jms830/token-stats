@@ -28,6 +28,7 @@ import {
   runEditPromptFlow,
   runNotifyFlow,
   runStatuslineFlow,
+  cacheNeedsCcstat,
   runSummaryFlow,
   runSyncSidebarFlow,
 } from "../lib/tokenmaxx.mjs";
@@ -216,6 +217,33 @@ test("runStatuslineFlow uses fresh cache without spawning ccstat and falls back 
   });
   assert.equal(spawnCount, 1);
   assert.ok(staleOut.endsWith("[STALE]"), `expected [STALE] fallback, got: ${staleOut}`);
+});
+
+test("a fresh cache defers to ccstat when a window reset or the provider's rows were withheld", async () => {
+  const now = Date.parse("2026-12-11T08:00:20Z");
+  const row = (provider, resetsAt) => ({ provider, account: "a", window_label: "5h", resets_at: resetsAt });
+  const current = { buckets: [row("omp", "2026-12-11T09:00:00Z")] };
+  assert.equal(cacheNeedsCcstat(current, null, now), false);
+  assert.equal(cacheNeedsCcstat({ buckets: [row("omp", "2026-12-11T08:00:00Z")] }, null, now), true);
+  const withheld = { ...current, withheld_buckets: [row("claude", "2026-12-11T09:00:00Z")] };
+  assert.equal(cacheNeedsCcstat(withheld, null, now), false);
+  assert.equal(cacheNeedsCcstat(withheld, "all", now), false);
+  assert.equal(cacheNeedsCcstat(withheld, "omp", now), false);
+  assert.equal(cacheNeedsCcstat(withheld, "claude", now), true);
+
+  let spawned = 0;
+  const out = await runStatuslineFlow({
+    cachePath: "/tmp/mock-cache.json",
+    readFile: () => JSON.stringify({ ...sampleSnapshot({ generatedAt: "2026-12-11T08:00:00Z" }), withheld_buckets: withheld.withheld_buckets }),
+    provider: "claude",
+    nowMs: now,
+    execCommand: async () => {
+      spawned += 1;
+      return { ok: true, code: 0, stdout: "claude 5h 40%", stderr: "" };
+    },
+  });
+  assert.equal(spawned, 1);
+  assert.match(out, /claude 5h 40%/);
 });
 
 test("formatResetCountdown prefers live resets_at over stale resets_in_secs", () => {

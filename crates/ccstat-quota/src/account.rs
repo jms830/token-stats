@@ -191,6 +191,33 @@ pub fn resolve_accounts(
         })
         .collect();
 
+    // The account's extra-usage balance rides on whichever row reported it; keep it on
+    // the row that stands for the window when its twin is withheld.
+    let mut credits: Vec<Option<f64>> = visible.iter().map(|b| b.credits_balance).collect();
+    for (b, &duplicate) in visible.iter().zip(&is_duplicate) {
+        if !duplicate || b.credits_balance.is_none() {
+            continue;
+        }
+        let window = (
+            b.account_key.as_deref().unwrap_or_default(),
+            b.window_label.as_str(),
+            b.group.as_deref(),
+        );
+        if let Some(&i) = best.get(&window)
+            && credits[i].is_none()
+        {
+            credits[i] = b.credits_balance;
+        }
+    }
+    let visible: Vec<QuotaBucket> = visible
+        .into_iter()
+        .zip(credits)
+        .map(|(mut b, balance)| {
+            b.credits_balance = balance;
+            b
+        })
+        .collect();
+
     for (b, duplicate) in visible.into_iter().zip(is_duplicate) {
         if duplicate {
             out.withheld.push(b);
@@ -331,6 +358,21 @@ mod tests {
         assert_eq!(out.buckets.len(), 1);
         assert_eq!(out.buckets[0].provider, "claude");
         assert_eq!(out.withheld[0].provider, "omp");
+    }
+
+    #[test]
+    fn withheld_twin_keeps_its_credit_balance_on_the_winner() {
+        let now = Utc::now();
+        let mut native = bucket("claude", "default", Some("org:k"));
+        native.resets_at = Some(now - chrono::Duration::minutes(1));
+        native.credits_balance = Some(87.75);
+        let mut omp = bucket("omp", "anthropic-1", Some("org:k"));
+        omp.resets_at = Some(now + chrono::Duration::minutes(30));
+        let out = resolve_accounts(vec![native, omp], &BTreeMap::new(), now);
+        assert_eq!(out.buckets.len(), 1);
+        assert_eq!(out.buckets[0].provider, "omp");
+        assert_eq!(out.buckets[0].credits_balance, Some(87.75));
+        assert_eq!(out.withheld.len(), 1);
     }
 
     #[test]

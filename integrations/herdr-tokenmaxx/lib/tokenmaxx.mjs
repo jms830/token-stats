@@ -919,6 +919,23 @@ export function shouldTriggerTuiAlert(
   return (nowMs - prevAlertMs) / 1000 >= Math.max(1, Number(cooldownSecs) || DEFAULT_COOLDOWN_SECS);
 }
 
+/**
+ * Whether a fresh cache still has to go through ccstat: a shown window has already
+ * reset (ccstat may pick its current twin), or the requested provider has rows ccstat
+ * withheld as duplicates of another provider's (only ccstat re-selects for one provider).
+ */
+export function cacheNeedsCcstat(snapshot, provider = null, nowMs = Date.now()) {
+  const buckets = Array.isArray(snapshot?.buckets) ? snapshot.buckets : [];
+  const outlived = buckets.some((b) => {
+    const resetMs = Date.parse(b?.resets_at ?? "");
+    return Number.isFinite(resetMs) && resetMs <= nowMs;
+  });
+  if (outlived) return true;
+  if (!provider || provider === "all") return false;
+  const withheld = Array.isArray(snapshot?.withheld_buckets) ? snapshot.withheld_buckets : [];
+  return withheld.some((b) => b?.provider === provider);
+}
+
 /** Fetch cache-first compact statusline for Herdr `tab_bar_right` (<= 78 chars). */
 export async function runStatuslineFlow({
   execCommand = runBoundedCommand,
@@ -936,7 +953,7 @@ export async function runStatuslineFlow({
 
   if (cached) {
     const freshness = evaluateSnapshotFreshness(cached, nowMs);
-    if (freshness.fresh) {
+    if (freshness.fresh && !cacheNeedsCcstat(cached, provider, nowMs)) {
       return formatCompactSnapshotStatusline(cached, { provider, maxLen, nowMs });
     }
   }
