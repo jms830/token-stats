@@ -656,8 +656,7 @@ function clock12(d) {
 /**
  * A login's saved resets as the dialog shows them, or `null` without any. `pill` is the one
  * header pill (`1 reset`, or `1 reset · expires tomorrow` when a usable reset expires within
- * 48h, which also sets `urgent`); `tip` is its tooltip; `command` is what the pill copies (never
- * run by the dialog: spending a reset is the user's call).
+ * 48h, which also sets `urgent`); `tip` is its tooltip.
  */
 export function describeResetCredits(rc, nowMs = Date.now()) {
   if (!rc || typeof rc !== "object") return null;
@@ -695,7 +694,6 @@ export function describeResetCredits(rc, nowMs = Date.now()) {
     pill: soon ? `${count} · expires ${soon}` : count,
     urgent: Boolean(soon),
     tip,
-    command: rc.target ? `omp usage reset ${rc.target}` : null,
   };
 }
 

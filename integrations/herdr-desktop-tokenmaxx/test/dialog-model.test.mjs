@@ -574,14 +574,13 @@ test("a merged login keeps a name and an order configured on different sources",
   assert.deepEqual(titles(1), ["Claude Home", "Claude Work"]);
 });
 
-const RESET = { usable: 1, saved: 4, expires_at: "2026-12-25T07:59:00Z", clears: ["5h", "7d"], target: "anthropic/98" };
+const RESET = { usable: 1, saved: 4, expires_at: "2026-12-25T07:59:00Z", clears: ["5h", "7d"] };
 
 test("saved resets: one pill, tooltip, urgent only when a usable reset expires within 48h", () => {
   const info = describeResetCredits(RESET, NOW_MS);
   assert.equal(info.pill, "1 reset");
   assert.equal(info.urgent, false);
   assert.equal(info.tip, "1 usable now · 4 saved · expires Fri 7:59 AM · clears 5h + weekly");
-  assert.equal(info.command, "omp usage reset anthropic/98");
   const tomorrow = describeResetCredits({ ...RESET, expires_at: "2026-12-21T07:59:00Z" }, NOW_MS);
   assert.deepEqual([tomorrow.pill, tomorrow.urgent], ["1 reset · expires tomorrow", true]);
   assert.equal(describeResetCredits({ ...RESET, expires_at: "2026-12-20T23:00:00Z" }, NOW_MS).pill, "1 reset · expires today");
@@ -610,7 +609,7 @@ test("a usable reset is mentioned only for throttled or empty windows of that lo
   assert.match(verdicts.modelCap[0].reason, /· 1 reset available$/);
   // Other logins keep their plain reasons.
   assert.equal(buildVerdicts(snapshotOf(realisticBuckets()), NOW_MS).useNow[0].reason, "ahead of 5-hour pace");
-  assert.equal(groupQuotaByLogin(snapshotOf(buckets)).logins.find((l) => l.name === "Work 2").resetCredits.target, "anthropic/98");
+  assert.equal(groupQuotaByLogin(snapshotOf(buckets)).logins.find((l) => l.name === "Work 2").resetCredits.saved, 4);
   assert.equal(groupQuotaByLogin(snapshotOf(buckets)).logins.find((l) => l.name === "Work 1").resetCredits, null);
 });
 

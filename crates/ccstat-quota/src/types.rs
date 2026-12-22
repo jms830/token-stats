@@ -171,8 +171,6 @@ pub struct ResetCredits {
     /// Window labels a reset clears, normalized to bucket `window_label` values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clears: Vec<String>,
-    /// `<provider>/<credential id>` as accepted by `omp usage reset`.
-    pub target: String,
 }
 
 /// Normalized quota bucket for a single provider, account/pool, and reset window.

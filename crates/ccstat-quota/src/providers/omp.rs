@@ -602,11 +602,7 @@ pub fn parse_omp_usage_json(
         let reset_credits = report
             .reset_credits
             .as_ref()
-            .filter(|_| metadata.credential_id.is_some())
-            .and_then(|rc| {
-                let target = format!("{}/{suffix}", report.provider.trim());
-                normalize_reset_credits(rc, &target, &upstream, now)
-            });
+            .and_then(|rc| normalize_reset_credits(rc, &upstream, now));
         let account = format!("{upstream}-{suffix}");
         let email = metadata.email.as_deref();
         let account_key = metadata
@@ -902,7 +898,6 @@ fn escape_controls(s: &str) -> String {
 /// `status`. Returns `None` when the account holds no saved credits.
 fn normalize_reset_credits(
     rc: &OmpResetCredits,
-    target: &str,
     upstream: &str,
     now: DateTime<Utc>,
 ) -> Option<ResetCredits> {
@@ -961,7 +956,6 @@ fn normalize_reset_credits(
         saved,
         expires_at,
         clears,
-        target: target.to_string(),
     })
 }
 
@@ -2114,7 +2108,6 @@ mod tests {
             let rc = b.reset_credits.as_ref().expect("reset credits");
             assert_eq!(rc.usable, 1);
             assert_eq!(rc.saved, 1);
-            assert_eq!(rc.target, "openai-codex/91");
             assert_eq!(
                 rc.expires_at.unwrap().to_rfc3339(),
                 "2026-12-26T06:25:42+00:00"
@@ -2141,7 +2134,6 @@ mod tests {
         let rc = buckets[0].reset_credits.as_ref().unwrap();
         assert_eq!(buckets[0].reset_credits, buckets[1].reset_credits);
         assert_eq!((rc.usable, rc.saved), (1, 4));
-        assert_eq!(rc.target, "anthropic/98");
         assert_eq!(rc.clears, vec!["5h".to_string(), "7d".to_string()]);
         assert_eq!(
             rc.expires_at.unwrap().to_rfc3339(),

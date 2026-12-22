@@ -1213,6 +1213,7 @@ mod tests {
             plan_type: None,
             upstream_provider: None,
             account_key: key.map(str::to_string),
+            reset_credits: None,
             source: CLAUDE_OAUTH_SOURCE.to_string(),
             observed_at: now,
         };

@@ -858,12 +858,6 @@ export default class TokenmaxxMod extends View {
       );
   }
 
-  // Copy the exact command that spends a saved reset. The dialog never runs it.
-  copyResetCommand(cx, command) {
-    cx.write_to_clipboard(command);
-    notify({ title: "Copied reset command", body: command, level: "success", timeout: 3000 });
-  }
-
   // One window, two lines: name (+ verdict when off pace) over a muted reset line, the bar on
   // the right half, one right-aligned value. Exact reset time sits in the tooltip.
   renderMeterRow(t, { b, label, sub, isCap, highlight, resetCredits, nowMs }) {
@@ -955,7 +949,6 @@ export default class TokenmaxxMod extends View {
   }
 
   // Saved-resets pill in a login header: muted count, accent when a usable reset expires soon.
-  // Clicking copies the command; the dialog never spends a reset.
   renderResetPill(t, login, nowMs) {
     const info = describeResetCredits(login.resetCredits, nowMs);
     if (!info) return null;
@@ -969,12 +962,7 @@ export default class TokenmaxxMod extends View {
       .border_color(info.urgent ? t.accent : t.border)
       .text_size(11)
       .text_color(info.urgent ? t.accent : t.muted)
-      .cursor_pointer()
-      .hover((s) => s.opacity(0.8))
-      .tooltip(info.command ? `${info.tip}\nClick to copy ${info.command}` : info.tip)
-      .on_click((_e, cx) => {
-        if (info.command) this.copyResetCommand(cx, info.command);
-      })
+      .tooltip(info.tip)
       .child(info.pill);
   }
 
