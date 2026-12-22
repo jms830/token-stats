@@ -33,6 +33,7 @@ import {
   compareHighlightIds,
   compareLabel,
   describeWindowVerdict,
+  describeResetCredits,
   evaluateDesktopAlerts,
   formatDataAge,
   formatPctText,
@@ -40,6 +41,7 @@ import {
   formatResetsIn,
   formatSidebarPills,
   groupQuotaByLogin,
+  loginScope,
   paceTickPct,
   parseQuotaSnapshot,
   snapshotOutlivedReset,
@@ -51,7 +53,9 @@ import {
   dialogTargetSource,
   targetLabel,
   labelToastForTarget,
+  resetAvailableText,
   stateColorKey,
+  verdictVisible,
 } from "./quota-logic.js";
 
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
@@ -854,182 +858,197 @@ export default class TokenmaxxMod extends View {
       );
   }
 
-  // Right column of a row: verdict, quota left, countdown-first reset (exact time in a tooltip).
-  renderRowRight(t, b, nowMs, { isCap, size, color, muted }) {
+  // Copy the exact command that spends a saved reset. The dialog never runs it.
+  copyResetCommand(cx, command) {
+    cx.write_to_clipboard(command);
+    notify({ title: "Copied reset command", body: command, level: "success", timeout: 3000 });
+  }
+
+  // One window, two lines: name (+ verdict when off pace) over a muted reset line, the bar on
+  // the right half, one right-aligned value. Exact reset time sits in the tooltip.
+  renderMeterRow(t, { b, label, sub, isCap, highlight, resetCredits, nowMs }) {
     const verdict = describeWindowVerdict(b, { isCap });
     const exact = formatResetExact(b.resets_in_secs, b.resets_at ?? null, nowMs);
-    return h_flex()
-      .w(250)
-      .flex_none()
-      .gap(8)
-      .items_center()
-      .text_size(size)
-      .child(
-        div()
-          .id(`tm-verdict-${b.id}`)
-          .w(52)
-          .flex_none()
-          .text_color(t[verdict.colorKey] ?? t.muted)
-          .tooltip(verdict.tip)
-          .child(verdict.text),
-      )
-      .child(
-        h_flex()
-          .w(36)
-          .flex_none()
-          .justify_end()
-          .child(div().font_semibold().text_color(color).child(formatPctText(b.remaining_pct))),
-      )
-      .child(
-        div()
-          .id(`tm-resets-${b.id}`)
-          .flex_1()
-          .min_w(0)
-          .truncate()
-          .text_color(muted)
-          .when(Boolean(exact), (el) => el.tooltip(`Resets ${exact}`))
-          .child(formatResetsIn(b, nowMs)),
-      );
-  }
-
-  renderNote(t, b) {
-    const note = describeWindowVerdict(b).note;
-    return note ? div().pl(14).text_size(11).text_color(t.dim).child(note) : null;
-  }
-
-  renderWindowRow(t, row, nowMs, highlight) {
-    const b = row.bucket;
+    const resets = formatResetsIn(b, nowMs);
+    const avail = resetAvailableText(resetCredits, b.pacing?.state);
+    const sub2 = `${resets.charAt(0).toUpperCase()}${resets.slice(1)}${avail ? ` · ${avail}` : ""}`;
     const color = this.tone(t, b.pacing?.state);
-    const label = row.model ? `${row.label} · ${row.model} cap` : row.label;
-    const note = this.renderNote(t, b);
+    const small = isCap;
     return v_flex()
-      .rounded(4)
+      .py(4)
+      .px(8)
+      .rounded(8)
       .when(highlight, (el) => el.bg(t.hover))
       .child(
         h_flex()
-          .h(22)
-          .gap(12)
+          .gap(16)
           .items_center()
           .child(
-            h_flex()
-              .w(150)
-              .flex_none()
+            v_flex()
+              .flex_1()
               .min_w(0)
-              .gap(6)
-              .items_center()
-              .child(div().flex_none().text_size(12.5).text_color(t.foreground).child(label))
-              .when(Boolean(row.pool), (el) =>
-                el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(row.pool)),
+              .gap(1)
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_baseline()
+                  .child(div().flex_none().text_size(small ? 12 : 13).text_color(small ? t.muted : t.foreground).child(label))
+                  .when(Boolean(sub), (el) =>
+                    el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(sub)),
+                  )
+                  .when(verdictVisible(verdict), (el) =>
+                    el.child(
+                      div()
+                        .id(`tm-verdict-${b.id}`)
+                        .flex_none()
+                        .text_size(11.5)
+                        .font_semibold()
+                        .text_color(t[verdict.colorKey] ?? t.muted)
+                        .tooltip(verdict.tip)
+                        .child(verdict.text),
+                    ),
+                  ),
+              )
+              .child(
+                div()
+                  .id(`tm-resets-${b.id}`)
+                  .truncate()
+                  .text_size(11.5)
+                  .text_color(t.dim)
+                  .when(Boolean(exact), (el) => el.tooltip(`Resets ${exact}`))
+                  .child(sub2),
               ),
           )
-          .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, 6))
-          .child(this.renderRowRight(t, b, nowMs, { isCap: Boolean(row.model), size: 12, color: t.foreground, muted: t.muted })),
-      )
-      .when(Boolean(note), (el) => el.child(note));
-  }
-
-  renderCapRow(t, cap, nowMs, highlight) {
-    const b = cap.bucket;
-    const color = this.tone(t, b.pacing?.state);
-    const empty = b.pacing?.state === "exhausted";
-    const note = this.renderNote(t, b);
-    return v_flex()
-      .rounded(4)
-      .when(highlight, (el) => el.bg(t.hover))
-      .child(
-        h_flex()
-          .h(18)
-          .gap(12)
-          .items_center()
           .child(
-            div()
-              .w(150)
-              .flex_none()
-              .pl(14)
-              .truncate()
-              .text_size(11.5)
-              .text_color(empty ? color : t.muted)
-              .child(`↳ ${cap.model} cap`),
-          )
-          .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, 3))
-          .child(
-            this.renderRowRight(t, b, nowMs, {
-              isCap: true,
-              size: 11.5,
-              color: empty ? color : t.muted,
-              muted: t.dim,
-            }),
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(14)
+              .items_center()
+              .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, small ? 4 : 6))
+              .child(
+                div()
+                  .w(64)
+                  .flex_none()
+                  .text_size(small ? 12 : 13)
+                  .font_semibold()
+                  .text_color(small ? t.muted : t.foreground)
+                  .text_right()
+                  .child(b.remaining_pct === null || b.remaining_pct === undefined ? "n/a" : `${formatPctText(b.remaining_pct)} left`),
+              ),
           ),
       )
-      .when(Boolean(note), (el) => el.child(note));
+      .when(Boolean(verdict.note), (el) => el.child(div().pt(2).text_size(11).text_color(t.dim).child(verdict.note)));
   }
 
   renderPlanBadge(t, plan) {
     return div()
       .flex_none()
-      .px(6)
-      .py(1)
-      .rounded(4)
-      .border_1()
-      .border_color(t.border)
+      .px(8)
+      .py(2)
+      .rounded_full()
       .bg(t.raised)
-      .text_size(10.5)
+      .text_size(11)
       .font_normal()
       .text_color(t.muted)
       .child(plan);
   }
 
+  // Saved-resets pill in a login header: muted count, accent when a usable reset expires soon.
+  // Clicking copies the command; the dialog never spends a reset.
+  renderResetPill(t, login, nowMs) {
+    const info = describeResetCredits(login.resetCredits, nowMs);
+    if (!info) return null;
+    return h_flex()
+      .id(`tm-reset-${login.key}`)
+      .flex_none()
+      .px(8)
+      .py(2)
+      .rounded_full()
+      .border_1()
+      .border_color(info.urgent ? t.accent : t.border)
+      .text_size(11)
+      .text_color(info.urgent ? t.accent : t.muted)
+      .cursor_pointer()
+      .hover((s) => s.opacity(0.8))
+      .tooltip(info.command ? `${info.tip}\nClick to copy ${info.command}` : info.tip)
+      .on_click((_e, cx) => {
+        if (info.command) this.copyResetCommand(cx, info.command);
+      })
+      .child(info.pill);
+  }
+
+  // A login is one rounded card: title-case header with plan and resets, muted scope, its meters.
   renderLogin(t, login, nowMs, highlighted) {
+    const scope = loginScope(login);
     return v_flex()
-      .gap(3)
+      .p(16)
+      .gap(10)
+      .rounded(12)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
       .child(
-        h_flex()
-          .gap(6)
-          .pb(2)
-          .items_center()
-          .text_size(11)
-          .font_semibold()
-          .child(div().text_color(t.muted).child(login.familyTitle.toUpperCase()))
-          .when(Boolean(login.name), (el) =>
-            el
-              .child(div().text_color(t.dim).child("·"))
-              .child(div().text_color(t.foreground).child(login.name)),
+        v_flex()
+          .gap(2)
+          .px(8)
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(
+                div()
+                  .flex_none()
+                  .text_size(14)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child(login.name ? `${login.familyTitle} · ${login.name}` : login.familyTitle),
+              )
+              .when(Boolean(login.plan), (el) => el.child(this.renderPlanBadge(t, login.plan)))
+              .child(div().flex_1())
+              .when(Boolean(login.resetCredits), (el) => el.child(this.renderResetPill(t, login, nowMs))),
           )
-          .when(Boolean(login.plan), (el) => el.child(this.renderPlanBadge(t, login.plan))),
+          .when(Boolean(scope), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(scope))),
       )
       .children(
         login.rows.flatMap((row) => [
-          this.renderWindowRow(t, row, nowMs, highlighted.has(row.bucket.id)),
-          ...row.caps.map((cap) => this.renderCapRow(t, cap, nowMs, highlighted.has(cap.bucket.id))),
+          this.renderMeterRow(t, {
+            b: row.bucket,
+            label: row.model ? `${row.label} · ${row.model} cap` : row.label,
+            sub: row.pool,
+            isCap: Boolean(row.model),
+            highlight: highlighted.has(row.bucket.id),
+            resetCredits: login.resetCredits,
+            nowMs,
+          }),
+          ...row.caps.map((cap) =>
+            this.renderMeterRow(t, {
+              b: cap.bucket,
+              label: `${cap.model} cap`,
+              sub: null,
+              isCap: true,
+              highlight: highlighted.has(cap.bucket.id),
+              resetCredits: login.resetCredits,
+              nowMs,
+            }),
+          ),
         ]),
       );
   }
 
-  // Column legend above the meter list: the bar is quota left, the tick is even pace.
+  // Small key to the bar: fill is quota left, tick is even pace.
   renderLegend(t) {
     return h_flex()
       .px(18)
-      .pt(8)
-      .pb(2)
-      .gap(12)
+      .pb(8)
+      .gap(5)
       .items_center()
-      .text_size(10.5)
-      .font_semibold()
+      .text_size(11)
       .text_color(t.dim)
-      .child(div().w(150).flex_none().child("Account / Window"))
-      .child(
-        h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(5)
-          .items_center()
-          .justify_center()
-          .child("Quota left")
-          .child("·")
-          .child(div().w(2).h(10).rounded(1).bg(t.foreground).opacity(0.7))
-          .child("Time left"),
-      )
-      .child(h_flex().w(250).flex_none().justify_end().child("Verdict · Left · Resets"));
+      .child("Bar: quota left")
+      .child("·")
+      .child(div().w(2).h(9).rounded(1).bg(t.foreground).opacity(0.7))
+      .child("time left");
   }
 
   // Drawer for windows ccstat cannot pace and cannot date: collapsed until asked for.
@@ -1066,9 +1085,9 @@ export default class TokenmaxxMod extends View {
       .id(`tm-card-${key}`)
       .flex_1()
       .min_w(0)
-      .p(12)
+      .p(14)
       .gap(8)
-      .rounded(8)
+      .rounded(12)
       .bg(t.surface)
       .border_1()
       .border_color(t.border)
@@ -1265,11 +1284,8 @@ export default class TokenmaxxMod extends View {
           .flex_1()
           .min_h(0)
           .px(18)
-          .pt(12)
           .pb(14)
           .gap(12)
-          .border_t(1)
-          .border_color(t.border)
           .overflow_y_scrollbar()
           .children(logins.map((login) => this.renderLogin(t, login, nowMs, highlighted)))
           .when(Boolean(snapshot) && logins.length === 0 && !this.loading, (el) =>

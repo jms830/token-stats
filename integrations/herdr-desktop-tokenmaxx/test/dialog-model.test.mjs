@@ -7,6 +7,9 @@ import test from "node:test";
 
 import {
   buildNoDataDrawer,
+  describeResetCredits,
+  resetAvailableText,
+  verdictVisible,
   buildVerdicts,
   compareHighlightIds,
   compareLabel,
@@ -18,6 +21,7 @@ import {
   formatResetsIn,
   groupQuotaByLogin,
   includedQuotaNote,
+  loginScope,
   paceTickPct,
   parseQuotaSnapshot,
   shortProviderLabel,
@@ -392,7 +396,7 @@ test("a native Claude model cap stays a cap when its all-models window is missin
   const verdicts = buildVerdicts(snapshot, NOW_MS);
   assert.deepEqual(verdicts.easeOff, []);
   assert.deepEqual(verdicts.modelCap.map((v) => v.title), ["Opus on Claude"]);
-  assert.equal(verdicts.modelCap[0].detail.includes("other models fine"), false);
+  assert.equal(verdicts.modelCap[0].detail.includes("other models still available"), false);
 });
 
 test("advice waits for current readings: old snapshots and reset windows give none", () => {
@@ -527,7 +531,7 @@ test("saved fallback readings, other exhausted limits and missing data all withh
     NOW_MS,
   );
   assert.equal(capped.modelCap.length, 1);
-  assert.doesNotMatch(capped.modelCap[0].detail, /other models fine/);
+  assert.doesNotMatch(capped.modelCap[0].detail, /other models still available/);
   // A CLIProxy Claude cap without its shared week stays a cap.
   const hub = buildVerdicts(
     snapshotOf([
@@ -568,4 +572,55 @@ test("a merged login keeps a name and an order configured on different sources",
   // The native row's order and the OMP twin's name both apply to the merged login.
   assert.deepEqual(titles(3), ["Claude Work", "Claude Home"]);
   assert.deepEqual(titles(1), ["Claude Home", "Claude Work"]);
+});
+
+const RESET = { usable: 1, saved: 4, expires_at: "2026-12-25T07:59:00Z", clears: ["5h", "7d"], target: "anthropic/98" };
+
+test("saved resets: one pill, tooltip, urgent only when a usable reset expires within 48h", () => {
+  const info = describeResetCredits(RESET, NOW_MS);
+  assert.equal(info.pill, "1 reset");
+  assert.equal(info.urgent, false);
+  assert.equal(info.tip, "1 usable now · 4 saved · expires Fri 7:59 AM · clears 5h + weekly");
+  assert.equal(info.command, "omp usage reset anthropic/98");
+  const tomorrow = describeResetCredits({ ...RESET, expires_at: "2026-12-21T07:59:00Z" }, NOW_MS);
+  assert.deepEqual([tomorrow.pill, tomorrow.urgent], ["1 reset · expires tomorrow", true]);
+  assert.equal(describeResetCredits({ ...RESET, expires_at: "2026-12-20T23:00:00Z" }, NOW_MS).pill, "1 reset · expires today");
+  // 2 days out, still inside 48h: the weekday.
+  assert.equal(describeResetCredits({ ...RESET, expires_at: "2026-12-22T06:00:00Z" }, NOW_MS).pill, "1 reset · expires Tue");
+  // Just past 48h: no urgency.
+  assert.equal(describeResetCredits({ ...RESET, expires_at: "2026-12-22T21:00:00Z" }, NOW_MS).urgent, false);
+  // Nothing usable: no urgency, the pill falls back to the saved count.
+  const none = describeResetCredits({ usable: 0, saved: 2, expires_at: "2026-12-21T07:59:00Z" }, NOW_MS);
+  assert.deepEqual([none.pill, none.urgent, none.tip], ["2 saved", false, "0 usable now · 2 saved"]);
+  assert.equal(describeResetCredits(null, NOW_MS), null);
+});
+
+test("a usable reset is mentioned only for throttled or empty windows of that login", () => {
+  assert.equal(resetAvailableText(RESET, "throttle"), "1 reset available");
+  assert.equal(resetAvailableText(RESET, "exhausted"), "1 reset available");
+  assert.equal(resetAvailableText(RESET, "on_pace"), null);
+  assert.equal(resetAvailableText({ ...RESET, usable: 0 }, "throttle"), null);
+  const buckets = realisticBuckets().map((b) => {
+    if (b.id === "omp:anthropic-99:7d") return { ...b, reset_credits: RESET, remaining_pct: 0, pacing: { state: "exhausted" } };
+    if (b.account === "anthropic-99") return { ...b, reset_credits: RESET };
+    return b;
+  });
+  const verdicts = buildVerdicts(snapshotOf(buckets), NOW_MS);
+  assert.equal(verdicts.easeOff[0].reason, "window is empty · 1 reset available");
+  assert.match(verdicts.modelCap[0].reason, /· 1 reset available$/);
+  // Other logins keep their plain reasons.
+  assert.equal(buildVerdicts(snapshotOf(realisticBuckets()), NOW_MS).useNow[0].reason, "ahead of 5-hour pace");
+  assert.equal(groupQuotaByLogin(snapshotOf(buckets)).logins.find((l) => l.name === "Work 2").resetCredits.target, "anthropic/98");
+  assert.equal(groupQuotaByLogin(snapshotOf(buckets)).logins.find((l) => l.name === "Work 1").resetCredits, null);
+});
+
+test("row verdict text hides on pace and unpaced windows only; scope names model caps", () => {
+  const v = (state) => verdictVisible(describeWindowVerdict({ pacing: { state } }));
+  assert.deepEqual(
+    ["push_hard", "upgrade_tier", "on_pace", "throttle", "exhausted", "unknown"].map(v),
+    [true, true, false, true, true, false],
+  );
+  const { logins } = groupQuotaByLogin(snapshotOf(realisticBuckets()));
+  assert.equal(loginScope(logins[0]), "All models · Fable capped separately");
+  assert.equal(loginScope(logins.find((l) => l.family === "codex")), null);
 });

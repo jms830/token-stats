@@ -515,8 +515,10 @@ export function groupQuotaByLogin(snapshot) {
     const proxyService = cliproxyService(rep);
     const title = proxyService ? `CLIProxy ${familyTitle(proxyService)}` : familyTitle(entry.family);
     const plan = typeof rep?.plan_type === "string" ? rep.plan_type.trim() : "";
+    const resetCredits = entry.members.find((b) => b?.reset_credits)?.reset_credits ?? null;
     return {
       key: entry.key,
+      resetCredits,
       family: entry.family,
       familyTitle: title,
       name,
@@ -641,6 +643,86 @@ export function windowTooltip(bucket, nowMs = Date.now()) {
   const exact = formatResetExact(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
   const state = bucket?.pacing?.state;
   return [exact ? `Resets ${exact}` : null, state ? `ccstat: ${state}` : null].filter(Boolean).join(" · ");
+}
+
+const CLEARS_NAMES = { "1d": "daily", "7d": "weekly", "30d": "monthly" };
+
+/** `2:59 AM` style clock for a Date in local time. */
+function clock12(d) {
+  const h = d.getHours();
+  return `${h % 12 === 0 ? 12 : h % 12}:${String(d.getMinutes()).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+}
+
+/**
+ * A login's saved resets as the dialog shows them, or `null` without any. `pill` is the one
+ * header pill (`1 reset`, or `1 reset · expires tomorrow` when a usable reset expires within
+ * 48h, which also sets `urgent`); `tip` is its tooltip; `command` is what the pill copies (never
+ * run by the dialog: spending a reset is the user's call).
+ */
+export function describeResetCredits(rc, nowMs = Date.now()) {
+  if (!rc || typeof rc !== "object") return null;
+  const usable = Number.isFinite(rc.usable) ? rc.usable : 0;
+  const saved = Number.isFinite(rc.saved) ? rc.saved : usable;
+  if (usable <= 0 && saved <= 0) return null;
+  const expiresMs = rc.expires_at ? Date.parse(rc.expires_at) : Number.NaN;
+  const hasExpiry = usable > 0 && Number.isFinite(expiresMs);
+  const expiry = hasExpiry ? new Date(expiresMs) : null;
+  const clears =
+    Array.isArray(rc.clears) && rc.clears.length > 0
+      ? rc.clears.map((c) => CLEARS_NAMES[String(c).toLowerCase()] ?? String(c)).join(" + ")
+      : null;
+  let soon = null;
+  if (hasExpiry && expiresMs - nowMs <= 48 * 3_600_000) {
+    const startOfDay = (ms) => {
+      const d = new Date(ms);
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    };
+    const days = Math.round((startOfDay(expiresMs) - startOfDay(nowMs)) / 86_400_000);
+    soon = days <= 0 ? "today" : days === 1 ? "tomorrow" : DAY_NAMES[expiry.getDay()];
+  }
+  const tip = [
+    `${usable} usable now`,
+    `${saved} saved`,
+    expiry ? `expires ${DAY_NAMES[expiry.getDay()]} ${clock12(expiry)}` : null,
+    clears ? `clears ${clears}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const count = usable > 0 ? `${usable} reset${usable === 1 ? "" : "s"}` : `${saved} saved`;
+  return {
+    usable,
+    saved,
+    pill: soon ? `${count} · expires ${soon}` : count,
+    urgent: Boolean(soon),
+    tip,
+    command: rc.target ? `omp usage reset ${rc.target}` : null,
+  };
+}
+
+/** `1 reset available` when this login can spend a reset and the window is throttled or empty. */
+export function resetAvailableText(rc, state) {
+  const usable = Number.isFinite(rc?.usable) ? rc.usable : 0;
+  if (usable <= 0 || (state !== "throttle" && state !== "exhausted")) return null;
+  return `${usable} reset${usable === 1 ? "" : "s"} available`;
+}
+
+/** Muted one-line scope of a login's windows: which models its cap rows limit separately. */
+export function loginScope(login) {
+  const models = new Set();
+  let accountWide = false;
+  for (const row of login?.rows ?? []) {
+    if (row.model) models.add(row.model);
+    else accountWide = true;
+    for (const cap of row.caps) models.add(cap.model);
+  }
+  if (models.size === 0) return null;
+  const list = [...models].sort().join(", ");
+  return accountWide ? `All models · ${list} capped separately` : `${list} only`;
+}
+
+/** Whether a row shows its verdict text: only when the window is not simply on pace or unpaced. */
+export function verdictVisible(verdict) {
+  return verdict.text !== "On pace" && verdict.text !== "No pace";
 }
 
 /**
@@ -851,6 +933,10 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
   const left = (b) => `${formatPctText(b.remaining_pct)} left · ${formatResetsIn(b, nowMs)}`;
   let windows = 0;
   let onPace = 0;
+  const withReset = (reason, login, state) => {
+    const avail = resetAvailableText(login.resetCredits, state);
+    return avail ? `${reason} · ${avail}` : reason;
+  };
 
   const place = (bucket, title, cap, login) => {
     windows += 1;
@@ -863,7 +949,7 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
     if (state === "push_hard" || state === "upgrade_tier") {
       useNow.push({ ...item, detail: left(bucket), reason: stateReason(bucket) });
     } else if (state === "throttle") {
-      easeOff.push({ ...item, detail: left(bucket), reason: stateReason(bucket) });
+      easeOff.push({ ...item, detail: left(bucket), reason: withReset(stateReason(bucket), login, state) });
     } else if (state === "exhausted" && cap) {
       // Only vouch for the other models when every other limit on the login (each shared
       // window and each other model cap) is a current reading with quota left.
@@ -880,10 +966,10 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
         model: cap.model,
         title: `${cap.model} on ${loginOwner(login)}`,
         detail: `Capped · ${formatResetsIn(bucket, nowMs)}${othersFine ? " · other models still available" : ""}`,
-        reason: modelCapReason(logins, login, cap.model, nowMs),
+        reason: withReset(modelCapReason(logins, login, cap.model, nowMs), login, state),
       });
     } else if (state === "exhausted") {
-      easeOff.push({ ...item, detail: left(bucket), reason: stateReason(bucket) });
+      easeOff.push({ ...item, detail: left(bucket), reason: withReset(stateReason(bucket), login, state) });
     }
   };
 
