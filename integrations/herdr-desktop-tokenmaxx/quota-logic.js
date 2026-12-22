@@ -943,7 +943,17 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
     if (windowElapsed(bucket, nowMs) || isFallbackReading(bucket)) return;
     const state = bucket?.pacing?.state;
     if (state === "on_pace") onPace += 1;
-    const item = { id: bucket.id, state, title, tip: windowTooltip(bucket, nowMs) };
+    const countdown = formatCountdown(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
+    const resetNote = resetAvailableText(login.resetCredits, state);
+    const item = {
+      id: bucket.id,
+      state,
+      title,
+      tip: windowTooltip(bucket, nowMs),
+      loginKey: login.key,
+      left: `${formatPctText(bucket.remaining_pct)} left · ${countdown === "-" ? "no reset" : countdown}`,
+      ...(resetNote ? { resetNote } : {}),
+    };
     if (state === "push_hard" || state === "upgrade_tier") {
       useNow.push({ ...item, detail: left(bucket), reason: stateReason(bucket) });
     } else if (state === "throttle") {
@@ -999,6 +1009,45 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
   // Windows without reset data are windows too: "every window is on pace" cannot hold over them.
   const status = known !== "quiet" && noData.length > 0 ? "quiet" : known;
   return { useNow, easeOff, modelCap, status };
+}
+
+const SUMMARY_GROUPS = [
+  ["use", "USE NOW", "useNow"],
+  ["ease", "EASE OFF", "easeOff"],
+  ["cap", "MODEL CAP", "modelCap"],
+];
+
+/**
+ * The dialog's compact summary: one line per verdict item under USE NOW / EASE OFF / MODEL CAP,
+ * at most `max` per group. The plain-words reason (and exact reset time) is the line's tooltip;
+ * only a saved-reset note stays visible. `more` counts the hidden items and `moreLoginIndex` is
+ * the index in `logins` of the first one, so "+N more" can scroll to that login. Groups without
+ * items are left out.
+ */
+export function buildSummary(verdicts, logins, max = 4) {
+  const indexOf = (key) => (logins ?? []).findIndex((l) => l.key === key);
+  const groups = [];
+  for (const [key, label, list] of SUMMARY_GROUPS) {
+    const items = verdicts?.[list] ?? [];
+    if (items.length === 0) continue;
+    const hidden = items.slice(max);
+    groups.push({
+      key,
+      label,
+      items: items.slice(0, max).map((item) => ({
+        id: item.id,
+        state: item.state,
+        text: item.title,
+        left: item.left,
+        resetNote: item.resetNote ?? null,
+        tip: [item.reason, key === "cap" ? item.detail : null, item.tip].filter(Boolean).join("\n"),
+        loginIndex: indexOf(item.loginKey),
+      })),
+      more: hidden.length,
+      moreLoginIndex: hidden.length > 0 ? indexOf(hidden[0].loginKey) : -1,
+    });
+  }
+  return groups;
 }
 
 /** The line shown when no verdict card applies, or `null` when a card is shown. */

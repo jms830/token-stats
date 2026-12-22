@@ -5,7 +5,7 @@
 // template (shared with Pi and the Herdr TUI plugin through `ccstat quota prompt`).
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Popup, TextareaState, Textarea } from "gpui-base";
+import { v_flex, h_flex, Popup, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import {
   exec,
   readTextFile,
@@ -28,6 +28,7 @@ import {
   alertDeliveryPlan,
   buildKickoffPrompt,
   buildNoDataDrawer,
+  buildSummary,
   buildVerdicts,
   classifySummary,
   compareHighlightIds,
@@ -60,6 +61,8 @@ import {
 
 const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
 const TARGET_KEY = "tokenmaxx:target";
+// A dialog wider than this (in window px) lays its login cards out in two columns.
+const WIDE_DIALOG_PX = 1000;
 
 // Cooldown state is kept per machine, so one machine's alert never mutes another's.
 function alertStorageKey(machine) {
@@ -108,6 +111,9 @@ export default class TokenmaxxMod extends View {
     this.drawerOpen = false;
     // The dialog takes the keyboard for R / C / Esc.
     this.handle = cx.focus_handle();
+    // The one scroll region of the dialog, and whether it is wide enough for two login columns.
+    this.scroll = ScrollHandle.new();
+    this.wide = false;
 
     if (checking()) {
       return;
@@ -575,8 +581,8 @@ export default class TokenmaxxMod extends View {
       // Raw props: the dialog re-validates them, so a bad `machine` errors there too.
       props: { view: "overlay", ccstatBin: own.ccstatBin ?? null, machine: own.machine ?? null },
       kind: "dialog",
-      width: 760,
-      height: 700,
+      width: 900,
+      height: 680,
     });
   }
 
@@ -869,7 +875,7 @@ export default class TokenmaxxMod extends View {
     const color = this.tone(t, b.pacing?.state);
     const small = isCap;
     return v_flex()
-      .py(4)
+      .py(1)
       .px(8)
       .rounded(8)
       .when(highlight, (el) => el.bg(t.hover))
@@ -970,33 +976,36 @@ export default class TokenmaxxMod extends View {
   renderLogin(t, login, nowMs, highlighted) {
     const scope = loginScope(login);
     return v_flex()
-      .p(16)
-      .gap(10)
+      .p(10)
+      .gap(2)
       .rounded(12)
       .bg(t.surface)
       .border_1()
       .border_color(t.border)
       .child(
-        v_flex()
-          .gap(2)
+        h_flex()
+          .gap(8)
           .px(8)
+          .items_center()
           .child(
-            h_flex()
-              .gap(8)
-              .items_center()
-              .child(
-                div()
-                  .flex_none()
-                  .text_size(14)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child(login.name ? `${login.familyTitle} · ${login.name}` : login.familyTitle),
-              )
-              .when(Boolean(login.plan), (el) => el.child(this.renderPlanBadge(t, login.plan)))
-              .child(div().flex_1())
-              .when(Boolean(login.resetCredits), (el) => el.child(this.renderResetPill(t, login, nowMs))),
+            div()
+              .flex_none()
+              .text_size(14)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(login.name ? `${login.familyTitle} · ${login.name}` : login.familyTitle),
           )
-          .when(Boolean(scope), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(scope))),
+          .when(Boolean(login.plan), (el) => el.child(this.renderPlanBadge(t, login.plan)))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(scope ?? ""),
+          )
+          .when(Boolean(login.resetCredits), (el) => el.child(this.renderResetPill(t, login, nowMs))),
       )
       .children(
         login.rows.flatMap((row) => [
@@ -1027,8 +1036,6 @@ export default class TokenmaxxMod extends View {
   // Small key to the bar: fill is quota left, tick is even pace.
   renderLegend(t) {
     return h_flex()
-      .px(18)
-      .pb(8)
       .gap(5)
       .items_center()
       .text_size(11)
@@ -1067,56 +1074,74 @@ export default class TokenmaxxMod extends View {
       );
   }
 
-  renderVerdictCard(t, key, label, color, items, action = null) {
-    const shown = items.slice(0, 3);
-    return v_flex()
-      .id(`tm-card-${key}`)
-      .flex_1()
-      .min_w(0)
-      .p(14)
-      .gap(8)
-      .rounded(12)
-      .bg(t.surface)
-      .border_1()
-      .border_color(t.border)
-      .child(div().text_size(10.5).font_semibold().text_color(color).child(label))
+  // One line per verdict item under small headings; the reason sits in the line's tooltip.
+  renderSummary(t, groups, { base, cols, capModel, comparing }) {
+    const colors = { use: t.ansi2, ease: t.working, cap: t.blocked };
+    return h_flex()
+      .flex_wrap()
+      .gap(16)
+      .items_start()
       .children(
-        shown.map((item) =>
-          h_flex()
-            .gap(8)
-            .items_start()
-            .child(div().mt(5).size(6).flex_none().rounded_full().bg(this.tone(t, item.state)))
+        groups.map((group) =>
+          v_flex()
+            .id(`tm-sum-${group.key}`)
+            .flex_1()
+            .min_w(250)
+            .gap(3)
             .child(
-              v_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(1)
-                .child(
-                  div()
-                    .truncate()
-                    .text_size(12.5)
-                    .font_semibold()
-                    .text_color(t.foreground)
-                    .child(item.title),
-                )
-                .child(
-                  div()
-                    .id(`tm-detail-${key}-${item.id}`)
-                    .text_size(11.5)
-                    .text_color(t.muted)
-                    .when(Boolean(item.tip), (el) => el.tooltip(item.tip))
-                    .child(item.detail),
-                )
-                .when(Boolean(item.reason), (el) =>
-                  el.child(div().text_size(11.5).text_color(t.dim).child(item.reason)),
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(div().text_size(10.5).font_semibold().text_color(colors[group.key]).child(group.label))
+                .when(group.key === "cap" && Boolean(capModel), (el) =>
+                  el.child(
+                    this.button(t, "tm-compare-cap", compareLabel(capModel), {
+                      primary: comparing,
+                      tooltip: `Highlight every login's ${capModel} cap below. Does not switch accounts.`,
+                      onClick: (_e, cx) => {
+                        this.compareModel = comparing ? null : capModel;
+                        cx.notify();
+                      },
+                    }),
+                  ),
                 ),
+            )
+            .children(
+              group.items.map((item) =>
+                h_flex()
+                  .id(`tm-sum-${group.key}-${item.id}`)
+                  .gap(8)
+                  .items_center()
+                  .tooltip(item.tip)
+                  .child(div().size(6).flex_none().rounded_full().bg(this.tone(t, item.state)))
+                  .child(
+                    div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(item.text),
+                  )
+                  .child(div().flex_none().text_size(12).text_color(t.muted).child(item.left))
+                  .when(Boolean(item.resetNote), (el) =>
+                    el.child(div().flex_none().text_size(11.5).text_color(t.accent).child(`· ${item.resetNote}`)),
+                  ),
+              ),
+            )
+            .when(group.more > 0, (el) =>
+              el.child(
+                h_flex()
+                  .id(`tm-more-${group.key}`)
+                  .pl(14)
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .cursor_pointer()
+                  .hover((s) => s.text_color(t.foreground))
+                  .tooltip("Scroll to the first of these logins")
+                  .on_click((_e, cx) => {
+                    this.scroll.scroll_to_item(base + Math.floor(Math.max(group.moreLoginIndex, 0) / cols));
+                    cx.notify();
+                  })
+                  .child(`+${group.more} more`),
+              ),
             ),
         ),
-      )
-      .when(items.length > shown.length, (el) =>
-        el.child(div().text_size(11).text_color(t.dim).child(`+${items.length - shown.length} more below`)),
-      )
-      .when(Boolean(action), (el) => el.child(h_flex().pt(2).child(action)));
+      );
   }
 
   renderOverlayView(t) {
@@ -1138,49 +1163,26 @@ export default class TokenmaxxMod extends View {
         ? "could not read ccstat"
         : "loading…";
 
-    const cards = [];
-    if (verdicts.useNow.length > 0) {
-      cards.push(
-        this.renderVerdictCard(
-          t,
-          "use",
-          "USE NOW",
-          t.ansi2,
-          verdicts.useNow,
-          this.button(
-            t,
-            "tm-copy-prompt",
-            this.promptTextLoading ? "Preparing prompt…" : this.copied ? "Copied" : "Copy kickoff prompt",
-            {
-              primary: true,
-              hint: "C",
-              onClick: (_e, cx) => this.copyPrompt(cx),
-            },
-          ),
-        ),
+    const groups = buildSummary(verdicts, logins);
+    const hasSummary = groups.length > 0 || Boolean(verdictNote);
+    const cols = this.wide ? 2 : 1;
+    // Direct children of the scroll region before the first login row: summary (if any), legend.
+    const base = hasSummary ? 2 : 1;
+    const summary = v_flex()
+      .gap(8)
+      .when(groups.length > 0, (el) =>
+        el.child(this.renderSummary(t, groups, { base, cols, capModel, comparing })),
+      )
+      .when(groups.length === 0 && Boolean(verdictNote), (el) =>
+        el.child(div().text_size(12.5).text_color(t.muted).child(verdictNote)),
       );
-    }
-    if (verdicts.easeOff.length > 0) {
-      cards.push(this.renderVerdictCard(t, "ease", "EASE OFF", t.working, verdicts.easeOff));
-    }
-    if (verdicts.modelCap.length > 0) {
-      cards.push(
-        this.renderVerdictCard(
-          t,
-          "cap",
-          "MODEL CAP",
-          t.blocked,
-          verdicts.modelCap,
-          this.button(t, "tm-compare-cap", compareLabel(capModel), {
-            primary: comparing,
-            tooltip: `Highlight every login's ${capModel} cap below. Does not switch accounts.`,
-            onClick: (_e, cx) => {
-              this.compareModel = comparing ? null : capModel;
-              cx.notify();
-            },
-          }),
-        ),
-      );
+    // Login cards sit in rows, one per direct child of the scroll region, so "+N more" can
+    // scroll to a row. Wide dialogs put two cards in a row.
+    const rows = [];
+    for (let i = 0; i < logins.length; i += cols) {
+      const cards = logins.slice(i, i + cols).map((login) => this.renderLogin(t, login, nowMs, highlighted).flex_1().min_w(0));
+      while (cards.length < cols) cards.push(div().flex_1());
+      rows.push(h_flex().gap(10).items_stretch().children(cards));
     }
     // The prompt editor reuses the dialog's button style.
     const actionButton = (id, label, primary, onClick) => this.button(t, id, label, { primary, onClick });
@@ -1190,6 +1192,13 @@ export default class TokenmaxxMod extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onOverlayKey(e, cx))
       .size_full()
+      .on_size_change((size, cx) => {
+        const wide = size.width > WIDE_DIALOG_PX;
+        if (wide !== this.wide) {
+          this.wide = wide;
+          cx.notify();
+        }
+      })
       .min_h(0)
       .bg(t.popover)
       .text_size(13)
@@ -1214,6 +1223,18 @@ export default class TokenmaxxMod extends View {
                   .text_color(stale ? t.working : t.dim)
                   .child(`${targetLabel(this.target())} · ${ageText}`),
               ),
+          )
+          .child(
+            this.button(
+              t,
+              "tm-copy-prompt",
+              this.promptTextLoading ? "Preparing prompt…" : this.copied ? "Copied" : "Copy kickoff prompt",
+              {
+                primary: verdicts.useNow.length > 0,
+                hint: "C",
+                onClick: (_e, cx) => this.copyPrompt(cx),
+              },
+            ),
           )
           .child(
             this.button(t, "tm-refresh", this.loading ? "Refreshing…" : "Refresh", {
@@ -1259,23 +1280,24 @@ export default class TokenmaxxMod extends View {
         ),
       )
       .when(this.editingPrompt, (el) => el.child(this.renderPromptEditor(t, actionButton)))
-      .when(!this.editingPrompt && cards.length > 0, (el) =>
-        el.child(h_flex().px(18).pb(14).gap(10).items_stretch().children(cards)),
-      )
-      .when(!this.editingPrompt && cards.length === 0 && Boolean(verdictNote), (el) =>
-        el.child(div().px(18).pb(12).text_size(12.5).text_color(t.muted).child(verdictNote)),
-      )
-      .when(!this.editingPrompt, (el) => el.child(this.renderLegend(t)))
       .when(!this.editingPrompt, (el) => el.child(
+        // One scroll region: summary, legend, login cards and drawer scroll together, between
+        // the fixed header above and the key-hint footer below.
         v_flex()
-          .id("tm-list")
+          .id("tm-scroll")
           .flex_1()
           .min_h(0)
           .px(18)
+          .pt(12)
           .pb(14)
-          .gap(12)
+          .gap(10)
+          .border_t(1)
+          .border_color(t.border)
+          .track_scroll(this.scroll)
           .overflow_y_scrollbar()
-          .children(logins.map((login) => this.renderLogin(t, login, nowMs, highlighted)))
+          .when(hasSummary, (el) => el.child(summary))
+          .child(this.renderLegend(t))
+          .children(rows)
           .when(Boolean(snapshot) && logins.length === 0 && !this.loading, (el) =>
             el.child(
               div()

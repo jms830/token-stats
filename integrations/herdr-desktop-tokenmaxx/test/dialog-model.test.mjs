@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   buildNoDataDrawer,
+  buildSummary,
   describeResetCredits,
   resetAvailableText,
   verdictVisible,
@@ -202,6 +203,8 @@ test("verdicts come from ccstat's pacing state, with a plain reason and the raw 
       detail: "40% left · resets in 11m",
       reason: "ahead of 5-hour pace",
       tip: "Resets 20:20 · ccstat: push_hard",
+      loginKey: "claude|org:0000000000a1",
+      left: "40% left · 11m",
     },
     {
       id: "antigravity:gemini-5h",
@@ -210,6 +213,8 @@ test("verdicts come from ccstat's pacing state, with a plain reason and the raw 
       detail: "90% left · resets in 2h 33m",
       reason: "far under 5-hour pace, room for a bigger model",
       tip: "Resets 22:41 · ccstat: upgrade_tier",
+      loginKey: "antigravity|antigravity:default",
+      left: "90% left · 2h 33m",
     },
   ]);
   assert.deepEqual(verdicts.easeOff, []);
@@ -223,6 +228,8 @@ test("verdicts come from ccstat's pacing state, with a plain reason and the raw 
       detail: "Capped · resets in 1d 11h · other models still available",
       reason: "Work 1 Fable has 75% left, but its 5h window is at 40% (resets in 11m).",
       tip: "Resets Tue 08:00 · ccstat: exhausted",
+      loginKey: "claude|org:0000000000b2",
+      left: "0% left · 1d 11h",
     },
   ]);
 });
@@ -622,4 +629,36 @@ test("row verdict text hides on pace and unpaced windows only; scope names model
   const { logins } = groupQuotaByLogin(snapshotOf(realisticBuckets()));
   assert.equal(loginScope(logins[0]), "All models · Fable capped separately");
   assert.equal(loginScope(logins.find((l) => l.family === "codex")), null);
+});
+
+test("summary: one short line per item, reason in the tooltip, +N more points at the first hidden login", () => {
+  const snapshot = snapshotOf(realisticBuckets());
+  const { logins } = groupQuotaByLogin(snapshot);
+  const groups = buildSummary(buildVerdicts(snapshot, NOW_MS), logins);
+  assert.deepEqual(groups.map((g) => [g.key, g.label, g.items.length, g.more]), [
+    ["use", "USE NOW", 2, 0],
+    ["cap", "MODEL CAP", 1, 0],
+  ]);
+  const first = groups[0].items[0];
+  assert.deepEqual([first.text, first.left, first.resetNote], ["Claude Work 1 · 5 hours", "40% left · 11m", null]);
+  assert.equal(first.tip, "ahead of 5-hour pace\nResets 20:20 · ccstat: push_hard");
+  assert.equal(logins[first.loginIndex].key, "claude|org:0000000000a1");
+  // Cap lines also carry the capped/other-models detail in the tooltip.
+  assert.match(groups[1].items[0].tip, /Capped · resets in 1d 11h · other models still available/);
+  // Past the limit the rest collapse into "+N more" aimed at the first hidden item's login.
+  const clipped = buildSummary(buildVerdicts(snapshot, NOW_MS), logins, 1)[0];
+  assert.deepEqual([clipped.items.length, clipped.more], [1, 1]);
+  assert.equal(logins[clipped.moreLoginIndex].key, "antigravity|antigravity:default");
+  assert.deepEqual(buildSummary(buildVerdicts(snapshotOf([]), NOW_MS), []), []);
+});
+
+test("summary keeps a saved-reset note visible on throttled or empty windows", () => {
+  const buckets = realisticBuckets().map((b) =>
+    b.account === "anthropic-99" ? { ...b, reset_credits: { usable: 1, saved: 4 }, ...(b.id === "omp:anthropic-99:7d" ? { remaining_pct: 0, pacing: { state: "exhausted" } } : {}) } : b,
+  );
+  const snapshot = snapshotOf(buckets);
+  const { logins } = groupQuotaByLogin(snapshot);
+  const ease = buildSummary(buildVerdicts(snapshot, NOW_MS), logins).find((g) => g.key === "ease");
+  assert.equal(ease.items[0].resetNote, "1 reset available");
+  assert.match(ease.items[0].tip, /window is empty · 1 reset available/);
 });
