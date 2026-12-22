@@ -4,7 +4,7 @@
 // one-click kickoff prompt copy, and an in-app editor for the kickoff prompt
 // template (shared with Pi and the Herdr TUI plugin through `ccstat quota prompt`).
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popup, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import {
   exec,
@@ -26,6 +26,7 @@ import {
 } from "herdr";
 import {
   alertDeliveryPlan,
+  budgetWindow,
   buildKickoffPrompt,
   buildNoDataDrawer,
   buildSummary,
@@ -63,6 +64,13 @@ const ALERT_STORAGE_KEY = "tokenmaxx:desktopAlertState:v1";
 const TARGET_KEY = "tokenmaxx:target";
 // A dialog wider than this (in window px) lays its login cards out in two columns.
 const WIDE_DIALOG_PX = 1000;
+// The last reading per target. Changing the window's state reopens it, and the new copy
+// starts from this instead of "loading…" (a remote machine's read takes seconds).
+const lastReading = new Map();
+const readingKey = (target) => `${target.machine ?? ""}\u0000${target.ccstatBin ?? ""}`;
+
+// A press on a control must not reach the window, which would start a drag.
+const stopPress = (_e, cx) => cx.stop_propagation();
 
 // Cooldown state is kept per machine, so one machine's alert never mutes another's.
 function alertStorageKey(machine) {
@@ -134,6 +142,7 @@ export default class TokenmaxxMod extends View {
     }
 
     this.lastAlertState = loadPersistedAlertState(this.target().machine);
+    if (!this.isSidebarMode()) this.snapshot = lastReading.get(readingKey(this.target())) ?? null;
 
     cx.timer.every(30_000, (tickCx) => {
       if (this.isSidebarMode()) {
@@ -293,6 +302,7 @@ export default class TokenmaxxMod extends View {
       this.loading = false;
       if (parsed) {
         this.snapshot = parsed;
+        lastReading.set(readingKey(target), parsed);
         this.error = null;
         if (!this.isSidebarMode()) {
           this.loadPromptText(asyncCx);
@@ -575,15 +585,19 @@ export default class TokenmaxxMod extends View {
   }
 
   openDetails() {
-    const own = props() ?? {};
-    openOverlay({
-      mod: "tokenmaxx",
-      // Raw props: the dialog re-validates them, so a bad `machine` errors there too.
-      props: { view: "overlay", ccstatBin: own.ccstatBin ?? null, machine: own.machine ?? null },
-      kind: "dialog",
-      width: 900,
-      height: 680,
-    });
+    // Raw props: the window re-validates them, so a bad `machine` errors there too.
+    openOverlay(budgetWindow(props() ?? {}, "normal"));
+  }
+
+  windowState() {
+    return props()?.windowState ?? "normal";
+  }
+
+  // Reopen this window in place at another state; it keeps its target.
+  setWindowState(state) {
+    const current = this.windowState();
+    const restore = current === "min" ? props()?.restoreState : current;
+    openOverlay(budgetWindow(this.target(), state, restore));
   }
 
   renderSidebarCard(t) {
@@ -747,6 +761,7 @@ export default class TokenmaxxMod extends View {
       .cursor_pointer()
       .hover((s) => s.opacity(0.88))
       .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
+      .on_mouse_down("left", stopPress)
       .on_click(onClick)
       .child(label)
       .when(Boolean(hint), (el) => el.child(div().text_size(10.5).opacity(0.6).child(hint)));
@@ -770,6 +785,7 @@ export default class TokenmaxxMod extends View {
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .tooltip("More actions")
+      .on_mouse_down("left", stopPress)
       .on_click((_e, cx) => {
         // The press that closed the menu from outside lands here too; don't reopen it.
         if (Date.now() - (this.menuClosedAt ?? 0) < 250) return;
@@ -1186,6 +1202,8 @@ export default class TokenmaxxMod extends View {
     }
     // The prompt editor reuses the dialog's button style.
     const actionButton = (id, label, primary, onClick) => this.button(t, id, label, { primary, onClick });
+    // Minimized, the window is its title bar alone.
+    const min = this.windowState() === "min";
 
     return v_flex()
       .id("tokenmaxx-overlay")
@@ -1209,6 +1227,7 @@ export default class TokenmaxxMod extends View {
           .pb(12)
           .gap(8)
           .items_center()
+          .child(this.grip(t))
           .child(
             h_flex()
               .flex_1()
@@ -1244,27 +1263,9 @@ export default class TokenmaxxMod extends View {
             }),
           )
           .child(this.renderMoreMenu(t))
-          .when(Boolean(p.overlay), (el) =>
-            el.child(
-              h_flex()
-                .id("tm-close")
-                .flex_none()
-                .w(26)
-                .h(26)
-                .items_center()
-                .justify_center()
-                .rounded(6)
-                .text_size(13)
-                .text_color(t.dim)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("Close (Esc)")
-                .on_click(() => closeOverlay(p.overlay))
-                .child("✕"),
-            ),
-          ),
+          .when(Boolean(p.overlay), (el) => el.child(this.windowControls(t, p.overlay))),
       )
-      .when(Boolean(this.error), (el) =>
+      .when(!min && Boolean(this.error), (el) =>
         el.child(
           div()
             .mx(18)
@@ -1279,8 +1280,8 @@ export default class TokenmaxxMod extends View {
             .child(this.error),
         ),
       )
-      .when(this.editingPrompt, (el) => el.child(this.renderPromptEditor(t, actionButton)))
-      .when(!this.editingPrompt, (el) => el.child(
+      .when(!min && this.editingPrompt, (el) => el.child(this.renderPromptEditor(t, actionButton).on_mouse_down("left", stopPress)))
+      .when(!min && !this.editingPrompt, (el) => el.child(
         // One scroll region: summary, legend, login cards and drawer scroll together, between
         // the fixed header above and the key-hint footer below.
         v_flex()
@@ -1294,6 +1295,7 @@ export default class TokenmaxxMod extends View {
           .border_t(1)
           .border_color(t.border)
           .track_scroll(this.scroll)
+          .on_mouse_down("left", stopPress)
           .overflow_y_scrollbar()
           .when(hasSummary, (el) => el.child(summary))
           .child(this.renderLegend(t))
@@ -1314,7 +1316,7 @@ export default class TokenmaxxMod extends View {
             ),
           ),
       ))
-      .child(
+      .when(!min, (el) => el.child(
         h_flex()
           .px(18)
           .py(7)
@@ -1330,7 +1332,62 @@ export default class TokenmaxxMod extends View {
               .child(this.editingPrompt ? "Esc close the editor" : "R refresh · C copy kickoff prompt · Esc close"),
           )
           .when(this.copied, (el) => el.child(div().text_color(t.ansi2).child("Kickoff prompt copied"))),
-      );
+      ));
+  }
+
+  // Where the title bar drags from: a press here isn't stopped, so Herdr moves the window,
+  // as it does from any free title bar space.
+  grip(t) {
+    const column = () => v_flex().gap(3).children([0, 1, 2].map(() => div().size(2).rounded(1).bg(t.dim)));
+    return h_flex()
+      .id("tm-grip")
+      .h(26)
+      .w(12)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .gap(3)
+      .cursor_move()
+      .tooltip("Drag to move")
+      .child(column())
+      .child(column());
+  }
+
+  // Expand or restore, minimize or restore, close: the window's own buttons.
+  windowControls(t, overlay) {
+    const state = this.windowState();
+    const control = (id, icon, label, onClick) =>
+      h_flex()
+        .id(id)
+        .flex_none()
+        .size(26)
+        .items_center()
+        .justify_center()
+        .rounded(6)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(label)
+        .accessibility_label(label)
+        .on_mouse_down("left", stopPress)
+        .on_click(onClick)
+        .child(svg(`mods/tokenmaxx/${icon}.svg`).size(14));
+    const expanded = state === "expanded" || (state === "min" && props()?.restoreState === "expanded");
+    return h_flex()
+      .flex_none()
+      .gap(2)
+      .ml(4)
+      .child(
+        expanded
+          ? control("tm-restore", "restore", "Restore size", () => this.setWindowState("normal"))
+          : control("tm-expand", "expand", "Expand", () => this.setWindowState("expanded")),
+      )
+      .child(
+        state === "min"
+          ? control("tm-unminimize", "unminimize", "Show the budget", () => this.setWindowState(props()?.restoreState ?? "normal"))
+          : control("tm-minimize", "minimize", "Minimize to the title bar", () => this.setWindowState("min")),
+      )
+      .child(control("tm-close", "close", "Close (Esc)", () => closeOverlay(overlay)));
   }
 
   renderPromptDialog(t) {

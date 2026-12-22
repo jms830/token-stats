@@ -1329,6 +1329,34 @@ export function targetLabel(target) {
   return target?.machine ? `on ${target.machine}` : "local";
 }
 
+/** Window sizes of the budget, by state. Minimized keeps the width it came from and shows the title bar only. */
+export const BUDGET_WINDOW_SIZES = {
+  normal: { width: 900, height: 680 },
+  expanded: { width: 1080, height: 800 },
+  min: { height: 58 },
+};
+
+/**
+ * The overlay spec of the budget window: one movable window (Herdr keeps its spot by
+ * `key`), reopened in place to change state. A minimized window remembers which state
+ * restore returns to.
+ */
+export function budgetWindow(target, state = "normal", restore = "normal") {
+  const back = restore === "expanded" ? "expanded" : "normal";
+  const shown = Object.hasOwn(BUDGET_WINDOW_SIZES, state) ? state : "normal";
+  const props = {
+    view: "overlay",
+    ccstatBin: target?.ccstatBin ?? null,
+    machine: target?.machine ?? null,
+    windowState: shown,
+  };
+  if (shown === "min") props.restoreState = back;
+  const size = shown === "min"
+    ? { width: BUDGET_WINDOW_SIZES[back].width, height: BUDGET_WINDOW_SIZES.min.height }
+    : BUDGET_WINDOW_SIZES[shown];
+  return { mod: "tokenmaxx", kind: "window", key: "tokenmaxx", ...size, props };
+}
+
 /**
  * Drop a toast's click action when its sender cannot vouch for where the click goes.
  * Herdr's `mod.open` carries no props, so the dialog it opens reads the shared sidebar
