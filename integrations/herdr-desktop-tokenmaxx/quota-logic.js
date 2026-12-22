@@ -148,6 +148,7 @@ const OMP_SERVICE_NAMES = {
   "openai-codex": "codex",
   "github-copilot": "copilot",
   "google-antigravity": "agy",
+  commandcode: "cmd",
 };
 
 /**
@@ -303,6 +304,7 @@ const FAMILY_ALIASES = {
   "openai-codex": "codex",
   "google-antigravity": "antigravity",
   "github-copilot": "copilot",
+  commandcode: "command_code",
 };
 const FAMILY_ORDER = ["claude", "codex", "antigravity", "copilot"];
 const FAMILY_TITLES = {
@@ -312,6 +314,7 @@ const FAMILY_TITLES = {
   copilot: "Copilot",
   cliproxy: "CLIProxy",
   zai: "Z.ai",
+  command_code: "Command Code",
 };
 const LABEL_MINUTES = { daily: 1_440, weekly: 10_080, monthly: 43_200 };
 const WINDOW_UNIT_MINUTES = { m: 1, h: 60, d: 1_440, w: 10_080 };
@@ -581,18 +584,26 @@ export function groupQuotaByLogin(snapshot) {
   return { logins, noData };
 }
 
-/** One muted line naming every window that has no reset data, or `null` when there is none. */
-export function describeNoData(noData) {
+/**
+ * The drawer for windows ccstat could not pace and cannot say when they reset. Collapsed by
+ * default in the view; `label` names the count, `items` list every window, grouped by pool.
+ * `null` when there is none.
+ */
+export function buildNoDataDrawer(noData) {
   if (!Array.isArray(noData) || noData.length === 0) return null;
   const parts = new Map();
   for (const item of noData) {
-    const owner = item.pool ? `${item.loginTitle} ${item.pool}` : item.loginTitle;
+    const owner = item.pool ? `${item.loginTitle} · ${item.pool}` : item.loginTitle;
     const labels = parts.get(owner) ?? [];
     labels.push(item.label);
     parts.set(owner, labels);
   }
-  const text = [...parts].map(([owner, labels]) => `${owner} (${labels.join(", ")})`).join("; ");
-  return `${noData.length} window${noData.length === 1 ? "" : "s"} without reset data: ${text}`;
+  const count = noData.length;
+  return {
+    count,
+    label: `${count} window${count === 1 ? "" : "s"} without reset data`,
+    items: [...parts].map(([owner, labels]) => `${owner} (${labels.join(", ")})`),
+  };
 }
 
 function resetTargetMs(resetsInSecs, resetsAt, nowMs) {
@@ -602,10 +613,10 @@ function resetTargetMs(resetsInSecs, resetsAt, nowMs) {
 }
 
 /**
- * Local wall-clock reset time: `11:02` within a day, `Tue 09:14` within a week, else `Dec 27`.
- * `null` when the reset is unknown.
+ * Exact local reset time for a tooltip: `11:02` within a day, `Fri 10:52` within a week, else
+ * `Jan 1 00:00`. `null` when the reset is unknown.
  */
-export function formatResetClock(resetsInSecs, resetsAt = null, nowMs = Date.now()) {
+export function formatResetExact(resetsInSecs, resetsAt = null, nowMs = Date.now()) {
   const target = resetTargetMs(resetsInSecs, resetsAt, nowMs);
   if (target === null) return null;
   const d = new Date(target);
@@ -614,14 +625,22 @@ export function formatResetClock(resetsInSecs, resetsAt = null, nowMs = Date.now
   const secs = (target - nowMs) / 1000;
   if (secs < 86_400) return clock;
   if (secs < 7 * 86_400) return `${DAY_NAMES[d.getDay()]} ${clock}`;
-  return `${MONTH_NAMES[d.getMonth()]} ${d.getDate()}`;
+  return `${MONTH_NAMES[d.getMonth()]} ${d.getDate()} ${clock}`;
 }
 
-/** `11:02 (1h 29m)`, or `no reset` when ccstat does not know when the window resets. */
-export function formatResetText(bucket, nowMs = Date.now()) {
-  const clock = formatResetClock(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
-  if (clock === null) return "no reset";
-  return `${clock} (${formatCountdown(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs)})`;
+/** Countdown first: `resets in 3d 17h`, `resets now`, or `no reset` when ccstat does not know. */
+export function formatResetsIn(bucket, nowMs = Date.now()) {
+  const countdown = formatCountdown(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
+  if (countdown === "-") return "no reset";
+  if (countdown === "now") return "resets now";
+  return `resets in ${countdown}`;
+}
+
+/** Tooltip for a window: its exact reset time and ccstat's own verdict key. */
+export function windowTooltip(bucket, nowMs = Date.now()) {
+  const exact = formatResetExact(bucket?.resets_in_secs, bucket?.resets_at ?? null, nowMs);
+  const state = bucket?.pacing?.state;
+  return [exact ? `Resets ${exact}` : null, state ? `ccstat: ${state}` : null].filter(Boolean).join(" · ");
 }
 
 /**
@@ -651,11 +670,144 @@ export function formatDataAge(snapshot, nowMs = Date.now()) {
   return `updated ${Math.floor(secs / 86_400)} d ago`;
 }
 
+/** `5-hour`, `weekly`, ... for a window's pace phrase; `null` when the length is unknown. */
+function paceAdjective(bucket) {
+  const m = windowMinutes(bucket);
+  if (m === null) return null;
+  if (m < 1_440 && m % 60 === 0) return `${m / 60}-hour`;
+  if (m === 1_440) return "daily";
+  if (m === 10_080) return "weekly";
+  if (m >= 40_320 && m <= 44_640) return "monthly";
+  return null;
+}
+
+/** `5h` for hour/day labels, else the plain window name in lower case. */
+function windowTag(bucket) {
+  const label = String(bucket?.window_label ?? "");
+  return /^\d+[hd]$/i.test(label) ? label.toLowerCase() : windowName(bucket).toLowerCase();
+}
+
+/**
+ * Command Code keeps working past its included 5h/weekly caps on purchased credits, when the
+ * account has any. ccstat cannot see that balance (OMP reports only the window's own credits),
+ * so an exhausted Command Code window says "may" instead of reading as a hard stop.
+ */
+export function includedQuotaNote(bucket) {
+  if (serviceFamily(bucket) !== "command_code" || bucket?.pacing?.state !== "exhausted") return null;
+  return "Included quota capped · extra credits may be used";
+}
+
+/** Plain-words reason for a ccstat pacing state; the raw key stays in the tooltip. */
+function stateReason(bucket) {
+  const adj = paceAdjective(bucket);
+  const pace = adj ? `${adj} pace` : "pace";
+  switch (bucket?.pacing?.state) {
+    case "push_hard":
+      return `ahead of ${pace}`;
+    case "upgrade_tier":
+      return `far under ${pace}, room for a bigger model`;
+    case "throttle":
+      return `burning faster than ${pace}`;
+    case "exhausted":
+      return includedQuotaNote(bucket) ?? "window is empty";
+    default:
+      return "";
+  }
+}
+
+/**
+ * The row verdict: plain label, tooltip (ccstat's key), colour key from ccstat's state, and a
+ * secondary note line when the label alone would hide something (Command Code extra credits).
+ */
+export function describeWindowVerdict(bucket, { isCap = false } = {}) {
+  const state = bucket?.pacing?.state;
+  const note = includedQuotaNote(bucket);
+  let text;
+  switch (state) {
+    case "push_hard":
+    case "upgrade_tier":
+      text = "Use now";
+      break;
+    case "on_pace":
+      text = "On pace";
+      break;
+    case "throttle":
+      text = "Ease off";
+      break;
+    case "exhausted":
+      text = isCap || note ? "Capped" : "Empty";
+      break;
+    default:
+      text = "No pace";
+  }
+  return {
+    text,
+    tip: state ? `ccstat: ${state}` : "ccstat: no pacing state",
+    colorKey: stateColorKey(state),
+    note,
+  };
+}
+
+/** Model name -> the highlight toggle's label, e.g. `Compare Fable allowances`. */
+export function compareLabel(model) {
+  return `Compare ${model} allowances`;
+}
+
+/** Bucket ids of every login's cap rows for `model`; empty without a model. Never picks an account. */
+export function compareHighlightIds(logins, model) {
+  const ids = new Set();
+  if (!model) return ids;
+  for (const login of logins ?? []) {
+    for (const row of login.rows) {
+      if (row.model === model) ids.add(row.bucket.id);
+      for (const cap of row.caps) if (cap.model === model) ids.add(cap.bucket.id);
+    }
+  }
+  return ids;
+}
+
+function loginOwner(login) {
+  return login.name ?? login.title;
+}
+
+/**
+ * Why another login's allowance for `model` may not help: its cap has quota, but one of its
+ * account-wide windows might be nearly empty.
+ */
+function modelCapReason(logins, login, model, nowMs) {
+  let best = null;
+  for (const other of logins) {
+    if (other === login) continue;
+    for (const row of other.rows) {
+      const caps = row.model === model ? [{ bucket: row.bucket }] : row.caps.filter((c) => c.model === model);
+      for (const cap of caps) {
+        const pct = cap.bucket.remaining_pct;
+        if (typeof pct === "number" && pct > 0 && cap.bucket.pacing?.state !== "exhausted" && (!best || pct > best.pct)) {
+          best = { login: other, pct };
+        }
+      }
+    }
+  }
+  if (!best) return `No other login has ${model} quota left.`;
+  let binding = null;
+  for (const row of best.login.rows) {
+    const pct = row.bucket.remaining_pct;
+    if (row.model !== null || isEstimateBucket(row.bucket) || typeof pct !== "number") continue;
+    if (!binding || pct < binding.remaining_pct) binding = row.bucket;
+  }
+  const head = `${loginOwner(best.login)} ${model} has ${formatPctText(best.pct)} left`;
+  if (binding && binding.remaining_pct < best.pct) {
+    return `${head}, but its ${windowTag(binding)} window is at ${formatPctText(binding.remaining_pct)} (${formatResetsIn(binding, nowMs)}).`;
+  }
+  return `${head} and its other windows have room.`;
+}
+
 /**
  * The answer first: what to use now (ccstat says push / surplus), what to ease off
  * (throttle, or a login window that is empty) and which model caps are empty. Every
  * verdict is ccstat's own `pacing.state`; items keep the fixed login order within a
- * state, most urgent state first.
+ * state, most urgent state first. `reason` is plain words; `tip` carries the exact reset
+ * time and ccstat's raw key.
  */
 /**
  * Whether a snapshot is too old to act on, measured at `nowMs` (not when it was parsed):
@@ -696,22 +848,22 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
   if (snapshotIsStale(snapshot, nowMs)) {
     return { useNow, easeOff, modelCap, status: "stale" };
   }
-  const left = (b) => `${formatPctText(b.remaining_pct)} left · resets ${formatResetText(b, nowMs)}`;
+  const left = (b) => `${formatPctText(b.remaining_pct)} left · ${formatResetsIn(b, nowMs)}`;
   let windows = 0;
   let onPace = 0;
 
-  const place = (bucket, title, cap) => {
+  const place = (bucket, title, cap, login) => {
     windows += 1;
     // A window that already reset has no advice until ccstat reads the new one, and neither
     // does a saved reading ccstat serves while the live read fails.
     if (windowElapsed(bucket, nowMs) || isFallbackReading(bucket)) return;
     const state = bucket?.pacing?.state;
     if (state === "on_pace") onPace += 1;
-    const item = { id: bucket.id, state, title };
+    const item = { id: bucket.id, state, title, tip: windowTooltip(bucket, nowMs) };
     if (state === "push_hard" || state === "upgrade_tier") {
-      useNow.push({ ...item, detail: left(bucket) });
+      useNow.push({ ...item, detail: left(bucket), reason: stateReason(bucket) });
     } else if (state === "throttle") {
-      easeOff.push({ ...item, detail: `burning fast · ${left(bucket)}` });
+      easeOff.push({ ...item, detail: left(bucket), reason: stateReason(bucket) });
     } else if (state === "exhausted" && cap) {
       // Only vouch for the other models when every other limit on the login (each shared
       // window and each other model cap) is a current reading with quota left.
@@ -725,11 +877,13 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
       const othersFine = Boolean(cap.parent) && others.length > 0 && others.every(usable);
       modelCap.push({
         ...item,
-        title: `${cap.model} on ${cap.owner}`,
-        detail: `until ${formatResetText(bucket, nowMs)}${othersFine ? " · other models fine" : ""}`,
+        model: cap.model,
+        title: `${cap.model} on ${loginOwner(login)}`,
+        detail: `Capped · ${formatResetsIn(bucket, nowMs)}${othersFine ? " · other models still available" : ""}`,
+        reason: modelCapReason(logins, login, cap.model, nowMs),
       });
     } else if (state === "exhausted") {
-      easeOff.push({ ...item, detail: `empty · back ${formatResetText(bucket, nowMs)}` });
+      easeOff.push({ ...item, detail: left(bucket), reason: stateReason(bucket) });
     }
   };
 
@@ -742,14 +896,15 @@ export function buildVerdicts(snapshot, nowMs = Date.now()) {
         row.bucket,
         row.model ? `${where} · ${row.model} ${row.label.toLowerCase()}` : `${where} · ${row.label}`,
         row.model ? { model: row.model, owner, parent: null, loginBuckets } : null,
+        login,
       );
       for (const cap of row.caps) {
-        place(cap.bucket, `${where} · ${cap.model} cap`, {
-          model: cap.model,
-          owner,
-          parent: row.bucket,
-          loginBuckets,
-        });
+        place(
+          cap.bucket,
+          `${where} · ${cap.model} cap`,
+          { model: cap.model, owner, parent: row.bucket, loginBuckets },
+          login,
+        );
       }
     }
   }

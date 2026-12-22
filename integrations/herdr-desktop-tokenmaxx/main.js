@@ -27,13 +27,17 @@ import {
 import {
   alertDeliveryPlan,
   buildKickoffPrompt,
+  buildNoDataDrawer,
   buildVerdicts,
   classifySummary,
-  describeNoData,
+  compareHighlightIds,
+  compareLabel,
+  describeWindowVerdict,
   evaluateDesktopAlerts,
   formatDataAge,
   formatPctText,
-  formatResetText,
+  formatResetExact,
+  formatResetsIn,
   formatSidebarPills,
   groupQuotaByLogin,
   paceTickPct,
@@ -95,6 +99,9 @@ export default class TokenmaxxMod extends View {
     this.promptNote = null;
     this.menuOpen = false;
     this.menuClosedAt = 0;
+    // Model whose cap rows the compare toggle highlights, and the no-reset drawer state.
+    this.compareModel = null;
+    this.drawerOpen = false;
     // The dialog takes the keyboard for R / C / Esc.
     this.handle = cx.focus_handle();
 
@@ -847,73 +854,132 @@ export default class TokenmaxxMod extends View {
       );
   }
 
-  renderWindowRow(t, row, nowMs) {
+  // Right column of a row: verdict, quota left, countdown-first reset (exact time in a tooltip).
+  renderRowRight(t, b, nowMs, { isCap, size, color, muted }) {
+    const verdict = describeWindowVerdict(b, { isCap });
+    const exact = formatResetExact(b.resets_in_secs, b.resets_at ?? null, nowMs);
+    return h_flex()
+      .w(250)
+      .flex_none()
+      .gap(8)
+      .items_center()
+      .text_size(size)
+      .child(
+        div()
+          .id(`tm-verdict-${b.id}`)
+          .w(52)
+          .flex_none()
+          .text_color(t[verdict.colorKey] ?? t.muted)
+          .tooltip(verdict.tip)
+          .child(verdict.text),
+      )
+      .child(
+        h_flex()
+          .w(36)
+          .flex_none()
+          .justify_end()
+          .child(div().font_semibold().text_color(color).child(formatPctText(b.remaining_pct))),
+      )
+      .child(
+        div()
+          .id(`tm-resets-${b.id}`)
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_color(muted)
+          .when(Boolean(exact), (el) => el.tooltip(`Resets ${exact}`))
+          .child(formatResetsIn(b, nowMs)),
+      );
+  }
+
+  renderNote(t, b) {
+    const note = describeWindowVerdict(b).note;
+    return note ? div().pl(14).text_size(11).text_color(t.dim).child(note) : null;
+  }
+
+  renderWindowRow(t, row, nowMs, highlight) {
     const b = row.bucket;
     const color = this.tone(t, b.pacing?.state);
     const label = row.model ? `${row.label} · ${row.model} cap` : row.label;
-    return h_flex()
-      .h(22)
-      .gap(12)
-      .items_center()
+    const note = this.renderNote(t, b);
+    return v_flex()
+      .rounded(4)
+      .when(highlight, (el) => el.bg(t.hover))
       .child(
         h_flex()
-          .w(150)
-          .flex_none()
-          .min_w(0)
-          .gap(6)
+          .h(22)
+          .gap(12)
           .items_center()
-          .child(div().flex_none().text_size(12.5).text_color(t.foreground).child(label))
-          .when(Boolean(row.pool), (el) =>
-            el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(row.pool)),
-          ),
+          .child(
+            h_flex()
+              .w(150)
+              .flex_none()
+              .min_w(0)
+              .gap(6)
+              .items_center()
+              .child(div().flex_none().text_size(12.5).text_color(t.foreground).child(label))
+              .when(Boolean(row.pool), (el) =>
+                el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(row.pool)),
+              ),
+          )
+          .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, 6))
+          .child(this.renderRowRight(t, b, nowMs, { isCap: Boolean(row.model), size: 12, color: t.foreground, muted: t.muted })),
       )
-      .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, 6))
-      .child(
-        h_flex()
-          .w(196)
-          .flex_none()
-          .justify_end()
-          .gap(5)
-          .text_size(12)
-          .child(div().font_semibold().text_color(t.foreground).child(formatPctText(b.remaining_pct)))
-          .child(div().text_color(t.muted).child(b.pacing?.state === "blocked"
-            ? "· weekly limit exhausted"
-            : `· ${formatResetText(b, nowMs)}`)),
-      );
+      .when(Boolean(note), (el) => el.child(note));
   }
 
-  renderCapRow(t, cap, nowMs) {
+  renderCapRow(t, cap, nowMs, highlight) {
     const b = cap.bucket;
     const color = this.tone(t, b.pacing?.state);
     const empty = b.pacing?.state === "exhausted";
-    return h_flex()
-      .h(18)
-      .gap(12)
-      .items_center()
-      .child(
-        div()
-          .w(150)
-          .flex_none()
-          .pl(14)
-          .truncate()
-          .text_size(11.5)
-          .text_color(empty ? color : t.muted)
-          .child(`↳ ${cap.model} cap`),
-      )
-      .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, 3))
+    const note = this.renderNote(t, b);
+    return v_flex()
+      .rounded(4)
+      .when(highlight, (el) => el.bg(t.hover))
       .child(
         h_flex()
-          .w(196)
-          .flex_none()
-          .justify_end()
-          .gap(5)
-          .text_size(11.5)
-          .child(div().text_color(empty ? color : t.muted).child(formatPctText(b.remaining_pct)))
-          .child(div().text_color(t.dim).child(`· ${formatResetText(b, nowMs)}`)),
-      );
+          .h(18)
+          .gap(12)
+          .items_center()
+          .child(
+            div()
+              .w(150)
+              .flex_none()
+              .pl(14)
+              .truncate()
+              .text_size(11.5)
+              .text_color(empty ? color : t.muted)
+              .child(`↳ ${cap.model} cap`),
+          )
+          .child(this.renderBar(t, `tm-bar-${b.id}`, b, color, nowMs, 3))
+          .child(
+            this.renderRowRight(t, b, nowMs, {
+              isCap: true,
+              size: 11.5,
+              color: empty ? color : t.muted,
+              muted: t.dim,
+            }),
+          ),
+      )
+      .when(Boolean(note), (el) => el.child(note));
   }
 
-  renderLogin(t, login, nowMs) {
+  renderPlanBadge(t, plan) {
+    return div()
+      .flex_none()
+      .px(6)
+      .py(1)
+      .rounded(4)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.raised)
+      .text_size(10.5)
+      .font_normal()
+      .text_color(t.muted)
+      .child(plan);
+  }
+
+  renderLogin(t, login, nowMs, highlighted) {
     return v_flex()
       .gap(3)
       .child(
@@ -929,16 +995,68 @@ export default class TokenmaxxMod extends View {
               .child(div().text_color(t.dim).child("·"))
               .child(div().text_color(t.foreground).child(login.name)),
           )
-          .child(div().flex_1())
-          .when(Boolean(login.plan), (el) =>
-            el.child(div().font_normal().text_color(t.dim).child(login.plan)),
-          ),
+          .when(Boolean(login.plan), (el) => el.child(this.renderPlanBadge(t, login.plan))),
       )
       .children(
         login.rows.flatMap((row) => [
-          this.renderWindowRow(t, row, nowMs),
-          ...row.caps.map((cap) => this.renderCapRow(t, cap, nowMs)),
+          this.renderWindowRow(t, row, nowMs, highlighted.has(row.bucket.id)),
+          ...row.caps.map((cap) => this.renderCapRow(t, cap, nowMs, highlighted.has(cap.bucket.id))),
         ]),
+      );
+  }
+
+  // Column legend above the meter list: the bar is quota left, the tick is even pace.
+  renderLegend(t) {
+    return h_flex()
+      .px(18)
+      .pt(8)
+      .pb(2)
+      .gap(12)
+      .items_center()
+      .text_size(10.5)
+      .font_semibold()
+      .text_color(t.dim)
+      .child(div().w(150).flex_none().child("Account / Window"))
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(5)
+          .items_center()
+          .justify_center()
+          .child("Quota left")
+          .child("·")
+          .child(div().w(2).h(10).rounded(1).bg(t.foreground).opacity(0.7))
+          .child("Time left"),
+      )
+      .child(h_flex().w(250).flex_none().justify_end().child("Verdict · Left · Resets"));
+  }
+
+  // Drawer for windows ccstat cannot pace and cannot date: collapsed until asked for.
+  renderNoDataDrawer(t, drawer) {
+    return v_flex()
+      .gap(4)
+      .child(
+        h_flex()
+          .id("tm-drawer-toggle")
+          .gap(6)
+          .py(3)
+          .items_center()
+          .text_size(11.5)
+          .text_color(t.dim)
+          .cursor_pointer()
+          .hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => {
+            this.drawerOpen = !this.drawerOpen;
+            cx.notify();
+          })
+          .child(this.drawerOpen ? "▾" : "▸")
+          .child(drawer.label),
+      )
+      .when(this.drawerOpen, (el) =>
+        el.children(
+          drawer.items.map((item) => div().pl(16).text_size(11.5).text_color(t.dim).child(item)),
+        ),
       );
   }
 
@@ -974,7 +1092,17 @@ export default class TokenmaxxMod extends View {
                     .text_color(t.foreground)
                     .child(item.title),
                 )
-                .child(div().text_size(11.5).text_color(t.muted).child(item.detail)),
+                .child(
+                  div()
+                    .id(`tm-detail-${key}-${item.id}`)
+                    .text_size(11.5)
+                    .text_color(t.muted)
+                    .when(Boolean(item.tip), (el) => el.tooltip(item.tip))
+                    .child(item.detail),
+                )
+                .when(Boolean(item.reason), (el) =>
+                  el.child(div().text_size(11.5).text_color(t.dim).child(item.reason)),
+                ),
             ),
         ),
       )
@@ -991,7 +1119,10 @@ export default class TokenmaxxMod extends View {
     const { logins, noData } = groupQuotaByLogin(snapshot);
     const verdicts = buildVerdicts(snapshot, nowMs);
     const verdictNote = snapshot ? verdictStatusText(verdicts) : null;
-    const noDataLine = describeNoData(noData);
+    const drawer = buildNoDataDrawer(noData);
+    const capModel = verdicts.modelCap[0]?.model ?? null;
+    const comparing = capModel !== null && this.compareModel === capModel;
+    const highlighted = compareHighlightIds(logins, comparing ? capModel : null);
     const errors = snapshot?.provider_errors ?? [];
     const stale = snapshotIsStale(snapshot, nowMs);
     const ageText = snapshot
@@ -1026,7 +1157,23 @@ export default class TokenmaxxMod extends View {
       cards.push(this.renderVerdictCard(t, "ease", "EASE OFF", t.working, verdicts.easeOff));
     }
     if (verdicts.modelCap.length > 0) {
-      cards.push(this.renderVerdictCard(t, "cap", "MODEL CAP", t.blocked, verdicts.modelCap));
+      cards.push(
+        this.renderVerdictCard(
+          t,
+          "cap",
+          "MODEL CAP",
+          t.blocked,
+          verdicts.modelCap,
+          this.button(t, "tm-compare-cap", compareLabel(capModel), {
+            primary: comparing,
+            tooltip: `Highlight every login's ${capModel} cap below. Does not switch accounts.`,
+            onClick: (_e, cx) => {
+              this.compareModel = comparing ? null : capModel;
+              cx.notify();
+            },
+          }),
+        ),
+      );
     }
     // The prompt editor reuses the dialog's button style.
     const actionButton = (id, label, primary, onClick) => this.button(t, id, label, { primary, onClick });
@@ -1111,6 +1258,7 @@ export default class TokenmaxxMod extends View {
       .when(!this.editingPrompt && cards.length === 0 && Boolean(verdictNote), (el) =>
         el.child(div().px(18).pb(12).text_size(12.5).text_color(t.muted).child(verdictNote)),
       )
+      .when(!this.editingPrompt, (el) => el.child(this.renderLegend(t)))
       .when(!this.editingPrompt, (el) => el.child(
         v_flex()
           .id("tm-list")
@@ -1123,7 +1271,7 @@ export default class TokenmaxxMod extends View {
           .border_t(1)
           .border_color(t.border)
           .overflow_y_scrollbar()
-          .children(logins.map((login) => this.renderLogin(t, login, nowMs)))
+          .children(logins.map((login) => this.renderLogin(t, login, nowMs, highlighted)))
           .when(Boolean(snapshot) && logins.length === 0 && !this.loading, (el) =>
             el.child(
               div()
@@ -1131,9 +1279,7 @@ export default class TokenmaxxMod extends View {
                 .child("No quota windows found. Run `ccstat quota` in a terminal to check providers."),
             ),
           )
-          .when(Boolean(noDataLine), (el) =>
-            el.child(div().text_size(11.5).text_color(t.dim).child(noDataLine)),
-          )
+          .when(Boolean(drawer), (el) => el.child(this.renderNoDataDrawer(t, drawer)))
           .when(errors.length > 0, (el) =>
             el.children(
               errors.map((err) =>
