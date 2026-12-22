@@ -946,6 +946,7 @@ pub fn parse_claude_oauth_usage_json(
             observed_at: now,
             upstream_provider: None,
             account_key: None,
+            reset_credits: None,
         });
     }
 
@@ -1141,6 +1142,7 @@ pub fn scan_local_claude_5h_block(
         observed_at: now,
         upstream_provider: None,
         account_key: None,
+        reset_credits: None,
     }]
 }
 
