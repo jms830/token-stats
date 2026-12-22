@@ -7,6 +7,13 @@
     "width": 900,
     "height": 680
   },
+  "settings_menu": [
+    {
+      "title": "Token budget prompt",
+      "icon": "prompt.svg",
+      "overlay": { "kind": "dialog", "width": 680, "height": 460, "props": { "view": "prompt" } }
+    }
+  ],
   "palette": [
     {
       "title": "Tokenmaxx: Open Quota Dashboard",
