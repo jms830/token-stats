@@ -14,7 +14,6 @@ import {
   buildVerdicts,
   compareHighlightIds,
   compareLabel,
-  describeNoData,
   describeWindowVerdict,
   formatSidebarPills,
   formatDataAge,
